@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 400" fill="none">
+  <defs>
+    <clipPath id="window"><path d="M115 319V173a143 143 0 0 1 286 0v146Z"/></clipPath>
+    <pattern id="linen" width="4" height="4" patternUnits="userSpaceOnUse">
+      <path d="M1 0v4M3 0v4" stroke="#ffedbe" stroke-opacity=".1" stroke-width=".65"/>
+    </pattern>
+    <path id="spark" d="M0-11Q1-1 8 0 1 1 0 11-1 1-8 0-1-1 0-11Z"/>
+    <g id="fir"><path d="M0 0 11-20H6l6-14H9l9-21 9 21h-3l6 14h-5L36 0Z"/></g>
+    <g id="sprig">
+      <path d="M0 0Q-6-63 30-111" stroke="#89a988" stroke-width="2.5"/>
+      <path d="M4-58Q-25-61-20-91 4-83 4-58M1-32Q23-59 42-51 34-29 1-32M15-85Q17-120 47-131 48-103 15-85M11-74Q42-92 51-80 41-64 11-74M0-19Q-33-31-29-59-6-53 0-19" fill="#8bb195"/>
+    </g>
+  </defs>
+  <!-- A cut-paper landscape framed by the reading room's arched window. -->
+  <path d="M105 319V173a153 153 0 0 1 306 0v146" stroke="#e6bd73" stroke-width="1.4"/>
+  <g clip-path="url(#window)">
+    <path fill="#e7bf93" d="M110 20h300v300H110z"/>
+    <circle cx="290" cy="127" r="58" fill="#ffedb9"/>
+    <circle cx="290" cy="127" r="67" stroke="#ffedb9" opacity=".7"/>
+    <path d="M101 136q32-10 49-9t42 2q31-2 49 9H101Zm211-43q41-14 57-7 20-6 42 7Z" fill="#fff0cd"/>
+    <path d="M73 195q70-56 130-42 27 5 48 17 46-24 76-20 61 7 124 51v99H73Z" fill="#ce7856"/>
+    <path d="M66 214q91-34 162-10c76 20 84-41 205-56v161H66Z" fill="#859482"/>
+    <path d="M62 176c74-18 168 23 211 52 55-45 124-57 169-45v135H62Z" fill="#456d62"/>
+    <path d="M110 221q75-19 152-2 46 11 139-8v110H110Z" fill="#80a797"/>
+    <path d="M258 223h47m-83 7h79m-52 8h71m-108 12h76m-24 9h54m-78 7h60" stroke="#ffe5b1" stroke-width="2"/>
+    <g fill="#235048">
+      <use href="#fir" x="111" y="229"/><use href="#fir" x="131" y="237"/>
+      <use href="#fir" x="158" y="249"/><use href="#fir" x="197" y="256"/>
+      <use href="#fir" x="322" y="237"/><use href="#fir" x="347" y="224"/>
+      <use href="#fir" x="370" y="227"/>
+      <path d="M105 226q112-3 153 58 105-72 183-74v118H102Z"/>
+    </g>
+    <g stroke="#234b43" stroke-width="2" stroke-linecap="round">
+      <path d="M168 107q9-2 15 5 6-9 14-10m-6-17q5 0 10 5 3-8 10-8"/>
+    </g>
+    <path fill="url(#linen)" d="M110 20h300v300H110z"/>
+  </g>
+  <g fill="#f0c780">
+    <use href="#spark" x="62" y="138"/><use href="#spark" x="430" y="95"/>
+    <use href="#spark" transform="translate(457 138) scale(.6)"/>
+    <circle cx="81" cy="104" r="2"/><circle cx="42" cy="166" r="2"/><circle cx="444" cy="116" r="1.5"/>
+  </g>
+  <path d="M38 320h437m-398 8h355" stroke="#e4be7d" stroke-width="1.2"/>
+  <use href="#sprig" transform="translate(402 285) rotate(12)"/>
+  <use href="#sprig" transform="translate(403 274) rotate(-36) scale(.9)"/>
+  <path d="M369 253h69l-9 66h-51Z" fill="#c56947"/>
+  <path d="M368 258h72m-60 44h50m-41-31v22m9-22v22m10-22v22m9-22v22" stroke="#f8cf96" stroke-width="2"/>
+  <!-- A stack, endpapers and a ribbon marker. -->
+  <g stroke="#153f38" stroke-width="2.5" stroke-linejoin="round">
+    <path d="M57 294h144v26H57q-18-13 0-26Z" fill="#cc6a46"/>
+    <path d="M74 298h124v18H74q-9-9 0-18Z" fill="#ffdfb0"/>
+    <path d="M80 267h98q19 14 0 27H80Z" fill="#dfb063"/>
+    <path d="M70 238h112v29H70q-25-14 0-29Z" fill="#376b65"/>
+    <path d="M82 243h95v19H82q-15-9 0-19Z" fill="#f9e2b9"/>
+    <path d="M110 273v15m6-15v15m36-15v15m6-15v15" stroke="#80462f"/>
+  </g>
+  <ellipse cx="266" cy="355" rx="180" ry="15" fill="#0b302b" opacity=".8"/>
+  <g stroke="#153f38" stroke-width="2" stroke-linejoin="round">
+    <path d="M140 255q84-6 128 22 68-40 125-20l45 95q-93-7-167 20-66-28-168-19Z" fill="#bc5837"/>
+    <path d="M145 253q88-2 122 24 70-33 118-22l43 89q-84-1-159 20-79-24-157-19Z" fill="#e4c89b"/>
+    <path d="M154 245q59-3 113 32l2 86q-80-36-150-26Z" fill="#faeac5"/>
+    <path d="M267 277q50-36 109-36l45 93q-69-3-152 29Z" fill="#fff0cf"/>
+    <path d="M168 231q62 3 99 46l2 86q-54-44-133-41Z" fill="#ffedc5"/>
+    <path d="M267 277q32-33 97-46l39 90q-83 4-134 42Z" fill="#f7deb2"/>
+  </g>
+  <path d="M174 253q41 6 70 31m-73-22q41 6 73 31m-77-22q44 7 76 31m-80-22q47 7 79 32m-82-23q40 6 66 24m57-28q25-21 63-31m-62 40q26-21 66-31m-65 40q27-21 69-31m-68 40q30-21 72-31m-71 41q27-21 60-28" stroke="#ab7953" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M341 237q-17 48 12 119l-11-6-7 12q-24-70-6-121Z" fill="#ba5135"/>
+</svg>
