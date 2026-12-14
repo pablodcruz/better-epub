@@ -257,6 +257,80 @@ describe("library backup", () => {
     return { archive, expectLocalIntact, states, note };
   }
 
+  it("rejects one-bit changes to readable notes and chapters before writing, then accepts a clean retry", async () => {
+    const { archive, states, note, expectLocalIntact } = await pair();
+    const incoming = { ...note, id: "saved", bookId: "second", note: "River citation" };
+    const file = archive(false, [states[0], { ...states[1], annotations: [incoming] }]);
+    const files = unzipSync(new Uint8Array(await file.arrayBuffer()));
+    // Store the second chapter and the outer entries so a bit flip still leaves readable JSON or XHTML.
+    const source = states[1].source;
+    files[source] = zipSync(unzipSync(files[source]), { level: 0 });
+    const clean = zipSync(files, { level: 0 });
+    function damaged(text: string) {
+      const bytes = Buffer.from(clean);
+      const offset = bytes.indexOf(text);
+      expect(offset).toBeGreaterThan(0);
+      bytes[offset + 3] ^= 1;
+      return new File([new Uint8Array(bytes)], "damaged.zip");
+    }
+
+    using writes = vi.spyOn(db.books, "put");
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    const damage = /damaged.*nothing was restored.*try/i;
+    const notes = damaged(incoming.note);
+    for (const read of [reviewLibraryBackup, restoreLibraryBackup]) {
+      const result = read(notes);
+      await expect(result).rejects.toThrow(damage);
+      await expect(result).rejects.not.toThrow("citation");
+    }
+    const chapter = damaged("Keep every word.");
+    const review = await reviewLibraryBackup(chapter);
+    await expect(review.confirm()).rejects.toThrow(damage);
+    await expect(restoreLibraryBackup(chapter)).rejects.toThrow(damage);
+    expect(writes).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    await expectLocalIntact();
+
+    const retry = await reviewLibraryBackup(new File([clean.slice().buffer], "clean.zip"));
+    expect(await retry.confirm()).toBe(2);
+    expect(await db.annotations.get(incoming.id)).toMatchObject(incoming);
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
+  it("uses the central CRC for deflated entries with per-file and archive comments", async () => {
+    const { archive, expectLocalIntact } = await pair();
+    const files = unzipSync(new Uint8Array(await archive().arrayBuffer()));
+    const zip = Buffer.from(zipSync(files, { comment: "entry comment", extra: { 42: strToU8("extra") } }));
+    const comment = Buffer.from("PK\x05\x06 inside an archive comment");
+    zip.writeUInt16LE(comment.length, zip.length - 2);
+    const file = () => new File([new Uint8Array(Buffer.concat([zip, comment]))], "commented.zip");
+    const valid = file();
+    const directory = zip.readUInt32LE(zip.length - 6);
+    zip[directory + 16] ^= 1; // Only the manifest's central CRC changes. Its local header still matches.
+    await expect(reviewLibraryBackup(file())).rejects.toThrow(/damaged/i);
+    await expectLocalIntact();
+    expect(await (await reviewLibraryBackup(valid)).confirm()).toBe(2);
+  });
+
+  it("stops before writes on a truncated footer, short central header or invalid DEFLATE block", async () => {
+    const { archive, expectLocalIntact } = await pair();
+    const zip = Buffer.from(await archive().arrayBuffer());
+    const directory = zip.readUInt32LE(zip.length - 6);
+    const shortHeader = Buffer.concat([zip.subarray(0, directory + 45), zip.subarray(-22)]);
+    shortHeader.writeUInt32LE(45, shortHeader.length - 10);
+    const brokenBlock = Buffer.from(zip);
+    const start = 30 + zip.readUInt16LE(26) + zip.readUInt16LE(28);
+    brokenBlock[start] |= 6; // Reserved block type in the compressed manifest.
+    using writes = vi.spyOn(db.books, "put");
+    for (const bytes of [zip.subarray(0, -1), shortHeader, brokenBlock]) {
+      const file = new File([new Uint8Array(bytes)], "broken.zip");
+      await expect(reviewLibraryBackup(file)).rejects.toThrow(/damaged.*nothing was restored.*try/i);
+      await expect(restoreLibraryBackup(file)).rejects.toThrow(/damaged.*nothing was restored.*try/i);
+    }
+    expect(writes).not.toHaveBeenCalled();
+    await expectLocalIntact();
+  });
+
   it.each([
     ["review", reviewLibraryBackup],
     ["direct restore", restoreLibraryBackup],
