@@ -53,7 +53,11 @@ interface LibraryState {
 
 const REMOVED_BOOK = "This book was removed from your library in another tab.";
 const STALE_BOOK = "This book was removed from your library, restored or replaced in another tab.";
-type StorageStatus = Awaited<ReturnType<typeof getStorageStatus>>;
+interface StorageStatus {
+  usage?: number;
+  persisted?: boolean;
+  notice?: string;
+}
 type InstallPromptEvent = Event & {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
@@ -88,14 +92,14 @@ export default function App() {
   const [importing, setImporting] = useState(false);
   const [managingLibrary, setManagingLibrary] = useState(false);
   const [restoreReview, setRestoreReview] = useState<RestoreReview | null>(null);
-  const [storageStatus, setStorageStatus] = useState<StorageStatus>({ persisted: false, usage: 0, quota: 0 });
+  const [storageStatus, setStorageStatus] = useState<StorageStatus>({});
+  const protectionRequest = useRef(0);
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
 
   const refresh = useCallback(async () => {
     const id = ++refreshId.current;
-    const [nextBooks, nextStorage, nextSessions] = await Promise.all([
+    const [nextBooks, nextSessions] = await Promise.all([
       db.books.orderBy("lastOpenedAt").reverse().toArray(),
-      getStorageStatus(),
       db.sessions.orderBy("startedAt").reverse().limit(500).toArray(),
     ]);
     // A slower, older snapshot must not undo a newer removal or restore.
@@ -115,7 +119,6 @@ export default function App() {
       }
       return { ...state, books: nextBooks };
     });
-    setStorageStatus(nextStorage);
     setSessions(nextSessions);
   }, []);
 
@@ -124,6 +127,34 @@ export default function App() {
   }, [refresh]);
 
   useEffect(() => subscribeLibraryChanges(refresh), [refresh]);
+
+  // Neither optional browser query should delay the library or the other query.
+  useEffect(() => {
+    let current = true;
+    const request = protectionRequest.current;
+    const { estimate, persisted } = getStorageStatus();
+    void estimate.then(value => {
+      if (current) setStorageStatus(status => ({ ...status, usage: value?.usage }));
+    });
+    void persisted.then(value => {
+      if (current && request === protectionRequest.current) {
+        setStorageStatus(status => ({ ...status, persisted: value }));
+      }
+    });
+    return () => { current = false; };
+  }, [books]);
+
+  const protectLibrary = useCallback(async (manual = false) => {
+    const request = ++protectionRequest.current;
+    const persisted = await requestPersistentStorage();
+    if (request !== protectionRequest.current || (!manual && !persisted)) return;
+    // Ignore an older status query even if it started during this request.
+    ++protectionRequest.current;
+    const notice = manual && !persisted
+      ? persisted === false ? "Protection declined. Keep a backup." : "Protection unavailable. Keep a backup."
+      : undefined;
+    setStorageStatus(status => ({ ...status, persisted, notice }));
+  }, []);
 
   useEffect(() => {
     const handleInstallPrompt = (event: Event) => {
@@ -162,7 +193,7 @@ export default function App() {
           failures.push(`${file.name} — ${reason}`);
         }
       }
-      if (added.length) await requestPersistentStorage().catch(() => false);
+      if (added.length) void protectLibrary();
       await refresh().catch(() => failures.push("Reload to see the latest library."));
       const summary = [];
       if (added.length) {
@@ -177,7 +208,7 @@ export default function App() {
     } finally {
       setImporting(false);
     }
-  }, [refresh]);
+  }, [refresh, protectLibrary]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -222,9 +253,10 @@ export default function App() {
     setManagingLibrary(true);
     try {
       const count = await restoreReview.confirm();
-      await requestPersistentStorage();
-      await refresh();
-      setMessage(`${count} ${count === 1 ? "book" : "books"} restored with reading progress, history, preferences, and notes.`);
+      // The restore has committed. Report later display problems separately.
+      void protectLibrary();
+      const warning = await refresh().then(() => "", () => " Reload to see the latest library.");
+      setMessage(`${count} ${count === 1 ? "book" : "books"} restored with reading progress, history, preferences, and notes.${warning}`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "The library backup could not be restored.");
     } finally {
@@ -295,10 +327,7 @@ export default function App() {
         await installPrompt.userChoice;
         setInstallPrompt(null);
       }}
-      onPersist={async () => {
-        await requestPersistentStorage();
-        await refresh();
-      }}
+      onPersist={() => void protectLibrary(true)}
       managingLibrary={managingLibrary}
       onBackup={handleBackup}
       onRestore={handleRestore}
@@ -1604,9 +1633,9 @@ function RangeControl({ label, value, min, max, step, suffix = "", onChange }: {
 }
 
 function StorageBadge({ status, onPersist }: { status: StorageStatus; onPersist: () => void }) {
-  const usage = formatBytes(status.usage);
-  if (status.persisted) return <div className="storage-badge is-safe"><Icon name="shield" /><span><strong>Stored locally</strong><small>{usage} used · protected from automatic cleanup</small></span></div>;
-  return <button className="storage-badge" type="button" onClick={onPersist}><Icon name="shield" /><span><strong>Protect local library</strong><small>{usage} used · request persistent storage</small></span></button>;
+  const usage = status.usage === undefined ? "Usage unavailable" : `${formatBytes(status.usage)} used`;
+  if (status.persisted) return <div className="storage-badge is-safe"><Icon name="shield" /><span><strong>Stored locally</strong><small>{usage} · protected from automatic cleanup</small></span></div>;
+  return <button className="storage-badge" type="button" onClick={onPersist}><Icon name="shield" /><span><strong>Protect local library</strong><small aria-live="polite">{usage} · {status.notice ?? "request persistent storage"}</small></span></button>;
 }
 
 function ToolButton({ icon, label, active, onClick }: { icon: string; label: string; active: boolean; onClick: () => void }) {

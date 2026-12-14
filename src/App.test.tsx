@@ -6,6 +6,7 @@ import App from "./App";
 import * as storage from "./lib/db";
 import { createAnnotationArchive, createAnnotationExport } from "./lib/annotations";
 import * as epub from "./lib/epub";
+import * as backup from "./lib/backup";
 import type { BookRecord } from "./lib/types";
 
 const book: BookRecord = {
@@ -49,6 +50,116 @@ async function openFirst() {
   await act(async () => button("Open First")!.click());
   await vi.waitFor(() => expect(reader()).toHaveTextContent("First"));
 }
+
+const storageBadge = () => document.querySelector<HTMLButtonElement>(".storage-badge")!;
+
+it("keeps books and history visible when one storage check fails", async () => {
+  const now = Date.now();
+  await storage.db.sessions.put({
+    id: "session", bookId: book.id, startedAt: now - 120_000, endedAt: now, startProgress: 0, endProgress: 0.5,
+  });
+  vi.stubGlobal("navigator", { storage: {
+    estimate: () => Promise.reject(new Error("denied")), persisted: async () => true,
+  } });
+  await act(refresh);
+  expect(storageBadge()).toHaveTextContent("Usage unavailable · protected from automatic cleanup");
+  expect(document.querySelector(".reading-overview")).toHaveTextContent("2Minutes this week");
+
+  vi.stubGlobal("navigator", { storage: {
+    estimate: async () => ({ usage: 2048 }), persisted: () => { throw new Error("unavailable"); },
+  } });
+  await storage.db.books.put(replacement);
+  await act(refresh);
+  expect(storageBadge()).toHaveTextContent("2.0 KB used");
+  expect(storageBadge()).not.toHaveClass("is-safe");
+  expect(button("Open Replacement")).toBeVisible();
+});
+
+it("never waits for an estimate or lets it replace a more recent one", async () => {
+  let finish!: (value: StorageEstimate) => void;
+  const held = new Promise<StorageEstimate>(resolve => { finish = resolve; });
+  vi.stubGlobal("navigator", { storage: {
+    estimate: vi.fn().mockReturnValueOnce(held).mockResolvedValue({ usage: 5120 }), persisted: async () => true,
+  } });
+  await storage.db.books.put(replacement);
+  await act(refresh);
+  expect(button("Open Replacement")).toBeVisible();
+  expect(storageBadge()).toHaveClass("is-safe");
+  await act(refresh);
+  await act(async () => finish({ usage: 1024 }));
+  expect(storageBadge()).toHaveTextContent("5.0 KB used");
+});
+
+it("reports a declined or unavailable manual request and ignores late status after a grant", async () => {
+  let finish!: (persisted: boolean) => void;
+  const held = new Promise<boolean>(resolve => { finish = resolve; });
+  const persist = vi.fn().mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("blocked")).mockResolvedValueOnce(true);
+  vi.stubGlobal("navigator", { storage: { persist, persisted: () => held } });
+  await act(refresh);
+  await act(async () => storageBadge().click());
+  expect(storageBadge()).toHaveTextContent("Protection declined");
+  await act(async () => storageBadge().click());
+  expect(storageBadge()).toHaveTextContent("Protection unavailable");
+  await act(async () => storageBadge().click());
+  await act(async () => finish(false));
+  expect(storageBadge()).toHaveClass("is-safe");
+});
+
+async function confirmBackup(confirm: () => Promise<number>) {
+  const incoming = { title: replacement.title, progress: 0.75, annotations: 1, notes: 1, sessions: 0 };
+  vi.spyOn(backup, "reviewLibraryBackup").mockResolvedValue({
+    books: [{ id: book.id, incoming, local: undefined }], confirm,
+  });
+  // jsdom does not provide native modal behavior.
+  const prototype = HTMLDialogElement.prototype;
+  const missing = (["showModal", "close"] as const).filter(method => !(method in prototype));
+  for (const method of missing) prototype[method] = () => {};
+  try {
+    const file = document.querySelector<HTMLInputElement>('input[accept^=".betterepub-backup"]')!;
+    Object.defineProperty(file, "files", { value: [new File([], "copy.betterepub-backup")] });
+    await act(async () => { file.dispatchEvent(new Event("change", { bubbles: true })); });
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(".restore-dialog .primary-button")!.click();
+      await storage.db.books.count();
+    });
+    await vi.waitFor(() => expect(document.querySelector(".restore-dialog")).toBeNull());
+  } finally {
+    for (const method of missing) Reflect.deleteProperty(prototype, method);
+  }
+}
+
+it("reports the committed restore without waiting for browser protection", async () => {
+  let reject!: (error: Error) => void;
+  const attempt = new Promise<boolean>((_, fail) => { reject = fail; });
+  vi.stubGlobal("navigator", { storage: { persist: () => attempt, persisted: async () => true } });
+  await confirmBackup(async () => {
+    await storage.db.books.put({ ...replacement, progress: 0.75 });
+    return 1;
+  });
+  expect(button("Open Replacement")).toHaveTextContent("75% complete");
+  expect(shelf()).toHaveTextContent("1 book restored");
+  await act(async () => reject(new Error("permission denied")));
+  expect(storageBadge()).toHaveClass("is-safe");
+  expect(shelf()).toHaveTextContent("1 book restored");
+});
+
+it("keeps the success message with a reload warning if the post-restore read fails", async () => {
+  vi.stubGlobal("navigator", { storage: { persist: async () => { throw new Error("blocked"); } } });
+  await confirmBackup(async () => {
+    await storage.db.books.put(replacement);
+    vi.spyOn(storage.db.books, "orderBy").mockImplementationOnce(() => { throw new Error("read failed"); });
+    return 1;
+  });
+  expect(shelf()).toHaveTextContent(/1 book restored.*Reload/);
+  expect(await storage.db.books.get(book.id)).toEqual(replacement);
+});
+
+it("reports a real restore failure and leaves the original book alone", async () => {
+  await confirmBackup(async () => { throw new Error("The backup changed"); });
+  expect(shelf()).toHaveTextContent("The backup changed");
+  expect(shelf()).not.toHaveTextContent("1 book restored");
+  expect(button("Open First")).toBeVisible();
+});
 
 it("reports an import conflict and still shows other files in the same selection", async () => {
   const added = { ...book, id: "third", title: "Third" };
@@ -209,12 +320,12 @@ it("discards a delayed missing-book read after a newer restore was already loade
   await openFirst();
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
-  vi.spyOn(storage, "getStorageStatus").mockImplementationOnce(async () => {
-    await held;
-    return { persisted: false, usage: 0, quota: 0 };
-  });
   await storage.removeBook(book);
-  // The next write runs after the outstanding books read in IndexedDB.
+  // Delay the books read itself. Storage estimates no longer gate this refresh.
+  const query = storage.db.books.orderBy("lastOpenedAt");
+  const delayed = query.toArray().then(rows => held.then(() => rows));
+  vi.spyOn(query, "toArray").mockReturnValueOnce(delayed);
+  vi.spyOn(storage.db.books, "orderBy").mockReturnValueOnce(query);
   const oldRead = refresh();
   await storage.db.books.put(replacement);
   await act(refresh);

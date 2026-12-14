@@ -237,19 +237,23 @@ export async function getPreferences(bookId: string) {
   return { bookId, ...DEFAULT_PREFERENCES, ...stored };
 }
 
-export async function requestPersistentStorage() {
-  if (!navigator.storage?.persist) return false;
-  return navigator.storage.persist();
+// Browser storage reporting and protection are independent of IndexedDB.
+// Some browsers throw on access, others reject the returned promise.
+async function optionalStorage<T>(read: () => Promise<T> | undefined) {
+  try {
+    return await read();
+  } catch {
+    return undefined;
+  }
 }
 
-export async function getStorageStatus() {
-  const [estimate, persisted] = await Promise.all([
-    navigator.storage?.estimate?.() ?? Promise.resolve({}),
-    navigator.storage?.persisted?.() ?? Promise.resolve(false),
-  ]);
+export function requestPersistentStorage() {
+  return optionalStorage(() => navigator.storage?.persist?.());
+}
+
+export function getStorageStatus() {
   return {
-    persisted,
-    usage: estimate.usage ?? 0,
-    quota: estimate.quota ?? 0,
+    estimate: optionalStorage(() => navigator.storage?.estimate?.()),
+    persisted: optionalStorage(() => navigator.storage?.persisted?.()),
   };
 }
