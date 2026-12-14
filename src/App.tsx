@@ -8,6 +8,7 @@ import {
 import { DecorationStyleType, type BasicTextSelection } from "@readium/navigator-html-injectables";
 import { Link, Locator, type Publication } from "@readium/shared";
 import {
+  changeAnnotation,
   db,
   getPreferences,
   getStorageStatus,
@@ -613,6 +614,9 @@ function BookCard({ book, onOpen, onDelete }: { book: BookRecord; onOpen: () => 
 }
 
 type ReaderPanel = "toc" | "notes" | "appearance" | "search" | null;
+type AnnotationDraft = { note: string; color: NonNullable<AnnotationRecord["color"]>; tags: string };
+type UnsavedDraft = AnnotationDraft & { id: string; reason: string };
+type ChangeAnnotation = (expected: AnnotationRecord, draft: AnnotationDraft | null) => Promise<void>;
 type ReaderViewProps = { book: BookRecord; onBack: (message: string) => void };
 
 function ReaderView(props: ReaderViewProps) {
@@ -647,6 +651,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const sessionRef = useRef<ReturnType<typeof startReadingSession> | null>(null);
   const [preferences, setPreferences] = useState<ReaderPreferencesRecord | null>(null);
   const [annotations, setAnnotations] = useState<AnnotationRecord[]>([]);
+  const [unsavedDrafts, setUnsavedDrafts] = useState<UnsavedDraft[]>([]);
   const [selection, setSelection] = useState<BasicTextSelection | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [selectionColor, setSelectionColor] = useState<NonNullable<AnnotationRecord["color"]>>("yellow");
@@ -976,17 +981,34 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
     setAnnotations((current) => [...current, annotation]);
   };
 
-  const deleteAnnotation = async (id: string) => {
-    if (!await saveReaderChange(book, "annotations", () => db.annotations.delete(id))) return;
-    setAnnotations((current) => current.filter((annotation) => annotation.id !== id));
-  };
-
-  const editAnnotation = async (id: string, patch: Pick<AnnotationRecord, "note" | "color" | "tags">) => {
-    const annotation = annotations.find((candidate) => candidate.id === id);
-    if (!annotation) return;
-    const next = { ...annotation, ...patch, updatedAt: Date.now() };
-    if (!await saveReaderChange(book, "annotations", () => db.annotations.put(next))) return;
-    setAnnotations((current) => current.map((candidate) => candidate.id === id ? next : candidate));
+  const updateAnnotation: ChangeAnnotation = async (expected, draft) => {
+    const patch = draft && { note: draft.note.trim() || undefined, color: draft.color, tags: parseTags(draft.tags) };
+    let reason: string;
+    try {
+      const result = await changeAnnotation(book, expected, patch);
+      if (result) {
+        const { annotation } = result;
+        setAnnotations((current) => annotation
+          ? current.map((entry) => entry.id === expected.id ? annotation : entry)
+          : current.filter((entry) => entry.id !== expected.id));
+        if (result.saved) {
+          setNotice("");
+          return;
+        }
+        reason = annotation ? "This annotation changed in another tab." : "This annotation was deleted in another tab.";
+      } else {
+        reason = "This book was removed or restored in another tab.";
+      }
+    } catch {
+      reason = "The annotation could not be updated.";
+    }
+    if (draft) {
+      // Keep the original input available even if the saved entry is gone or filtered out.
+      const unsaved = { ...draft, id: crypto.randomUUID(), reason };
+      setUnsavedDrafts((current) => [unsaved, ...current]);
+    } else {
+      setNotice(`${reason} Nothing was deleted.`);
+    }
   };
 
   const handleAnnotationImport = async (file: File) => {
@@ -1242,7 +1264,8 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
             {panel === "notes" && <NotesPanel annotations={annotations} notice={notice} onNavigate={(annotation) => {
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
-            }} onDelete={deleteAnnotation} onEdit={editAnnotation} onImport={handleAnnotationImport} book={book} />}
+            }} onChange={updateAnnotation} onImport={handleAnnotationImport} book={book}
+              unsavedDrafts={unsavedDrafts} onDismiss={(id) => setUnsavedDrafts((drafts) => drafts.filter((draft) => draft.id !== id))} />}
             {panel === "appearance" && preferences && <AppearancePanel preferences={preferences} onChange={updatePreferences} />}
             {panel === "search" && <SearchPanel query={query} results={searchResults} activeIndex={activeSearchIndex} searching={searching} onQuery={setQuery} onSubmit={runSearch} onNavigate={(index) => navigateSearchResult(index)} />}
           </aside>
@@ -1338,14 +1361,15 @@ function TocItems({ items, onNavigate }: { items: ManifestLinkJson[]; onNavigate
   );
 }
 
-function NotesPanel({ book, annotations, notice, onNavigate, onDelete, onEdit, onImport }: {
+function NotesPanel({ book, annotations, notice, onNavigate, onChange, onImport, unsavedDrafts, onDismiss }: {
   book: BookRecord;
   annotations: AnnotationRecord[];
   notice: string;
   onNavigate: (annotation: AnnotationRecord) => void;
-  onDelete: (id: string) => void;
-  onEdit: (id: string, patch: Pick<AnnotationRecord, "note" | "color" | "tags">) => void;
+  onChange: ChangeAnnotation;
   onImport: (file: File) => void;
+  unsavedDrafts: UnsavedDraft[];
+  onDismiss: (id: string) => void;
 }) {
   const importRef = useRef<HTMLInputElement>(null);
   const [filter, setFilter] = useState("");
@@ -1370,38 +1394,56 @@ function NotesPanel({ book, annotations, notice, onNavigate, onDelete, onEdit, o
         if (file) onImport(file);
       }} />
       {notice && <p className="panel-notice" role="status">{notice}</p>}
+      {unsavedDrafts.map((draft) => (
+        <article key={draft.id} className={`annotation-card is-editing color-${draft.color}`}>
+          <p className="panel-notice" role="alert">{draft.reason} Your draft was not saved. Copy it before dismissing it or leaving the reader.</p>
+          <span className="annotation-type">Unsaved draft · {draft.color} highlight</span>
+          <textarea autoFocus readOnly value={draft.note} aria-label="Unsaved annotation note" />
+          <input readOnly value={draft.tags} aria-label="Unsaved annotation tags" />
+          <button className="secondary-button" type="button" onClick={() => onDismiss(draft.id)}>Dismiss draft</button>
+        </article>
+      ))}
       {annotations.length > 0 && <div className="annotation-filters">
         <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter notes or tags" aria-label="Filter notebook" />
         <select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)} aria-label="Filter annotation type"><option value="all">All types</option><option value="highlight">Highlights</option><option value="note">Notes</option><option value="bookmark">Bookmarks</option></select>
       </div>}
       {annotations.length === 0 ? <p className="empty-panel">Select text to highlight it, or press B to bookmark your location.</p> : filtered.length === 0 ? <p className="empty-panel">No notebook entries match this filter.</p> : (
         <div className="annotation-list">
-          {[...filtered].reverse().map((annotation) => <AnnotationCard key={annotation.id} book={book} annotation={annotation} onNavigate={onNavigate} onDelete={onDelete} onEdit={onEdit} />)}
+          {[...filtered].reverse().map((annotation) => <AnnotationCard key={annotation.id} book={book} annotation={annotation} onNavigate={onNavigate} onChange={onChange} />)}
         </div>
       )}
     </div>
   );
 }
 
-function AnnotationCard({ book, annotation, onNavigate, onDelete, onEdit }: {
+function AnnotationCard({ book, annotation, onNavigate, onChange }: {
   book: BookRecord;
   annotation: AnnotationRecord;
   onNavigate: (annotation: AnnotationRecord) => void;
-  onDelete: (id: string) => void;
-  onEdit: (id: string, patch: Pick<AnnotationRecord, "note" | "color" | "tags">) => void;
+  onChange: ChangeAnnotation;
 }) {
-  const [editing, setEditing] = useState(false);
-  const [note, setNote] = useState(annotation.note ?? "");
-  const [color, setColor] = useState<NonNullable<AnnotationRecord["color"]>>(annotation.color ?? "yellow");
-  const [tags, setTags] = useState((annotation.tags ?? []).join(", "));
+  const [draft, setDraft] = useState<(AnnotationDraft & { expected: AnnotationRecord }) | null>(null);
+  const [pending, setPending] = useState(false);
+  const submit = async () => {
+    setPending(true);
+    await onChange(draft?.expected ?? annotation, draft);
+    setDraft(null);
+    setPending(false);
+  };
+  const edit = () => setDraft({
+    expected: annotation, note: annotation.note ?? "", color: annotation.color ?? "yellow", tags: (annotation.tags ?? []).join(", "),
+  });
   const locator = Locator.deserialize(annotation.locator);
   const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${book.title}`, book.author, locator?.title].filter(Boolean).join(", ");
-  if (editing) return <article className="annotation-card is-editing">
+  if (draft) return <article className="annotation-card is-editing">
     <span className="annotation-type">Edit {annotation.type}</span>
-    <textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Add a note" aria-label="Annotation note" />
-    <ColorPicker value={color} onChange={setColor} />
-    <input value={tags} onChange={(event) => setTags(event.target.value)} placeholder="Tags, separated by commas" aria-label="Annotation tags" />
-    <div className="annotation-edit-actions"><button className="primary-button" type="button" onClick={() => { onEdit(annotation.id, { note: note.trim() || undefined, color, tags: parseTags(tags) }); setEditing(false); }}>Save</button><button className="secondary-button" type="button" onClick={() => setEditing(false)}>Cancel</button></div>
+    <textarea disabled={pending} value={draft.note} onChange={(event) => setDraft({ ...draft, note: event.target.value })} placeholder="Add a note" aria-label="Annotation note" />
+    <ColorPicker disabled={pending} value={draft.color} onChange={(color) => setDraft({ ...draft, color })} />
+    <input disabled={pending} value={draft.tags} onChange={(event) => setDraft({ ...draft, tags: event.target.value })} placeholder="Tags, separated by commas" aria-label="Annotation tags" />
+    <div className="annotation-edit-actions">
+      <button className="primary-button" type="button" disabled={pending} onClick={submit}>Save</button>
+      <button className="secondary-button" type="button" disabled={pending} onClick={() => setDraft(null)}>Cancel</button>
+    </div>
   </article>;
   return (
     <article className={`annotation-card color-${annotation.color ?? "yellow"}`}>
@@ -1413,9 +1455,9 @@ function AnnotationCard({ book, annotation, onNavigate, onDelete, onEdit }: {
         <small>{new Date(annotation.createdAt).toLocaleDateString()}</small>
       </button>
       <div className="annotation-actions">
-        <button className="icon-button" type="button" onClick={() => setEditing(true)} aria-label="Edit annotation"><Icon name="edit" /></button>
+        <button className="icon-button" type="button" disabled={pending} onClick={edit} aria-label="Edit annotation"><Icon name="edit" /></button>
         <button className="icon-button" type="button" onClick={() => void navigator.clipboard?.writeText(citation)} aria-label="Copy citation"><Icon name="copy" /></button>
-        <button className="icon-button" type="button" onClick={() => void onDelete(annotation.id)} aria-label="Delete annotation"><Icon name="trash" /></button>
+        <button className="icon-button" type="button" disabled={pending} onClick={submit} aria-label="Delete annotation"><Icon name="trash" /></button>
       </div>
     </article>
   );
@@ -1435,8 +1477,8 @@ function AnnotationArchiveLink({ book, annotations }: { book: BookRecord; annota
   return <a href={url} download={exported.name} title="Experimental W3C EPUB annotation set">Export .annotations</a>;
 }
 
-function ColorPicker({ value, onChange }: { value: NonNullable<AnnotationRecord["color"]>; onChange: (color: NonNullable<AnnotationRecord["color"]>) => void }) {
-  return <div className="color-picker" role="group" aria-label="Highlight color">{(["yellow", "green", "blue", "pink"] as const).map((color) => <button key={color} className={`color-swatch color-${color}`} type="button" aria-label={`${color} highlight`} aria-pressed={value === color} onClick={() => onChange(color)} />)}</div>;
+function ColorPicker({ value, onChange, disabled }: { disabled?: boolean; value: NonNullable<AnnotationRecord["color"]>; onChange: (color: NonNullable<AnnotationRecord["color"]>) => void }) {
+  return <div className="color-picker" role="group" aria-label="Highlight color">{(["yellow", "green", "blue", "pink"] as const).map((color) => <button key={color} disabled={disabled} className={`color-swatch color-${color}`} type="button" aria-label={`${color} highlight`} aria-pressed={value === color} onClick={() => onChange(color)} />)}</div>;
 }
 
 function AppearancePanel({ preferences, onChange }: { preferences: ReaderPreferencesRecord; onChange: (patch: Partial<ReaderPreferencesRecord>) => void }) {

@@ -4,9 +4,9 @@ import { Blob as NodeBlob } from "node:buffer";
 import { strFromU8, unzipSync } from "fflate";
 import { createLibraryBackup } from "./backup";
 import { startReadingSession } from "./reading-session";
-import { db, removeBook } from "./db";
+import { changeAnnotation, db, removeBook } from "./db";
 import * as storage from "./db";
-import type { BookRecord } from "./types";
+import type { AnnotationRecord, BookRecord } from "./types";
 
 const book: BookRecord = {
   id: "continuity-book",
@@ -44,6 +44,70 @@ describe("reading continuity storage", () => {
     expect(await db.sessions.where("bookId").equals(book.id).count()).toBe(1);
     await removeBook(book.id);
     expect(await db.sessions.where("bookId").equals(book.id).count()).toBe(0);
+  });
+});
+
+describe("annotation changes from open readers", () => {
+  const original: AnnotationRecord = {
+    id: "a", bookId: book.id, type: "note", note: "Original", tags: ["first"], color: "blue",
+    locator: { href: "one.xhtml", type: "application/xhtml+xml" }, createdAt: 1, updatedAt: 2,
+  };
+
+  beforeEach(async () => {
+    await db.delete();
+    await db.open();
+    await db.books.add(book);
+    await db.annotations.add(original);
+  });
+
+  it("accepts only one competing edit and protects it from a stale delete in the same millisecond", async () => {
+    using clock = vi.spyOn(Date, "now").mockReturnValue(original.updatedAt);
+    const [first, second] = await Promise.all(["First", "Second"].map(note =>
+      changeAnnotation(book, original, { ...original, note })));
+    const winner = { ...original, note: "First" };
+    expect(first).toEqual({ saved: true, annotation: winner });
+    expect(second).toEqual({ saved: false, annotation: winner });
+    expect(await changeAnnotation(book, original, null)).toEqual({ saved: false, annotation: winner });
+    expect(await db.annotations.toArray()).toEqual([winner]);
+  });
+
+  it.each([{ tags: ["new"] }, { color: "green" as const }, { locator: { ...original.locator, href: "two.xhtml" } }])(
+    "detects a change outside the note body: %o", async (change) => {
+      const current = { ...original, ...change };
+      await db.annotations.put(current);
+      expect(await changeAnnotation(book, original, { note: "Lost" })).toEqual({ saved: false, annotation: current });
+      expect(await db.annotations.get(original.id)).toEqual(current);
+    },
+  );
+
+  it("keeps a deletion through a stale save and backup, and accepts edits to a different annotation", async () => {
+    const other = { ...original, id: "b" };
+    await db.annotations.add(other);
+    expect(await changeAnnotation(book, original, null)).toMatchObject({ saved: true });
+    expect(await changeAnnotation(book, original, { note: "Lost" })).toEqual({ saved: false, annotation: undefined });
+    expect(await changeAnnotation(book, other, { note: "Kept" })).toMatchObject({ saved: true });
+    await db.resources.add({
+      bookId: book.id, path: "__source__.epub", mediaType: "application/epub+zip",
+      blob: new NodeBlob(["generated fixture"]) as unknown as Blob,
+    });
+    const backup = await createLibraryBackup();
+    const [entry] = JSON.parse(strFromU8(unzipSync(new Uint8Array(backup.bytes))["backup.json"])).books;
+    expect(entry.annotations).toMatchObject([{ id: other.id, note: "Kept" }]);
+  });
+
+  it("never changes or returns an annotation owned by a different book", async () => {
+    const other = { ...original, bookId: "other" };
+    await db.annotations.put(other);
+    expect(await changeAnnotation(book, original, { note: "Lost" })).toEqual({ saved: false, annotation: undefined });
+    expect(await changeAnnotation(book, other, null)).toEqual({ saved: false, annotation: undefined });
+    expect(await db.annotations.get(original.id)).toEqual(other);
+  });
+
+  it("rejects an old reader even when a restore kept the exact annotation", async () => {
+    await db.books.put({ ...book, restoreRevision: "new" });
+    expect(await changeAnnotation(book, original, { note: "Lost" })).toBe(false);
+    expect(await changeAnnotation(book, original, null)).toBe(false);
+    expect(await db.annotations.get(original.id)).toEqual(original);
   });
 });
 

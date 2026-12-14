@@ -110,21 +110,49 @@ export async function updateBook(bookId: string, patch: Partial<Omit<BookRecord,
   return updated > 0;
 }
 
+type ReaderStore = "books" | "sessions" | "annotations" | "preferences";
+
 // The reader can finish an edit after a restore. Compare revisions under the
 // same write lock as the mutation, even for an async annotation import.
+function withCurrentBook<T>(book: BookRecord, store: ReaderStore, write: (current: BookRecord) => Promise<T>) {
+  return db.transaction("rw", [db.books, db[store]], async () => {
+    const current = await db.books.get(book.id);
+    if (!current || current.restoreRevision !== book.restoreRevision) return false as const;
+    return write(current);
+  });
+}
+
 export async function saveReaderChange(
   book: BookRecord,
-  store: "books" | "sessions" | "annotations" | "preferences",
+  store: ReaderStore,
   write: (current: BookRecord) => Promise<unknown>,
 ) {
-  const saved = await db.transaction("rw", [db.books, db[store]], async () => {
-    const current = await db.books.get(book.id);
-    if (!current || current.restoreRevision !== book.restoreRevision) return false;
-    // A callback can return false when there is no change to publish.
-    return (await write(current)) !== false;
-  });
+  // A callback can return false when there is no change to publish.
+  const saved = (await withCurrentBook(book, store, write)) !== false;
   if (saved && (store === "books" || store === "sessions")) notifyLibraryChange(book.id);
   return saved;
+}
+
+export function changeAnnotation(
+  book: BookRecord,
+  expected: AnnotationRecord,
+  patch: Pick<AnnotationRecord, "note" | "color" | "tags"> | null,
+) {
+  return withCurrentBook(book, "annotations", async () => {
+    const current = await db.annotations.get(expected.id);
+    if (!current || current.bookId !== book.id) return { saved: false, annotation: undefined };
+    // Edits can share a millisecond. Compare the entire snapshot the reader saw.
+    if (JSON.stringify(current) !== JSON.stringify(expected)) return { saved: false, annotation: current };
+
+    if (!patch) {
+      await db.annotations.delete(current.id);
+      return { saved: true, annotation: undefined };
+    }
+    const { note, color, tags } = patch;
+    const annotation = { ...current, note, color, tags, updatedAt: Date.now() };
+    await db.annotations.put(annotation);
+    return { saved: true, annotation };
+  });
 }
 
 export function saveReadingPosition(book: BookRecord, locator: Locator, progress: number) {

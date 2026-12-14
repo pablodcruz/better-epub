@@ -170,3 +170,69 @@ it("discards a delayed missing-book read after a newer restore was already loade
   });
   expect(reader()).toHaveTextContent("Replacement");
 });
+
+const note = {
+  id: "note", bookId: book.id, type: "note" as const, note: "Original", tags: ["initial"],
+  locator: { href: "one.xhtml", type: "application/xhtml+xml" }, createdAt: 1, updatedAt: 1,
+};
+
+async function openNotes() {
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL() { return "blob:test"; }
+    static revokeObjectURL() {}
+  });
+  await storage.db.annotations.add(note);
+  await openFirst();
+  await act(async () => button("Notes")!.click());
+  await vi.waitFor(() => expect(button("Edit annotation")).toBeVisible());
+}
+
+function enterDraft(label: string, value: string) {
+  const field = document.querySelector(`[aria-label="${label}"]`)!;
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+it.each(["changed", "deleted"])("keeps a draft separate when the annotation was %s in another tab", async (change) => {
+  await openNotes();
+  await act(async () => button("Edit annotation")!.click());
+  await act(async () => {
+    enterDraft("Annotation note", "  My draft\n  ");
+    enterDraft("Annotation tags", "one, two");
+    button("pink highlight")!.click();
+  });
+  const latest = { ...note, note: "Current" };
+  if (change === "changed") await storage.db.annotations.put(latest);
+  else await storage.db.annotations.delete(note.id);
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>(".annotation-edit-actions .primary-button")!.click();
+    await storage.db.annotations.count();
+  });
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=alert]")).toHaveTextContent(change));
+  expect(document.querySelector('[aria-label="Unsaved annotation note"]')).toHaveValue("  My draft\n  ");
+  expect(document.querySelector('[aria-label="Unsaved annotation tags"]')).toHaveValue("one, two");
+  expect(document.querySelector(".notes-panel")).toHaveTextContent("pink highlight");
+  expect(document.querySelector(".annotation-edit-actions")).toBeNull();
+  expect(await storage.db.annotations.toArray()).toEqual(change === "changed" ? [latest] : []);
+  await act(async () => document.querySelector<HTMLButtonElement>(".notes-panel .secondary-button")!.click());
+  expect(document.querySelector(".notes-panel [role=alert]")).toBeNull();
+  if (change === "changed") {
+    await act(async () => button("Edit annotation")!.click());
+    expect(document.querySelector('[aria-label="Annotation note"]')).toHaveValue(latest.note);
+  } else {
+    expect(button("Edit annotation")).toBeNull();
+  }
+});
+
+it("shows the current annotation instead of deleting a newer edit", async () => {
+  await openNotes();
+  const latest = { ...note, note: "Current" };
+  await storage.db.annotations.put(latest);
+  await act(async () => {
+    button("Delete annotation")!.click();
+    await storage.db.annotations.count();
+  });
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("Nothing was deleted"));
+  expect(document.querySelector(".annotation-open")).toHaveTextContent(latest.note);
+  expect(await storage.db.annotations.toArray()).toEqual([latest]);
+});
