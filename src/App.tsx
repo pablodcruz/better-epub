@@ -10,6 +10,7 @@ import { Link, Locator, type Publication } from "@readium/shared";
 import {
   changeAnnotation,
   db,
+  getAnnotationExportSnapshot,
   getPreferences,
   getStorageStatus,
   removeBook,
@@ -1372,6 +1373,23 @@ function NotesPanel({ book, annotations, notice, onNavigate, onChange, onImport,
   onDismiss: (id: string) => void;
 }) {
   const importRef = useRef<HTMLInputElement>(null);
+  const [exportError, setExportError] = useState("");
+  const exportAnnotations = async (format: AnnotationExportFormat | "archive") => {
+    setExportError("");
+    try {
+      const snapshot = await getAnnotationExportSnapshot(book);
+      if (!snapshot) {
+        setExportError("This book was removed or restored in another tab. Nothing was exported. Reopen the book from your library.");
+        return;
+      }
+      const exported = format === "archive"
+        ? createAnnotationArchive(snapshot.book, snapshot.annotations)
+        : createAnnotationExport(snapshot.book, snapshot.annotations, format);
+      downloadBlob(new Blob([exported.content], { type: exported.type }), exported.name);
+    } catch {
+      setExportError("The saved annotations could not be exported. Please try again.");
+    }
+  };
   const [filter, setFilter] = useState("");
   const [kind, setKind] = useState<"all" | AnnotationRecord["type"]>("all");
   const needle = filter.trim().toLocaleLowerCase();
@@ -1383,11 +1401,12 @@ function NotesPanel({ book, annotations, notice, onNavigate, onChange, onImport,
   return (
     <div className="notes-panel">
       <div className="export-row">
-        <AnnotationExportLink book={book} annotations={annotations} format="markdown" label="Export Markdown" />
-        <AnnotationExportLink book={book} annotations={annotations} format="json" label="Export JSON" />
-        <AnnotationArchiveLink book={book} annotations={annotations} />
+        <button type="button" onClick={() => void exportAnnotations("markdown")}>Export Markdown</button>
+        <button type="button" onClick={() => void exportAnnotations("json")}>Export JSON</button>
+        <button type="button" onClick={() => void exportAnnotations("archive")} title="Experimental W3C EPUB annotation set">Export .annotations</button>
         <button type="button" onClick={() => importRef.current?.click()}>Import</button>
       </div>
+      {exportError && <p className="panel-notice" role="alert">{exportError}</p>}
       <input ref={importRef} className="visually-hidden" type="file" accept=".annotations,.json,application/json,application/zip" onChange={(event) => {
         const file = event.target.files?.[0];
         event.target.value = "";
@@ -1461,20 +1480,6 @@ function AnnotationCard({ book, annotation, onNavigate, onChange }: {
       </div>
     </article>
   );
-}
-
-function AnnotationExportLink({ book, annotations, format, label }: { book: BookRecord; annotations: AnnotationRecord[]; format: AnnotationExportFormat; label: string }) {
-  const exported = useMemo(() => createAnnotationExport(book, annotations, format), [book, annotations, format]);
-  const url = useMemo(() => URL.createObjectURL(new Blob([exported.content], { type: exported.type })), [exported]);
-  useEffect(() => () => URL.revokeObjectURL(url), [url]);
-  return <a href={url} download={exported.name}>{label}</a>;
-}
-
-function AnnotationArchiveLink({ book, annotations }: { book: BookRecord; annotations: AnnotationRecord[] }) {
-  const exported = useMemo(() => createAnnotationArchive(book, annotations), [book, annotations]);
-  const url = useMemo(() => URL.createObjectURL(new Blob([exported.content], { type: exported.type })), [exported]);
-  useEffect(() => () => URL.revokeObjectURL(url), [url]);
-  return <a href={url} download={exported.name} title="Experimental W3C EPUB annotation set">Export .annotations</a>;
 }
 
 function ColorPicker({ value, onChange, disabled }: { disabled?: boolean; value: NonNullable<AnnotationRecord["color"]>; onChange: (color: NonNullable<AnnotationRecord["color"]>) => void }) {

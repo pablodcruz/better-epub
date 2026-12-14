@@ -1,3 +1,4 @@
+import { strFromU8, unzipSync } from "fflate";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -177,14 +178,25 @@ const note = {
 };
 
 async function openNotes() {
+  const urls = new Map<string, Blob>();
+  const downloads: File[] = [];
   vi.stubGlobal("URL", class extends URL {
-    static createObjectURL() { return "blob:test"; }
-    static revokeObjectURL() {}
+    static createObjectURL(blob: Blob) {
+      const url = `blob:${crypto.randomUUID()}`;
+      urls.set(url, blob);
+      return url;
+    }
+    static revokeObjectURL(url: string) { urls.delete(url); }
+  });
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+    const blob = urls.get(this.href)!;
+    downloads.push(new File([blob], this.download, { type: blob.type }));
   });
   await storage.db.annotations.add(note);
   await openFirst();
   await act(async () => button("Notes")!.click());
   await vi.waitFor(() => expect(button("Edit annotation")).toBeVisible());
+  return downloads;
 }
 
 function enterDraft(label: string, value: string) {
@@ -235,4 +247,67 @@ it("shows the current annotation instead of deleting a newer edit", async () => 
   await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("Nothing was deleted"));
   expect(document.querySelector(".annotation-open")).toHaveTextContent(latest.note);
   expect(await storage.db.annotations.toArray()).toEqual([latest]);
+});
+
+async function clickExport(format: string) {
+  const actions = document.querySelectorAll<HTMLElement>(".export-row > *");
+  await act(async () => {
+    Array.from(actions).find(action => action.textContent === `Export ${format}`)!.click();
+    await storage.db.annotations.count();
+  });
+}
+
+it.each([
+  ["JSON", "first-annotations.json"],
+  ["Markdown", "first-annotations.md"],
+  [".annotations", "first.annotations"],
+])("exports the latest saved notebook as %s without disturbing a filtered draft", async (format, filename) => {
+  const removed = { ...note, id: "removed", note: "Deleted" };
+  await storage.db.annotations.add(removed);
+  const downloads = await openNotes();
+  await act(async () => enterDraft("Filter notebook", "Original"));
+  await act(async () => button("Edit annotation")!.click());
+  await act(async () => enterDraft("Annotation note", "Draft"));
+
+  // The other tab commits changes without notifying the open panel.
+  const edited = { ...note, note: "Edited", tags: ["new"], color: "green" as const };
+  const added = { ...note, id: "added", note: "Added", createdAt: 2, updatedAt: 2 };
+  const unrelated = { ...note, id: "foreign", bookId: other.id, note: "Unrelated" };
+  await storage.db.annotations.delete(removed.id);
+  await storage.db.annotations.bulkPut([edited, added, unrelated]);
+
+  await clickExport(format);
+  await vi.waitFor(() => expect(downloads).toHaveLength(1));
+  const [file] = downloads;
+  expect(file.name).toBe(filename);
+  if (format === "JSON") {
+    expect(JSON.parse(await file.text()).annotations).toEqual([edited, added]);
+  } else if (format === "Markdown") {
+    const text = await file.text();
+    expect(text).toMatch(/Edited.*Added/s);
+    expect(text).not.toMatch(/Original|Deleted|Draft|Unrelated/);
+  } else {
+    const archive = unzipSync(new Uint8Array(await file.arrayBuffer()));
+    const set = JSON.parse(strFromU8(archive["annotations.json"]));
+    expect(set.items).toMatchObject([
+      { body: { value: edited.note, tags: edited.tags, color: edited.color } },
+      { body: { value: added.note } },
+    ]);
+  }
+  expect(document.querySelector('[aria-label="Filter notebook"]')).toHaveValue("Original");
+  expect(document.querySelector('[aria-label="Annotation note"]')).toHaveValue("Draft");
+  expect(await storage.db.annotations.bulkGet([edited.id, added.id, unrelated.id, removed.id]))
+    .toEqual([edited, added, unrelated, undefined]);
+});
+
+it.each(["removed", "restored", "read error"])("stops a notebook export after %s", async (change) => {
+  const downloads = await openNotes();
+  if (change === "removed") await storage.removeBook(book.id);
+  else if (change === "restored") await storage.db.books.put(replacement);
+  else vi.spyOn(storage, "getAnnotationExportSnapshot").mockRejectedValueOnce(new Error("Read failed"));
+
+  await clickExport("JSON");
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=alert]"))
+    .toHaveTextContent(change === "read error" ? "could not be exported" : change));
+  expect(downloads).toHaveLength(0);
 });

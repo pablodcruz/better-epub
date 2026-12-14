@@ -133,6 +133,16 @@ export async function saveReaderChange(
   return saved;
 }
 
+export function getAnnotationExportSnapshot(book: BookRecord) {
+  // A restore must not replace the annotations between checking the book and reading its notes.
+  return db.transaction("r", db.books, db.annotations, async () => {
+    const current = await db.books.get(book.id);
+    if (!current || current.restoreRevision !== book.restoreRevision || current.importedAt !== book.importedAt) return;
+    const annotations = await db.annotations.where("bookId").equals(book.id).sortBy("createdAt");
+    return { book: current, annotations };
+  });
+}
+
 export function changeAnnotation(
   book: BookRecord,
   expected: AnnotationRecord,

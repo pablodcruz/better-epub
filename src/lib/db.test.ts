@@ -4,7 +4,7 @@ import { Blob as NodeBlob } from "node:buffer";
 import { strFromU8, unzipSync } from "fflate";
 import { createLibraryBackup } from "./backup";
 import { startReadingSession } from "./reading-session";
-import { changeAnnotation, db, removeBook } from "./db";
+import { changeAnnotation, db, getAnnotationExportSnapshot, removeBook } from "./db";
 import * as storage from "./db";
 import type { AnnotationRecord, BookRecord } from "./types";
 
@@ -101,6 +101,29 @@ describe("annotation changes from open readers", () => {
     expect(await changeAnnotation(book, original, { note: "Lost" })).toEqual({ saved: false, annotation: undefined });
     expect(await changeAnnotation(book, other, null)).toEqual({ saved: false, annotation: undefined });
     expect(await db.annotations.get(original.id)).toEqual(other);
+  });
+
+  it("keeps a restore queued after the book read out of the export snapshot", async () => {
+    const restored = { ...book, restoreRevision: "new" };
+    const replacement = { ...original, note: "Restored" };
+    let writer: Promise<void> | undefined;
+    const queueRestore = (current: BookRecord) => {
+      // Start an independent write before the export requests its annotations.
+      writer = db.transaction("rw!", db.books, db.annotations, async () => {
+        await db.books.put(restored);
+        await db.annotations.put(replacement);
+      });
+      return current;
+    };
+    db.books.hook("reading", queueRestore);
+    try {
+      expect(await getAnnotationExportSnapshot(book)).toEqual({ book, annotations: [original] });
+    } finally {
+      db.books.hook("reading").unsubscribe(queueRestore);
+      await writer;
+    }
+    expect(await getAnnotationExportSnapshot(book)).toBeUndefined();
+    expect(await getAnnotationExportSnapshot(restored)).toEqual({ book: restored, annotations: [replacement] });
   });
 
   it("rejects an old reader even when a restore kept the exact annotation", async () => {
