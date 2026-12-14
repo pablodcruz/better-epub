@@ -87,11 +87,20 @@ export async function saveImportedBook(book: BookRecord, resources: ResourceReco
   return added;
 }
 
-export async function removeBook(bookId: string) {
-  await db.transaction(
+export async function removeBook(book: BookRecord) {
+  const bookId = book.id;
+  const result = await db.transaction<"removed" | "missing" | "replaced">(
     "rw",
     [db.books, db.resources, db.annotations, db.preferences, db.sessions],
     async () => {
+      // Restores and fresh imports can reuse an ID. Check the copy the user
+      // confirmed under the delete lock, allowing ordinary reading updates.
+      const current = await db.books.get(bookId);
+      if (!current) return "missing";
+      if (current.restoreRevision !== book.restoreRevision || current.importedAt !== book.importedAt ||
+          current.title !== book.title || current.author !== book.author || current.size !== book.size ||
+          current.manifest.metadata.identifier !== book.manifest.metadata.identifier) return "replaced";
+
       await Promise.all([
         db.books.delete(bookId),
         db.resources.where("bookId").equals(bookId).delete(),
@@ -99,9 +108,11 @@ export async function removeBook(bookId: string) {
         db.preferences.delete(bookId),
         db.sessions.where("bookId").equals(bookId).delete(),
       ]);
+      return "removed";
     },
   );
-  notifyLibraryChange(bookId);
+  if (result === "removed") notifyLibraryChange(bookId);
+  return result;
 }
 
 export async function updateBook(bookId: string, patch: Partial<Omit<BookRecord, "manifest">>) {

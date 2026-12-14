@@ -24,26 +24,75 @@ const book: BookRecord = {
   },
 };
 
-describe("reading continuity storage", () => {
+describe("confirmed book removal", () => {
   beforeEach(async () => {
     await db.delete();
     await db.open();
   });
 
-  it("stores reading sessions and removes them with their book", async () => {
-    await db.books.put(book);
-    await db.sessions.put({
-      id: "session-1",
-      bookId: book.id,
-      startedAt: 100,
-      endedAt: 1_000,
-      startProgress: 0.2,
-      endProgress: 0.25,
-    });
+  const snapshot = () => Promise.all(db.tables.map(table => table.toArray()));
 
-    expect(await db.sessions.where("bookId").equals(book.id).count()).toBe(1);
-    await removeBook(book.id);
-    expect(await db.sessions.where("bookId").equals(book.id).count()).toBe(0);
+  async function storeCopy(copy: BookRecord) {
+    const bookId = copy.id;
+    await storage.saveImportedBook(copy, [{
+      bookId, path: "__source__.epub", mediaType: "application/epub+zip",
+      blob: new NodeBlob([copy.title]) as unknown as Blob,
+    }]);
+    await db.annotations.put({
+      id: `note-${bookId}`, bookId, type: "note", note: "Saved", createdAt: 1, updatedAt: 2,
+      locator: { href: "one.xhtml", type: "application/xhtml+xml" },
+    });
+    await db.sessions.put({
+      id: `session-${bookId}`, bookId, startedAt: 100, endedAt: 1_000, startProgress: 0.2, endProgress: 0.25,
+    });
+  }
+
+  it("removes only the confirmed book and its data even after a reading update", async () => {
+    await storeCopy({ ...book, id: "other" });
+    const other = await snapshot();
+    await storeCopy({ ...book, progress: 0.5, lastOpenedAt: 42 });
+    expect(await removeBook(book)).toBe("removed");
+    expect(await snapshot()).toEqual(other);
+  });
+
+  it.each([
+    { restoreRevision: "new" },
+    { importedAt: 2 },
+    { title: "Another title" },
+    { author: "Another author" },
+  ])("preserves all stores after a same-ID replacement with %o", async (changes) => {
+    await storeCopy({ ...book, ...changes });
+    const before = await snapshot();
+    expect(await removeBook(book)).toBe("replaced");
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("leaves any remaining data alone if the book is already gone", async () => {
+    await storeCopy(book);
+    await db.books.delete(book.id);
+    const before = await snapshot();
+    expect(await removeBook(book)).toBe("missing");
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("keeps a replacement queued during the identity check out of the deletion", async () => {
+    await storeCopy(book);
+    const restored = { ...book, restoreRevision: "new" };
+    let writer: Promise<void> | undefined;
+    const queueRestore = (current: BookRecord) => {
+      writer = db.transaction("rw!", db.books, async () => {
+        await db.books.put(restored);
+      });
+      return current;
+    };
+    db.books.hook("reading", queueRestore);
+    try {
+      expect(await removeBook(book)).toBe("removed");
+    } finally {
+      db.books.hook("reading").unsubscribe(queueRestore);
+      await writer;
+    }
+    expect(await db.books.get(book.id)).toEqual(restored);
   });
 });
 
@@ -270,7 +319,7 @@ describe("reader save timing", () => {
     session.positionChanged(latest);
     const replacement = { ...opened, restoreRevision: "newer" };
     if (change === "restore") await db.books.put(replacement);
-    else await removeBook(opened.id);
+    else await removeBook(opened);
     await session.finish();
     vi.advanceTimersByTime(500);
     expect(await db.books.get(opened.id)).toEqual(change === "restore" ? replacement : undefined);

@@ -246,9 +246,12 @@ export default function App() {
 
   const handleDelete = useCallback(async (book: BookRecord) => {
     if (!window.confirm(`Remove “${book.title}” and its local notes?`)) return;
-    await removeBook(book.id);
+    const result = await removeBook(book);
+    if (result === "missing") setMessage(REMOVED_BOOK);
+    else if (result === "replaced") setMessage(`“${book.title}” was replaced in another tab. Nothing was deleted.`);
+    else setMessage("");
     await refresh();
-  }, [refresh]);
+  }, [refresh, setMessage]);
 
   if (selection?.opening) return <LoadingScreen label="Opening book…" />;
 
@@ -559,7 +562,7 @@ function LibraryView({
             {visibleBooks.length === 0 ? <div className="empty-library-filter"><h3>No books found</h3><p>Try a different search or reading status.</p><button className="secondary-button" type="button" onClick={() => { setLibraryQuery(""); setLibraryFilter("all"); }}>Clear filters</button></div> :
             <div className="book-grid">
               {visibleBooks.map((book) => (
-                <BookCard key={`${book.id}:${book.restoreRevision ?? ""}`} book={book} onOpen={() => onOpen(book.id)} onDelete={() => onDelete(book)} />
+                <BookCard key={`${book.id}:${book.importedAt}:${book.restoreRevision ?? ""}`} book={book} onOpen={() => onOpen(book.id)} onDelete={() => onDelete(book)} />
               ))}
               <button className="add-book-card" type="button" onClick={() => inputRef.current?.click()}>
                 <Icon name="plus" />

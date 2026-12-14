@@ -104,9 +104,38 @@ it("uses legacy page positions for the whole shelf without rewriting the library
   expect(await storage.db.sessions.count()).toBe(0);
 });
 
+it("refreshes a stale shelf and requires a new confirmation to remove a replacement", async () => {
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  await storage.db.books.put(replacement);
+  await act(async () => button("Remove First")!.click());
+  expect(confirm).toHaveBeenCalledExactlyOnceWith("Remove “First” and its local notes?");
+  await vi.waitFor(() => expect(button("Open Replacement")).toBeVisible());
+  expect(shelf()).toHaveTextContent(/replaced.*Nothing was deleted/);
+  expect(await storage.db.books.get(book.id)).toEqual(replacement);
+
+  confirm.mockReturnValueOnce(false);
+  await act(async () => button("Remove Replacement")!.click());
+  expect(confirm).toHaveBeenLastCalledWith("Remove “Replacement” and its local notes?");
+  expect(await storage.db.books.get(book.id)).toEqual(replacement);
+  await act(async () => button("Remove Replacement")!.click());
+  await vi.waitFor(() => expect(button("Open Replacement")).toBeNull());
+  expect(button("Open Other")).toBeVisible();
+  expect(shelf()).not.toHaveTextContent("Nothing was deleted");
+  expect(await storage.db.books.toArray()).toEqual([other]);
+});
+
+it("reports a missing book and clears its stale card after confirmation", async () => {
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  await storage.removeBook(book);
+  await act(async () => button("Remove First")!.click());
+  await vi.waitFor(() => expect(button("Open First")).toBeNull());
+  expect(shelf()).toHaveTextContent(/removed from your library/);
+  expect(button("Open Other")).toBeVisible();
+});
+
 it("returns to the remaining books and never auto-opens a later replacement", async () => {
   await openFirst();
-  await storage.removeBook(book.id);
+  await storage.removeBook(book);
   await act(refresh);
   expect(button("Open Other")).toBeVisible();
   expect(shelf()).toHaveTextContent(/removed from your library/);
@@ -121,7 +150,7 @@ it("returns to the remaining books and never auto-opens a later replacement", as
 
 it("keeps reading across unrelated removal and same-ID restore", async () => {
   await openFirst();
-  await storage.removeBook(other.id);
+  await storage.removeBook(other);
   await act(refresh);
   expect(reader()).toHaveTextContent("First");
   await storage.db.books.put(replacement);
@@ -130,12 +159,12 @@ it("keeps reading across unrelated removal and same-ID restore", async () => {
 });
 
 it("cancels an in-flight open when the last book disappears", async () => {
-  await storage.removeBook(other.id);
+  await storage.removeBook(other);
   let finish!: (found: boolean) => void;
   const opening = new Promise<boolean>((resolve) => { finish = resolve; });
   vi.spyOn(storage, "updateBook").mockReturnValueOnce(opening);
   await act(async () => button("Open First")!.click());
-  await storage.removeBook(book.id);
+  await storage.removeBook(book);
   await act(refresh);
   expect(shelf()).toHaveTextContent("Bring your own books");
   await storage.db.books.put(replacement);
@@ -145,7 +174,7 @@ it("cancels an in-flight open when the last book disappears", async () => {
 });
 
 it("handles a stale shelf before the removal notification arrives", async () => {
-  await storage.removeBook(book.id);
+  await storage.removeBook(book);
   await act(async () => button("Open First")!.click());
   await vi.waitFor(() => expect(shelf()).toHaveTextContent(/removed from your library/));
   await vi.waitFor(() => expect(button("Open First")).toBeNull());
@@ -159,7 +188,7 @@ it("discards a delayed missing-book read after a newer restore was already loade
     await held;
     return { persisted: false, usage: 0, quota: 0 };
   });
-  await storage.removeBook(book.id);
+  await storage.removeBook(book);
   // The next write runs after the outstanding books read in IndexedDB.
   const oldRead = refresh();
   await storage.db.books.put(replacement);
@@ -302,7 +331,7 @@ it.each([
 
 it.each(["removed", "restored", "read error"])("stops a notebook export after %s", async (change) => {
   const downloads = await openNotes();
-  if (change === "removed") await storage.removeBook(book.id);
+  if (change === "removed") await storage.removeBook(book);
   else if (change === "restored") await storage.db.books.put(replacement);
   else vi.spyOn(storage, "getAnnotationExportSnapshot").mockRejectedValueOnce(new Error("Read failed"));
 
