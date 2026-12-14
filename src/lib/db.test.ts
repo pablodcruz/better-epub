@@ -175,10 +175,13 @@ describe("annotation changes from open readers", () => {
     expect(await getAnnotationExportSnapshot(restored)).toEqual({ book: restored, annotations: [replacement] });
   });
 
-  it("rejects an old reader even when a restore kept the exact annotation", async () => {
-    await db.books.put({ ...book, restoreRevision: "new" });
+  it.each([
+    { restoreRevision: "new" }, { importRevision: "new" }, { importedAt: 2 }, { title: "New legacy copy" },
+  ])("rejects an old reader even when a replacement kept the exact annotation %o", async changes => {
+    await db.books.put({ ...book, ...changes });
     expect(await changeAnnotation(book, original, { note: "Lost" })).toBe(false);
     expect(await changeAnnotation(book, original, null)).toBe(false);
+    expect(await getAnnotationExportSnapshot(book)).toBeUndefined();
     expect(await db.annotations.get(original.id)).toEqual(original);
   });
 });
@@ -291,7 +294,8 @@ describe("reader save timing", () => {
   });
 
   it("flushes short sessions on hide, keeps passive timestamps and allows later turns", async () => {
-    const session = startReadingSession(opened);
+    const onStale = vi.fn();
+    const session = startReadingSession(opened, onStale);
     session.positionChanged(location(0.02));
     await session.persist();
     expect(await db.books.get(opened.id)).toEqual(opened);
@@ -302,6 +306,7 @@ describe("reader save timing", () => {
     await session.finish();
     expect(await db.books.get(opened.id)).toMatchObject({ progress: 0.52 });
     expect(await db.sessions.count()).toBe(0);
+    expect(onStale).not.toHaveBeenCalled();
   });
 
   it("reports a failed write and leaves the previous position intact", async () => {

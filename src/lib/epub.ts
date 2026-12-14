@@ -189,6 +189,7 @@ export async function importEpub(file: File): Promise<ImportedBook> {
   return {
     book: {
       id,
+      importRevision: crypto.randomUUID(),
       title,
       author,
       description,

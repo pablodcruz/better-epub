@@ -9,7 +9,7 @@ function completed(write: Promise<boolean>) {
   return write.then(() => true, () => false);
 }
 
-export function startReadingSession(book: BookRecord) {
+export function startReadingSession(book: BookRecord, onStale?: () => void) {
   const id = crypto.randomUUID();
   const startedAt = Date.now();
   const startProgress = legacyPageProgress(book) ?? book.progress;
@@ -22,7 +22,7 @@ export function startReadingSession(book: BookRecord) {
   function flushPosition() {
     if (!pending) return;
     window.clearTimeout(timer);
-    saving = completed(saveReadingPosition(book, pending, progress));
+    saving = completed(saveReadingPosition(book, pending, progress, onStale));
     pending = undefined;
   }
 
@@ -49,7 +49,7 @@ export function startReadingSession(book: BookRecord) {
     const endedAt = Date.now();
     const snapshot = { id, bookId: book.id, startedAt, endedAt, startProgress, endProgress: progress };
     const history = endedAt - startedAt >= 5_000
-      ? completed(saveReaderChange(book, "sessions", () => db.sessions.put(snapshot)))
+      ? completed(saveReaderChange(book, "sessions", () => db.sessions.put(snapshot), onStale))
       : undefined;
     // Include a position write already in flight when the debounce timer fired.
     const results = await Promise.all([saving, history]);

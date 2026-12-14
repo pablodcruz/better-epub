@@ -87,6 +87,15 @@ export async function saveImportedBook(book: BookRecord, resources: ResourceReco
   return added;
 }
 
+// A fresh import can reuse the ID, timestamp and all metadata. Keep the
+// immutable fields for older libraries, never progress or lastOpenedAt.
+export function bookCopyKey(book: BookRecord) {
+  return JSON.stringify([
+    book.id, book.importRevision, book.restoreRevision, book.importedAt,
+    book.title, book.author, book.size, book.manifest.metadata.identifier,
+  ]);
+}
+
 export async function removeBook(book: BookRecord) {
   const bookId = book.id;
   const result = await db.transaction<"removed" | "missing" | "replaced">(
@@ -97,9 +106,7 @@ export async function removeBook(book: BookRecord) {
       // confirmed under the delete lock, allowing ordinary reading updates.
       const current = await db.books.get(bookId);
       if (!current) return "missing";
-      if (current.restoreRevision !== book.restoreRevision || current.importedAt !== book.importedAt ||
-          current.title !== book.title || current.author !== book.author || current.size !== book.size ||
-          current.manifest.metadata.identifier !== book.manifest.metadata.identifier) return "replaced";
+      if (bookCopyKey(current) !== bookCopyKey(book)) return "replaced";
 
       await Promise.all([
         db.books.delete(bookId),
@@ -115,20 +122,18 @@ export async function removeBook(book: BookRecord) {
   return result;
 }
 
-export async function updateBook(bookId: string, patch: Partial<Omit<BookRecord, "manifest">>) {
-  const updated = await db.books.where("id").equals(bookId).modify((current) => { Object.assign(current, patch); });
-  if (updated) notifyLibraryChange(bookId);
-  return updated > 0;
+export function updateBook(book: BookRecord, patch: Partial<Pick<BookRecord, "lastOpenedAt" | "lastLocator" | "progress">>) {
+  return saveReaderChange(book, "books", current => db.books.put({ ...current, ...patch }));
 }
 
 type ReaderStore = "books" | "sessions" | "annotations" | "preferences";
 
-// The reader can finish an edit after a restore. Compare revisions under the
-// same write lock as the mutation, even for an async annotation import.
+// A tab can miss the entire remove/import sequence. Check the copy under
+// the same write lock as the mutation, even for an async annotation import.
 function withCurrentBook<T>(book: BookRecord, store: ReaderStore, write: (current: BookRecord) => Promise<T>) {
   return db.transaction("rw", [db.books, db[store]], async () => {
     const current = await db.books.get(book.id);
-    if (!current || current.restoreRevision !== book.restoreRevision) return false as const;
+    if (!current || bookCopyKey(current) !== bookCopyKey(book)) return false as const;
     return write(current);
   });
 }
@@ -137,18 +142,21 @@ export async function saveReaderChange(
   book: BookRecord,
   store: ReaderStore,
   write: (current: BookRecord) => Promise<unknown>,
+  onStale?: () => void,
 ) {
-  // A callback can return false when there is no change to publish.
-  const saved = (await withCurrentBook(book, store, write)) !== false;
+  // Distinguish a stale copy from a callback that found no change to save.
+  const result = await withCurrentBook(book, store, async current => (await write(current)) === false ? "unchanged" : "saved");
+  if (result === false) onStale?.();
+  const saved = result === "saved";
   if (saved && (store === "books" || store === "sessions")) notifyLibraryChange(book.id);
   return saved;
 }
 
 export function getAnnotationExportSnapshot(book: BookRecord) {
-  // A restore must not replace the annotations between checking the book and reading its notes.
+  // Read the copy and its notes in a single snapshot.
   return db.transaction("r", db.books, db.annotations, async () => {
     const current = await db.books.get(book.id);
-    if (!current || current.restoreRevision !== book.restoreRevision || current.importedAt !== book.importedAt) return;
+    if (!current || bookCopyKey(current) !== bookCopyKey(book)) return;
     const annotations = await db.annotations.where("bookId").equals(book.id).sortBy("createdAt");
     return { book: current, annotations };
   });
@@ -176,7 +184,7 @@ export function changeAnnotation(
   });
 }
 
-export function saveReadingPosition(book: BookRecord, locator: Locator, progress: number) {
+export function saveReadingPosition(book: BookRecord, locator: Locator, progress: number, onStale?: () => void) {
   const next = locator.serialize();
   return saveReaderChange(book, "books", async (current) => {
     // Readium can report the existing locator as soon as its frame is ready.
@@ -188,7 +196,7 @@ export function saveReadingPosition(book: BookRecord, locator: Locator, progress
     const lastOpenedAt = samePosition ? current.lastOpenedAt : Date.now();
     await db.books.put({ ...current, lastLocator: next, progress, lastOpenedAt });
     return true;
-  });
+  }, onStale);
 }
 
 export function subscribeLibraryChanges(listener: (bookId?: string) => void) {

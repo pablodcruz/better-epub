@@ -32,7 +32,9 @@ export interface StoredManifest {
 
 export interface BookRecord {
   id: string;
-  // Local generation used to invalidate open readers when this book is restored.
+  // Local only. Existing books may predate import revisions. Restore also
+  // marks a reviewed position, which a fresh import does not have.
+  importRevision?: string;
   restoreRevision?: string;
   title: string;
   author: string;

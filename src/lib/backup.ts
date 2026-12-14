@@ -64,7 +64,7 @@ export async function createLibraryBackup() {
     }
     const entries: { state: BackupBookState; blob: Blob }[] = [];
 
-    for (const { restoreRevision: _revision, ...book } of books) {
+    for (const { importRevision: _import, restoreRevision: _restore, ...book } of books) {
       const [source, annotations, storedPreferences, sessions] = await Promise.all([
         db.resources.get([book.id, "__source__.epub"]),
         db.annotations.where("bookId").equals(book.id).toArray(),
@@ -321,7 +321,8 @@ function parseManifest(source: string): BackupManifest {
     if (bookIds.has(id)) throw new Error("The backup contains a duplicate book.");
     bookIds.add(id);
     if (typeof state.book.title !== "string" || !state.book.title.trim()) throw new Error("A backup book has no title.");
-    // Only the local database can attest that this book has been restored.
+    // Only the local database can identify an imported or restored copy.
+    delete state.book.importRevision;
     delete state.book.restoreRevision;
     checkIdentities(state.annotations, id, annotationIds);
     checkIdentities(state.sessions, id, sessionIds);

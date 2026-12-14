@@ -1,10 +1,12 @@
 import { Blob as NodeBlob } from "node:buffer";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Locator } from "@readium/shared";
-import { unzipSync, zipSync } from "fflate";
-import { db, saveImportedBook, updateBook } from "./db";
+import { strFromU8, unzipSync, zipSync } from "fflate";
+import { createLibraryBackup } from "./backup";
+import { db, getAnnotationExportSnapshot, removeBook, saveImportedBook, saveReaderChange, updateBook } from "./db";
 import { assertSecureImportSupport, importEpub } from "./epub";
 import { resolveArchivePath } from "./paths";
+import { startReadingSession } from "./reading-session";
 
 function makeEpub(overrides: Record<string, string> = {}) {
   const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
@@ -99,7 +101,7 @@ describe("EPUB import", () => {
     });
     expect(locator).toBeDefined();
     const serialized = locator!.serialize();
-    await updateBook(imported.book.id, { lastLocator: serialized, progress: 0.314159 });
+    await updateBook(imported.book, { lastLocator: serialized, progress: 0.314159 });
     await db.annotations.put({
       id: "highlight-1",
       bookId: imported.book.id,
@@ -147,7 +149,7 @@ describe("EPUB import", () => {
       type: "application/xhtml+xml",
       locations: { progression: 0.75, totalProgression: 0.6, position: 7 },
     })!;
-    await updateBook(firstImport.book.id, { lastLocator: locator.serialize(), progress: 0.6, lastOpenedAt: 321 });
+    await updateBook(firstImport.book, { lastLocator: locator.serialize(), progress: 0.6, lastOpenedAt: 321 });
     await db.annotations.put({
       id: "note-1",
       bookId: firstImport.book.id,
@@ -165,6 +167,7 @@ describe("EPUB import", () => {
     await saveImportedBook(refreshedImport.book, refreshedImport.resources);
 
     expect(await db.books.get(firstImport.book.id)).toMatchObject({
+      importRevision: firstImport.book.importRevision,
       progress: 0.6,
       lastOpenedAt: 321,
       lastLocator: locator.serialize(),
@@ -188,6 +191,47 @@ describe("EPUB import", () => {
     expect((await db.annotations.get("citation"))?.note).toBe("River");
     const stored = await db.resources.get([id, "__source__.epub"]);
     expect(await stored!.blob.arrayBuffer()).toEqual(await a.arrayBuffer());
+  });
+
+  it.each(["Ocean", "River"])("protects a same-millisecond reimport of %s from an old River reader", async text => {
+    using clock = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const chapter = "OPS/text/chapter.xhtml";
+    const load = (body: string) => importForStorage(makeEpub({ [chapter]: `<html><body>${body}</body></html>` }));
+    const first = await load("River");
+    const old = first.book;
+    await saveImportedBook(old, first.resources);
+    const onStale = vi.fn();
+    const session = startReadingSession(old, onStale);
+    const locator = Locator.deserialize({ href: chapter, type: "application/xhtml+xml", locations: { progression: 0.5 } })!;
+    expect(await removeBook(old)).toBe("removed");
+    const { book, resources } = await load(text);
+    expect(book).toEqual({ ...old, importRevision: expect.any(String) });
+    expect(book.importRevision).not.toBe(old.importRevision);
+    await saveImportedBook(book, resources);
+
+    // No notifications reached the old tab. Its queued turn and history,
+    // bookmark, appearance change, export and removal all target the old copy.
+    clock.mockReturnValue(Date.now() + 6_000);
+    session.positionChanged(locator);
+    await session.finish();
+    expect(onStale).toHaveBeenCalled();
+    const mark = { id: "mark", bookId: old.id, type: "bookmark" as const, locator: locator.serialize(), createdAt: 1, updatedAt: 1 };
+    expect(await saveReaderChange(old, "annotations", () => db.annotations.put(mark))).toBe(false);
+    expect(await saveReaderChange(old, "preferences", () => db.preferences.update(old.id, { theme: "night" }))).toBe(false);
+    expect(await getAnnotationExportSnapshot(old)).toBeUndefined();
+    expect(await removeBook(old)).toBe("replaced");
+    expect(await db.books.get(book.id)).toEqual(book);
+    const backup = await createLibraryBackup();
+    const [state] = JSON.parse(strFromU8(unzipSync(new Uint8Array(backup.bytes))["backup.json"])).books;
+    expect(state).toMatchObject({ book: { progress: 0 }, preferences: { theme: "paper" }, annotations: [], sessions: [] });
+    expect(state.book).not.toHaveProperty("importRevision");
+
+    // This is a genuinely fresh import. Its initial layout is writable.
+    const fresh = startReadingSession(book);
+    expect(fresh.positionChanged(locator, "layout")).toBe(true);
+    await fresh.finish();
+    expect(await saveReaderChange(book, "annotations", () => db.annotations.put(mark))).toBe(true);
+    expect(await getAnnotationExportSnapshot(book)).toMatchObject({ book: { progress: 0.5 }, annotations: [mark] });
   });
 
   it("keeps the local record when the original cannot be read or is missing", async () => {

@@ -158,6 +158,30 @@ it("keeps reading across unrelated removal and same-ID restore", async () => {
   expect(reader()).toHaveTextContent("Replacement");
 });
 
+it("returns to the shelf after a missed removal instead of attaching the reader to a reimport", async () => {
+  await openFirst();
+  const opened = (await storage.db.books.get(book.id))!;
+  await storage.db.books.put({ ...opened, progress: 0.7 });
+  await act(refresh);
+  expect(reader()).toHaveTextContent("First");
+  const reimport = { ...book, importRevision: "fresh" };
+  await storage.db.books.put(reimport);
+  await act(refresh);
+  expect(shelf()).toHaveTextContent(/replaced in another tab/);
+  expect(reader()).toBeNull();
+  expect(await storage.db.books.get(book.id)).toEqual(reimport);
+  await openFirst();
+});
+
+it("does not mark the replacement as opened from a stale card", async () => {
+  const reimport = { ...book, title: "Another", importRevision: "fresh" };
+  await storage.db.books.put(reimport);
+  await act(async () => button("Open First")!.click());
+  await vi.waitFor(() => expect(button("Open Another")).toBeVisible());
+  expect(shelf()).toHaveTextContent(/replaced/);
+  expect(await storage.db.books.get(book.id)).toEqual(reimport);
+});
+
 it("cancels an in-flight open when the last book disappears", async () => {
   await storage.removeBook(other);
   let finish!: (found: boolean) => void;
@@ -329,10 +353,23 @@ it.each([
     .toEqual([edited, added, unrelated, undefined]);
 });
 
-it.each(["removed", "restored", "read error"])("stops a notebook export after %s", async (change) => {
+it("warns about an unsaved setting when the reader missed a reimport", async () => {
+  await openNotes();
+  await storage.db.books.put({ ...book, importRevision: "fresh" });
+  const toggle = document.querySelector<HTMLButtonElement>(".reader-footer .flow-toggle")!;
+  await act(async () => {
+    toggle.click();
+    await storage.db.preferences.count();
+  });
+  await vi.waitFor(() => expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/replaced.*won’t be saved/));
+  expect(await storage.db.preferences.get(book.id)).toBeUndefined();
+});
+
+it.each(["removed", "restored", "replaced", "read error"])("stops a notebook export after %s", async (change) => {
   const downloads = await openNotes();
   if (change === "removed") await storage.removeBook(book);
   else if (change === "restored") await storage.db.books.put(replacement);
+  else if (change === "replaced") await storage.db.books.put({ ...book, importRevision: "fresh" });
   else vi.spyOn(storage, "getAnnotationExportSnapshot").mockRejectedValueOnce(new Error("Read failed"));
 
   await clickExport("JSON");

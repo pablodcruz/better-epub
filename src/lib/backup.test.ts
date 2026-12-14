@@ -43,7 +43,7 @@ describe("library backup", () => {
       blob: new NodeBlob([sourceBytes], { type: "application/epub+zip" }) as unknown as Blob,
     });
     const lastLocator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml", locations: { progression: 0.42 } };
-    await updateBook(imported.book.id, { progress: 0.42, lastLocator });
+    await updateBook(imported.book, { progress: 0.42, lastLocator });
     await db.annotations.put({
       id: "note-1",
       bookId: imported.book.id,
@@ -166,7 +166,7 @@ describe("library backup", () => {
       href: chapter.href, type: chapter.type, locations: { position: 2, progression, totalProgression: 0.5 },
     });
     const local = { progress: 0.5, lastLocator: at(0.75) };
-    await updateBook("first", local);
+    await updateBook(states[0].book, local);
     const incoming = { progress: 0.5, lastLocator: at(5 / 36), lastOpenedAt: 1234567890000 };
     const session = { id: "saved", bookId: "first", startedAt: 1, endedAt: 2, startProgress: 0, endProgress: 0.5 };
     const review = await reviewLibraryBackup(archive(false, [
@@ -260,7 +260,7 @@ describe("library backup", () => {
     ]);
     await expectLocalIntact();
     expect(changed).not.toHaveBeenCalled();
-    await updateBook(unrelated.id, { progress: 0.65 });
+    await updateBook(unrelated, { progress: 0.65 });
     expect(await review.confirm()).toBe(2);
     expect(changed).toHaveBeenCalledOnce();
     expect(await db.books.get(unrelated.id)).toEqual({ ...unrelated, progress: 0.65 });
@@ -315,7 +315,7 @@ describe("library backup", () => {
         note: () => db.annotations.update("local-note", { note: "Edited in another tab" }),
         session: () => db.sessions.update("local-session", { endProgress: 0.75 }),
         preferences: () => db.preferences.update("first", { theme: "sepia" }),
-        progress: () => updateBook("first", { progress: 0.4 }),
+        progress: () => updateBook(states[0].book, { progress: 0.4 }),
         addition: () => db.books.put(second),
         deletion: () => db.books.delete("second"),
       })[change]();
@@ -380,12 +380,14 @@ describe("library backup", () => {
     expect(await db.resources.get(["second", "__source__.epub"])).toBeDefined();
   });
 
-  it("keeps the browser-local restore revision out of the exported manifest", async () => {
-    const { archive } = await pair();
+  it("regenerates local revisions on restore and keeps both out of the exported manifest", async () => {
+    const { archive, states } = await pair();
     await restoreLibraryBackup(archive());
     const restored = await db.books.get("first");
     expect(restored?.restoreRevision).toEqual(expect.any(String));
     expect(restored?.restoreRevision).not.toBe("");
+    expect(restored?.importRevision).toEqual(expect.any(String));
+    expect(restored?.importRevision).not.toBe(states[0].book.importRevision);
 
     // Match the existing round-trip fixture: Fake IndexedDB clones a Node Blob.
     for (const [id, epub] of [["first", makeEpub()], ["second", makeEpub("second-book", "Second Book")]] as const) {
@@ -398,6 +400,7 @@ describe("library backup", () => {
     const exported = manifest.books.find((state: { book: { id: string } }) => state.book.id === "first");
     expect(exported?.book).toMatchObject({ id: "first", progress: 0.11 });
     expect(exported.book).not.toHaveProperty("restoreRevision");
+    expect(exported.book).not.toHaveProperty("importRevision");
   });
 
   it("discards queued reader writes for a replaced book", async () => {

@@ -8,6 +8,7 @@ import {
 import { DecorationStyleType, type BasicTextSelection } from "@readium/navigator-html-injectables";
 import { Link, Locator, type Publication } from "@readium/shared";
 import {
+  bookCopyKey,
   changeAnnotation,
   db,
   getAnnotationExportSnapshot,
@@ -50,6 +51,7 @@ interface LibraryState {
 }
 
 const REMOVED_BOOK = "This book was removed from your library in another tab.";
+const STALE_BOOK = "This book was removed from your library, restored or replaced in another tab.";
 type StorageStatus = Awaited<ReturnType<typeof getStorageStatus>>;
 type InstallPromptEvent = Event & {
   prompt: () => Promise<void>;
@@ -99,10 +101,16 @@ export default function App() {
     if (id !== refreshId.current) return;
     setLibrary((state) => {
       const selected = state.selection;
-      if (selected && !nextBooks.some((book) => book.id === selected.bookId)) {
-        // Clear the selection together with the book. Restoring the same ID
-        // later should leave the reader on the shelf until they choose it.
-        return { books: nextBooks, message: REMOVED_BOOK };
+      if (selected) {
+        const next = nextBooks.find(book => book.id === selected.bookId);
+        if (!next) return { books: nextBooks, message: REMOVED_BOOK };
+        const previous = state.books.find(book => book.id === selected.bookId);
+        // A restore remounts the reader at the reviewed position. If the
+        // removal notification was missed, never auto-open a fresh import.
+        if (previous && bookCopyKey(next) !== bookCopyKey(previous)
+          && (!next.restoreRevision || next.restoreRevision === previous.restoreRevision)) {
+          return { books: nextBooks, message: `“${previous.title}” was replaced in another tab. Choose a book to open.` };
+        }
       }
       return { ...state, books: nextBooks };
     });
@@ -224,15 +232,16 @@ export default function App() {
     }
   };
 
-  const openBook = useCallback(async (bookId: string) => {
+  const openBook = useCallback(async (book: BookRecord) => {
+    const bookId = book.id;
     const request = { bookId, opening: true };
     setLibrary((state) => ({ ...state, selection: request, message: "" }));
     try {
-      const found = await updateBook(bookId, { lastOpenedAt: Date.now() });
+      const found = await updateBook(book, { lastOpenedAt: Date.now() });
       setLibrary((state) => {
         // A refresh may already have cancelled this open.
         if (state.selection !== request) return state;
-        if (!found) return { books: state.books, message: REMOVED_BOOK };
+        if (!found) return { books: state.books, message: STALE_BOOK };
         return { ...state, selection: { bookId, opening: false } };
       });
       // The stale shelf may not have received a change notification yet.
@@ -385,7 +394,7 @@ function LibraryView({
   message: string;
   storageStatus: StorageStatus;
   onImport: (files: FileList | File[]) => Promise<string>;
-  onOpen: (bookId: string) => void;
+  onOpen: (book: BookRecord) => void;
   onDelete: (book: BookRecord) => void;
   canInstall: boolean;
   onInstall: () => void;
@@ -562,7 +571,7 @@ function LibraryView({
             {visibleBooks.length === 0 ? <div className="empty-library-filter"><h3>No books found</h3><p>Try a different search or reading status.</p><button className="secondary-button" type="button" onClick={() => { setLibraryQuery(""); setLibraryFilter("all"); }}>Clear filters</button></div> :
             <div className="book-grid">
               {visibleBooks.map((book) => (
-                <BookCard key={`${book.id}:${book.importedAt}:${book.restoreRevision ?? ""}`} book={book} onOpen={() => onOpen(book.id)} onDelete={() => onDelete(book)} />
+                <BookCard key={bookCopyKey(book)} book={book} onOpen={() => onOpen(book)} onDelete={() => onDelete(book)} />
               ))}
               <button className="add-book-card" type="button" onClick={() => inputRef.current?.click()}>
                 <Icon name="plus" />
@@ -625,7 +634,7 @@ type ReaderViewProps = { book: BookRecord; onBack: (message: string) => void };
 
 function ReaderView(props: ReaderViewProps) {
   const [panel, setPanel] = useState<ReaderPanel>("toc");
-  return <ReaderSession key={`${props.book.id}:${props.book.restoreRevision ?? ""}`} {...props} panel={panel} setPanel={setPanel} />;
+  return <ReaderSession key={bookCopyKey(props.book)} {...props} panel={panel} setPanel={setPanel} />;
 }
 
 function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
@@ -671,6 +680,11 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [stale, setStale] = useState(false);
+  const reportStale = () => {
+    setStale(true);
+    setImmersive(false);
+  };
   const [footnote, setFootnote] = useState<{ title: string; text: string } | null>(null);
   const [rulerY, setRulerY] = useState(0);
   const [readAloudStatus, setReadAloudStatus] = useState<ReadAloudStatus>("idle");
@@ -680,7 +694,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const [speechVoiceUri, setSpeechVoiceUri] = useState("");
 
   useEffect(() => {
-    const session = startReadingSession(book);
+    const session = startReadingSession(book, reportStale);
     sessionRef.current = session;
     const handleVisibility = () => { if (document.visibilityState === "hidden") session.persist(); };
     document.addEventListener("visibilitychange", handleVisibility);
@@ -943,7 +957,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
       : {};
     const next = { ...preferences, ...patch, ...accessibilityPatch };
     setPreferences(next);
-    await saveReaderChange(book, "preferences", () => db.preferences.put(next));
+    await saveReaderChange(book, "preferences", () => db.preferences.put(next), reportStale);
   };
 
   const addSelectionAnnotation = async (type: "highlight" | "note") => {
@@ -961,7 +975,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
       createdAt: now,
       updatedAt: now,
     };
-    if (!await saveReaderChange(book, "annotations", () => db.annotations.put(annotation))) return;
+    if (!await saveReaderChange(book, "annotations", () => db.annotations.put(annotation), reportStale)) return;
     setAnnotations((current) => [...current, annotation]);
     setSelection(null);
     setNoteDraft("");
@@ -981,7 +995,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
       createdAt: now,
       updatedAt: now,
     };
-    if (!await saveReaderChange(book, "annotations", () => db.annotations.put(annotation))) return;
+    if (!await saveReaderChange(book, "annotations", () => db.annotations.put(annotation), reportStale)) return;
     setAnnotations((current) => [...current, annotation]);
   };
 
@@ -1001,7 +1015,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
         }
         reason = annotation ? "This annotation changed in another tab." : "This annotation was deleted in another tab.";
       } else {
-        reason = "This book was removed or restored in another tab.";
+        reason = STALE_BOOK;
       }
     } catch {
       reason = "The annotation could not be updated.";
@@ -1018,7 +1032,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const handleAnnotationImport = async (file: File) => {
     try {
       const imported = await importAnnotations(file, book);
-      if (!await saveReaderChange(book, "annotations", () => db.annotations.bulkPut(imported))) return;
+      if (!await saveReaderChange(book, "annotations", () => db.annotations.bulkPut(imported), reportStale)) return;
       setAnnotations((current) => [...current, ...imported]);
       setNotice(`${imported.length} ${imported.length === 1 ? "annotation" : "annotations"} imported.`);
     } catch (reason) {
@@ -1258,6 +1272,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
           <ToolButton icon="text" label="Appearance" active={panel === "appearance"} onClick={() => setPanel(panel === "appearance" ? null : "appearance")} />
           <ToolButton icon="bookmark" label="Bookmark" active={false} onClick={() => void addBookmark()} />
         </div>
+        {stale && <p className="panel-notice" role="alert">{STALE_BOOK} Changes here won’t be saved. Copy any draft before returning to the library.</p>}
       </header>
 
       <div className={`reader-layout ${panel ? "has-panel" : ""}`}>
@@ -1382,7 +1397,7 @@ function NotesPanel({ book, annotations, notice, onNavigate, onChange, onImport,
     try {
       const snapshot = await getAnnotationExportSnapshot(book);
       if (!snapshot) {
-        setExportError("This book was removed or restored in another tab. Nothing was exported. Reopen the book from your library.");
+        setExportError(`${STALE_BOOK} Nothing was exported. Reopen the book from your library.`);
         return;
       }
       const exported = format === "archive"
