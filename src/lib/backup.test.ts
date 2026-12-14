@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Blob as NodeBlob } from "node:buffer";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { createLibraryBackup, restoreLibraryBackup } from "./backup";
+import { checkExportSize, createLibraryBackup, restoreLibraryBackup } from "./backup";
 import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import * as storage from "./db";
@@ -39,7 +39,8 @@ describe("library backup", () => {
       mediaType: "application/epub+zip",
       blob: new NodeBlob([sourceBytes], { type: "application/epub+zip" }) as unknown as Blob,
     });
-    await updateBook(imported.book.id, { progress: 0.42 });
+    const lastLocator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml", locations: { progression: 0.42 } };
+    await updateBook(imported.book.id, { progress: 0.42, lastLocator });
     await db.annotations.put({
       id: "note-1",
       bookId: imported.book.id,
@@ -64,11 +65,52 @@ describe("library backup", () => {
 
     const restored = await restoreLibraryBackup(new File([backup.bytes], backup.name, { type: backup.blob.type }));
     expect(restored).toBe(1);
-    expect(await db.books.get(imported.book.id)).toMatchObject({ title: "Backup Book", progress: 0.42 });
+    expect(await db.books.get(imported.book.id)).toMatchObject({ title: "Backup Book", progress: 0.42, lastLocator });
     expect(await db.annotations.get("note-1")).toMatchObject({ note: "Important", bookId: imported.book.id });
     expect(await db.preferences.get(imported.book.id)).toMatchObject({ theme: "night", fontSize: 130 });
     expect(await db.sessions.get("session-1")).toMatchObject({ bookId: imported.book.id, endProgress: 0.42 });
     expect(await db.resources.get([imported.book.id, "__source__.epub"])).toBeDefined();
+  });
+
+  it("rejects an oversized UTF-8 manifest before reading any EPUB or changing the library", async () => {
+    const file = makeEpub();
+    const { book, resources } = await importEpub(file);
+    await saveImportedBook(book, resources);
+    await db.resources.update([book.id, "__source__.epub"], {
+      blob: new NodeBlob([await file.arrayBuffer()]) as unknown as Blob,
+    });
+    const note = "书".repeat(3_500_000);
+    await db.annotations.put({
+      id: "large-note", bookId: book.id, type: "note", note, createdAt: 10, updatedAt: 10,
+      locator: { href: "OPS/chapter.xhtml", type: "application/xhtml+xml", locations: { progression: 0.35 } },
+    });
+    using read = vi.spyOn(NodeBlob.prototype, "arrayBuffer");
+    await expect(createLibraryBackup()).rejects.toThrow(/10 MiB backup.json/);
+    expect(read).not.toHaveBeenCalled();
+    expect(await db.books.get(book.id)).toEqual(book);
+    expect((await db.annotations.get("large-note"))?.note).toBe(note);
+  });
+
+  it("allows the exact manifest and EPUB byte limits and rejects one extra byte", () => {
+    const mib = 1024 * 1024;
+    const book = { name: "books/a.epub", title: "A", size: 250 * mib };
+    expect(() => checkExportSize(10 * mib, [book])).not.toThrow();
+    expect(() => checkExportSize(10 * mib + 1, [book])).toThrow(/10 MiB/);
+    expect(() => checkExportSize(1, [{ ...book, size: book.size + 1 }])).toThrow(/250 MiB/);
+  });
+
+  it("counts the manifest, source bytes and ZIP overhead without allocating a large archive", () => {
+    const mib = 1024 * 1024;
+    const books = ["a", "b", "c", "d", "e"].map(id => ({
+      name: `books/${id}.epub`, title: id, size: 250 * mib,
+    }));
+    // Level 0 ZIP has a 22-byte footer, two headers per file and two copies of each ASCII name.
+    const overhead = ["backup.json", ...books.map(b => b.name)].reduce((n, name) => n + 30 + 46 + 2 * name.length, 22);
+    books[4].size = 24 * mib - overhead - 1;
+    expect(() => checkExportSize(1, books)).not.toThrow();
+    expect(() => checkExportSize(2, books)).toThrow(/ZIP exceeds/);
+    books[4].size = 24 * mib;
+    expect(() => checkExportSize(1, books)).toThrow(/expanded backup exceeds/);
   });
 
   // Two books in a fixed manifest order; writes to the first must not survive a

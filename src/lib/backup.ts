@@ -27,6 +27,33 @@ interface BackupManifest {
   books: BackupBookState[];
 }
 
+function checkArchiveSize(bytes: number) {
+  if (bytes > MAX_BACKUP_BYTES) throw new Error("The backup ZIP exceeds the 1 GiB restore limit.");
+}
+
+function addEntry(total: number, name: string, bytes: number, title?: string) {
+  if (name === "backup.json") {
+    if (bytes > MAX_MANIFEST_BYTES) throw new Error("Library metadata, notes and history exceed the 10 MiB backup.json restore limit.");
+  } else if (bytes > MAX_EPUB_BYTES) {
+    throw new Error(`“${title ?? name}” exceeds the 250 MiB EPUB restore limit.`);
+  }
+  if (total + bytes > MAX_BACKUP_BYTES) throw new Error("The expanded backup exceeds the 1 GiB restore limit.");
+  return total + bytes;
+}
+
+export function checkExportSize(manifestBytes: number, sources: { name: string; size: number; title: string }[]) {
+  let expanded = addEntry(0, "backup.json", manifestBytes);
+  const empty = new Uint8Array(0);
+  const headers: Record<string, Uint8Array> = { "backup.json": empty };
+  for (const { name, size, title } of sources) {
+    expanded = addEntry(expanded, name, size, title);
+    headers[name] = empty;
+  }
+  // Stored entries add exactly their byte length to a ZIP with the same empty entries.
+  // Measure the actual headers before reading potentially gigabytes of source data.
+  checkArchiveSize(expanded + zipSync(headers, { level: 0 }).byteLength);
+}
+
 export async function createLibraryBackup() {
   const snapshot = await db.transaction("r", [db.books, db.resources, db.annotations, db.preferences, db.sessions], async () => {
     const books = await db.books.toArray();
@@ -59,11 +86,6 @@ export async function createLibraryBackup() {
     return entries;
   });
 
-  const files: Record<string, Uint8Array> = {};
-  for (const { state, blob } of snapshot) {
-    files[state.source] = new Uint8Array(await readBlob(blob));
-  }
-
   const manifest: BackupManifest = {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
@@ -71,8 +93,17 @@ export async function createLibraryBackup() {
     books: snapshot.map(({ state }) => state),
   };
   const encodedManifest = new TextEncoder().encode(JSON.stringify(manifest));
+  checkExportSize(encodedManifest.byteLength, snapshot.map(({ state, blob }) => ({
+    name: state.source, size: blob.size, title: state.book.title,
+  })));
+
+  const files: Record<string, Uint8Array> = {};
+  for (const { state, blob } of snapshot) {
+    files[state.source] = new Uint8Array(await readBlob(blob));
+  }
   files["backup.json"] = new Uint8Array(encodedManifest.buffer, encodedManifest.byteOffset, encodedManifest.byteLength);
   const archive = zipSync(files, { level: 0 });
+  checkArchiveSize(archive.byteLength);
   const bytes = copyArrayBuffer(archive);
   const date = new Date().toISOString().slice(0, 10);
   return {
@@ -84,17 +115,14 @@ export async function createLibraryBackup() {
 }
 
 export async function restoreLibraryBackup(file: File) {
-  if (file.size > MAX_BACKUP_BYTES) throw new Error("This backup is larger than the 1 GB restore limit.");
+  checkArchiveSize(file.size);
   let expandedBytes = 0;
   let entryCount = 0;
   const archive = unzipSync(new Uint8Array(await file.arrayBuffer()), {
     filter: (entry) => {
       entryCount += 1;
       if (entryCount > MAX_BOOKS + 1) throw new Error("This backup contains too many files.");
-      const limit = entry.name === "backup.json" ? MAX_MANIFEST_BYTES : MAX_EPUB_BYTES;
-      if (entry.originalSize > limit) throw new Error(`The backup entry “${entry.name}” is too large.`);
-      expandedBytes += entry.originalSize;
-      if (expandedBytes > MAX_BACKUP_BYTES) throw new Error("The expanded backup exceeds the 1 GB restore limit.");
+      expandedBytes = addEntry(expandedBytes, entry.name, entry.originalSize);
       return true;
     },
   });
