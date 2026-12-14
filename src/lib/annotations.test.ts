@@ -1,5 +1,6 @@
+import { unzipSync } from "fflate";
 import { describe, expect, it } from "vitest";
-import { createAnnotationArchive, createAnnotationExport, importAnnotations } from "./annotations";
+import { createAnnotationArchive, createAnnotationDownloads, createAnnotationExport, importAnnotations } from "./annotations";
 import type { AnnotationRecord, BookRecord } from "./types";
 
 const annotations: AnnotationRecord[] = [{
@@ -75,6 +76,46 @@ describe("annotation exports", () => {
 
 describe("notebook import fidelity and size limits", () => {
   const limit = 10 * 1024 * 1024;
+
+  async function expandedSize(file: File) {
+    if (file.name.endsWith(".json")) return file.size;
+    return unzipSync(new Uint8Array(await file.arrayBuffer()))["annotations.json"].byteLength;
+  }
+
+  it.each(["json", "archive"] as const)("splits %s on complete entries and keeps each part independently portable", async format => {
+    // This fits in 10 MiB if counted as JS characters or compressed bytes.
+    const note = "📚".repeat(limit / 8);
+    const entries = [
+      { ...annotations[0], id: crypto.randomUUID(), sourceId: crypto.randomUUID(), note: `  first\n${note}` },
+      { ...annotations[0], id: crypto.randomUUID(), sourceId: "private-url", note: `${note}\r\nsecond  ` },
+    ];
+    const parts = createAnnotationDownloads(book, entries, format);
+    expect(parts.map(file => file.name)).toEqual([1, 2].map(index => format === "json"
+      ? `a-better-book-annotations-part-${index}-of-2.json`
+      : `a-better-book-part-${index}-of-2.annotations`));
+    const copy = { ...book, id: "renamed-copy" };
+    for (const index of [1, 0]) {
+      const file = parts[index];
+      expect(file.size).toBeLessThanOrEqual(limit);
+      const rows = await importAnnotations(file, copy);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].note).toBe(entries[index].note);
+      expect(rows[0].sourceId).toBe(index === 0 ? entries[0].sourceId : entries[1].id);
+      expect(rows[0]).toMatchObject({ bookId: copy.id, tags: entries[index].tags, locator: entries[index].locator });
+      await expect(importAnnotations(file, { ...copy, title: "Other" })).rejects.toThrow(/different EPUB/);
+    }
+  });
+
+  it.each(["json", "archive"] as const)("accepts the exact %s limit but offers no partial set if one entry is a byte over", async format => {
+    const entry = { ...annotations[0], note: "" };
+    const [probe] = createAnnotationDownloads(book, [entry], format);
+    const note = "x".repeat(limit - await expandedSize(probe));
+    const exact = createAnnotationDownloads(book, [{ ...entry, note }], format);
+    expect(exact).toHaveLength(1);
+    expect(exact[0].name).toBe(probe.name);
+    expect(await expandedSize(exact[0])).toBe(limit);
+    expect(createAnnotationDownloads(book, [...annotations, { ...entry, id: "highlight-2", note: note + "x" }], format)).toEqual([]);
+  });
 
   it("rejects an entire JSON notebook and identifies the bad entry without exposing its text", async () => {
     const entry = { ...annotations[0], id: "second", note: "Private notebook text" };

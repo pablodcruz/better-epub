@@ -4,6 +4,7 @@ import { unzipSync, zipSync } from "fflate";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
 
 const GENERATOR = "https://better-epub.rweb.site/";
+const MAX_ANNOTATION_BYTES = 10 * 1024 * 1024;
 
 export type AnnotationExportFormat = "markdown" | "json";
 
@@ -19,7 +20,7 @@ export function createAnnotationExport(
   annotations: AnnotationRecord[],
   format: AnnotationExportFormat,
 ) {
-  const safeName = book.title.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase() || "book";
+  const safeName = safeBookName(book.title);
   if (format === "json") {
     const entries = annotations.map(({ sourceId, ...entry }) => ({ ...entry, id: exportId(entry.id, sourceId) }));
     return {
@@ -41,7 +42,7 @@ export function createAnnotationExport(
   };
 }
 
-export function createAnnotationArchive(book: BookRecord, annotations: AnnotationRecord[]) {
+function annotationSetBytes(book: BookRecord, annotations: AnnotationRecord[]) {
   const items = annotations.map((annotation) => {
     const id = exportId(annotation.id, annotation.sourceId);
     const locator = Locator.deserialize(annotation.locator);
@@ -92,7 +93,10 @@ export function createAnnotationArchive(book: BookRecord, annotations: Annotatio
     },
     items,
   };
-  const json = new TextEncoder().encode(JSON.stringify(set, null, 2));
+  return new TextEncoder().encode(JSON.stringify(set, null, 2));
+}
+
+function zipAnnotationSet(book: BookRecord, json: Uint8Array) {
   const zipBytes = compatibleBytes(json);
   const archive = zipSync({ "annotations.json": zipBytes }, { level: 6 });
   return {
@@ -102,14 +106,52 @@ export function createAnnotationArchive(book: BookRecord, annotations: Annotatio
   };
 }
 
+export function createAnnotationArchive(book: BookRecord, annotations: AnnotationRecord[]) {
+  return zipAnnotationSet(book, annotationSetBytes(book, annotations));
+}
+
+export function createAnnotationDownloads(
+  book: BookRecord,
+  annotations: AnnotationRecord[],
+  format: AnnotationExportFormat | "archive",
+): File[] {
+  function prepare(entries: AnnotationRecord[]) {
+    if (format !== "archive") return createAnnotationExport(book, entries, format);
+    const bytes = annotationSetBytes(book, entries);
+    if (bytes.byteLength <= MAX_ANNOTATION_BYTES) return zipAnnotationSet(book, bytes);
+  }
+
+  // Bisect only oversized sets, never compress a growing prefix for every entry.
+  // Don't expose any files until every part fits both import checks.
+  const files: File[] = [];
+  function collect(entries: AnnotationRecord[]): boolean {
+    const exported = prepare(entries);
+    if (exported) {
+      const file = new File([exported.content], exported.name, { type: exported.type });
+      if (format === "markdown" || file.size <= MAX_ANNOTATION_BYTES) {
+        files.push(file);
+        return true;
+      }
+    }
+    const middle = Math.floor(entries.length / 2);
+    return middle > 0 && collect(entries.slice(0, middle)) && collect(entries.slice(middle));
+  }
+  if (!collect(annotations)) return [];
+  if (files.length === 1) return files;
+  return files.map((file, index) => {
+    const name = file.name.replace(/\.[^.]+$/, `-part-${index + 1}-of-${files.length}$&`);
+    return new File([file], name, { type: file.type });
+  });
+}
+
 export async function importAnnotations(file: File, book: BookRecord): Promise<AnnotationRecord[]> {
-  if (file.size > 10 * 1024 * 1024) throw new Error("Annotation imports are limited to 10 MB.");
+  if (file.size > MAX_ANNOTATION_BYTES) throw new Error("Annotation imports are limited to 10 MB.");
   const bytes = new Uint8Array(await file.arrayBuffer());
   let parsed: unknown;
   if (file.name.toLowerCase().endsWith(".annotations") || file.type.includes("zip")) {
     const archive = unzipSync(bytes, {
       filter: (entry) => {
-        if (entry.originalSize > 10 * 1024 * 1024) throw new Error("The annotation set is too large.");
+        if (entry.originalSize > MAX_ANNOTATION_BYTES) throw new Error("The annotation set is too large.");
         return entry.name === "annotations.json";
       },
     });

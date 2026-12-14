@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import * as storage from "./lib/db";
 import * as reading from "./lib/reading-session";
-import { createAnnotationArchive, createAnnotationExport } from "./lib/annotations";
+import * as notebooks from "./lib/annotations";
 import * as epub from "./lib/epub";
 import * as backup from "./lib/backup";
 import type { BookRecord } from "./lib/types";
@@ -447,8 +447,8 @@ it.each(["JSON", ".annotations"])("reports added and skipped %s entries without 
   await openNotes();
   const entries = [{ ...note, note: "Older version" }, { ...note, id: "second", note: "Added" }];
   const exported = format === "JSON"
-    ? createAnnotationExport(book, entries, "json")
-    : createAnnotationArchive(book, entries);
+    ? notebooks.createAnnotationExport(book, entries, "json")
+    : notebooks.createAnnotationArchive(book, entries);
   const picker = document.querySelector<HTMLInputElement>('input[accept^=".annotations"]')!;
   Object.defineProperty(picker, "files", { value: [new File([exported.content], exported.name)] });
   for (const summary of ["1 annotation imported. 1 skipped.", "0 annotations imported. 2 skipped."]) {
@@ -472,6 +472,44 @@ async function clickExport(format: string) {
     await storage.db.annotations.count();
   });
 }
+
+it("offers one download per part and checks for a missed replacement before each click", async () => {
+  const downloads = await openNotes();
+  const files = [1, 2].map(index => new File([`saved ${index}`], `first-annotations-part-${index}-of-2.json`));
+  vi.spyOn(notebooks, "createAnnotationDownloads").mockReturnValueOnce(files);
+  const parts = () => document.querySelectorAll<HTMLButtonElement>('[aria-label="Notebook parts"] button');
+  await clickExport("JSON");
+  await vi.waitFor(() => expect(parts()).toHaveLength(2));
+  expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("Download and import every part");
+  expect(parts()[1]).toHaveAccessibleName("Download JSON part 2 of 2");
+  expect(downloads).toHaveLength(0);
+  await act(async () => parts()[1].click());
+  await vi.waitFor(() => expect(downloads).toHaveLength(1));
+  expect(downloads[0].name).toBe(files[1].name);
+  expect(await downloads[0].text()).toBe("saved 2");
+
+  await storage.db.books.put(replacement);
+  await act(async () => parts()[0].click());
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=alert]")).toHaveTextContent("replaced"));
+  expect(parts()).toHaveLength(0);
+  expect(downloads).toHaveLength(1);
+});
+
+it("clears old parts when an entry won't fit and still exports Markdown", async () => {
+  const downloads = await openNotes();
+  vi.spyOn(notebooks, "createAnnotationDownloads")
+    .mockReturnValueOnce([new File([], "1.json"), new File([], "2.json")])
+    .mockReturnValueOnce([]);
+  await clickExport("JSON");
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel")).toHaveTextContent("Download JSON part"));
+  await clickExport(".annotations");
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=alert]")).toHaveTextContent(/10 MiB.*Markdown/));
+  expect(document.querySelector(".notes-panel")).not.toHaveTextContent("Download JSON part");
+  expect(downloads).toHaveLength(0);
+  await clickExport("Markdown");
+  await vi.waitFor(() => expect(downloads).toHaveLength(1));
+  expect(downloads[0].name).toBe("first-annotations.md");
+});
 
 it.each([
   ["JSON", "first-annotations.json"],

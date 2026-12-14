@@ -27,8 +27,7 @@ import { startReadingSession } from "./lib/reading-session";
 import { createPositions, createPublication, flattenToc } from "./lib/readium";
 import { virtualResourceUrl } from "./lib/paths";
 import {
-  createAnnotationArchive,
-  createAnnotationExport,
+  createAnnotationDownloads,
   importAnnotations,
   type AnnotationExportFormat,
 } from "./lib/annotations";
@@ -1336,7 +1335,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
           <aside className="reader-panel" aria-label={panelLabel(panel)}>
             <div className="panel-heading"><h2>{panelLabel(panel)}</h2><button className="icon-button" type="button" onClick={() => setPanel(null)} aria-label="Close panel"><Icon name="close" /></button></div>
             {panel === "toc" && <TocPanel items={book.manifest.toc} readingOrder={book.manifest.readingOrder} onNavigate={goToHref} />}
-            {panel === "notes" && <NotesPanel annotations={annotations} notice={notice} onNavigate={(annotation) => {
+            {panel === "notes" && <NotesPanel annotations={annotations} stale={stale} notice={notice} onNavigate={(annotation) => {
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
             }} onChange={updateAnnotation} onImport={handleAnnotationImport} book={book}
@@ -1436,9 +1435,10 @@ function TocItems({ items, onNavigate }: { items: ManifestLinkJson[]; onNavigate
   );
 }
 
-function NotesPanel({ book, annotations, notice, onNavigate, onChange, onImport, unsavedDrafts, onDismiss }: {
+function NotesPanel({ book, annotations, stale, notice, onNavigate, onChange, onImport, unsavedDrafts, onDismiss }: {
   book: BookRecord;
   annotations: AnnotationRecord[];
+  stale: boolean;
   notice: string;
   onNavigate: (annotation: AnnotationRecord) => void;
   onChange: ChangeAnnotation;
@@ -1448,20 +1448,48 @@ function NotesPanel({ book, annotations, notice, onNavigate, onChange, onImport,
 }) {
   const importRef = useRef<HTMLInputElement>(null);
   const [exportError, setExportError] = useState("");
+  const [parts, setParts] = useState<File[]>([]);
+  const exportRequest = useRef(0);
+  useEffect(() => {
+    setParts([]);
+    setExportError("");
+    return () => { exportRequest.current++; };
+  }, [annotations, stale]);
+
+  const exportFailed = (request: number, message = "The saved annotations could not be exported. Please try again.") => {
+    if (request !== exportRequest.current) return;
+    setParts([]);
+    setExportError(message);
+  };
+  const staleExport = `${STALE_BOOK} Nothing was exported. Reopen the book from your library.`;
   const exportAnnotations = async (format: AnnotationExportFormat | "archive") => {
+    const request = ++exportRequest.current;
+    setParts([]);
     setExportError("");
     try {
       const snapshot = await getAnnotationExportSnapshot(book);
-      if (!snapshot) {
-        setExportError(`${STALE_BOOK} Nothing was exported. Reopen the book from your library.`);
-        return;
+      if (request !== exportRequest.current) return;
+      if (!snapshot) return exportFailed(request, staleExport);
+      const files = createAnnotationDownloads(snapshot.book, snapshot.annotations, format);
+      if (!files.length) {
+        return exportFailed(request, "A notebook entry exceeds the 10 MiB import limit on its own. Nothing was downloaded. Export Markdown to keep a readable copy.");
       }
-      const exported = format === "archive"
-        ? createAnnotationArchive(snapshot.book, snapshot.annotations)
-        : createAnnotationExport(snapshot.book, snapshot.annotations, format);
-      downloadBlob(new Blob([exported.content], { type: exported.type }), exported.name);
+      if (files.length === 1) downloadBlob(files[0], files[0].name);
+      else setParts(files);
     } catch {
-      setExportError("The saved annotations could not be exported. Please try again.");
+      exportFailed(request);
+    }
+  };
+  const downloadPart = async (file: File) => {
+    const request = exportRequest.current;
+    try {
+      // Keep every part from the same snapshot, but check for a missed replacement.
+      const current = await db.books.get(book.id);
+      if (request !== exportRequest.current) return;
+      if (!current || bookCopyKey(current) !== bookCopyKey(book)) return exportFailed(request, staleExport);
+      downloadBlob(file, file.name);
+    } catch {
+      exportFailed(request);
     }
   };
   const [filter, setFilter] = useState("");
@@ -1481,6 +1509,16 @@ function NotesPanel({ book, annotations, notice, onNavigate, onChange, onImport,
         <button type="button" onClick={() => importRef.current?.click()}>Import</button>
       </div>
       {exportError && <p className="panel-notice" role="alert">{exportError}</p>}
+      {parts.length > 0 && <>
+        <p className="panel-notice" role="status">This saved notebook exceeds the 10 MiB import limit. Download and import every part to transfer all entries.</p>
+        <div className="export-row" role="group" aria-label="Notebook parts">
+          {parts.map((part, index) => (
+            <button key={part.name} type="button" onClick={() => void downloadPart(part)}>
+              Download {part.name.endsWith(".json") ? "JSON" : ".annotations"} part {index + 1} of {parts.length}
+            </button>
+          ))}
+        </div>
+      </>}
       <input ref={importRef} className="visually-hidden" type="file" accept=".annotations,.json,application/json,application/zip" onChange={(event) => {
         const file = event.target.files?.[0];
         event.target.value = "";
