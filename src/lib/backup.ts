@@ -3,6 +3,7 @@ import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { db, DEFAULT_PREFERENCES, notifyLibraryChange } from "./db";
 import { importEpub } from "./epub";
+import { readingProgress } from "./navigation";
 import type { AnnotationRecord, BookRecord, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
 
 const BACKUP_FORMAT = "better-epub-backup";
@@ -137,10 +138,37 @@ async function readBackup(file: File, metadataOnly: boolean) {
   return { archive, manifest, text };
 }
 
+function copyProgress(book: BookRecord, imported?: BookRecord) {
+  const saved = clamp(finiteNumber(book.progress, 0), 0, 1);
+  const order = book.manifest?.readingOrder;
+  const locator = book.lastLocator;
+  const { position, progression, totalProgression } = locator?.locations ?? {};
+
+  // Older exports used the start of the chapter for both totals. Only
+  // reconstruct a percentage when the locator matches that exact pattern.
+  if (!Array.isArray(order) || !Number.isInteger(position) || position < 1 || position > order.length
+    || !Number.isFinite(progression) || progression <= 0 || progression > 1
+    || totalProgression !== (position - 1) / order.length || book.progress !== totalProgression) return saved;
+  const chapter = order[position - 1];
+  if (order.some(link => typeof link?.href !== "string" || !link.href.trim()
+    || typeof link.type !== "string" || !link.type.trim())) return saved;
+  if (chapter.href !== locator.href || chapter.type !== locator.type
+    || (chapter.type !== "application/xhtml+xml" && chapter.type !== "text/html")) return saved;
+
+  // Review reads metadata only. Confirm the reviewed reading order against
+  // the embedded EPUB before replacing any local progress.
+  const actual = imported?.manifest.readingOrder;
+  if (actual && (actual.length !== order.length || order.some((link, i) =>
+    link.href !== actual[i].href || link.type !== actual[i].type))) {
+    throw new Error("The EPUB reading order does not match the backup, so the saved position is uncertain. Nothing was restored.");
+  }
+  return readingProgress({ position, progression }, order.length);
+}
+
 function describeCopy(book: BookRecord, annotations: AnnotationRecord[], sessions: ReadingSessionRecord[]) {
   return {
     title: book.title,
-    progress: clamp(finiteNumber(book.progress, 0), 0, 1),
+    progress: copyProgress(book),
     annotations: annotations.length,
     notes: annotations.filter(row => row.type === "note" || row.note).length,
     sessions: sessions.length,
@@ -232,8 +260,9 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
     throw new Error("An EPUB title does not match its backup entry. Nothing was restored.");
   }
   const bookId = state.book.id;
-  const lastLocator = state.book.lastLocator && Locator.deserialize(state.book.lastLocator)
-    ? state.book.lastLocator
+  const locator = state.book.lastLocator;
+  const lastLocator = typeof locator?.href === "string" && typeof locator.type === "string" && Locator.deserialize(locator)
+    ? locator
     : undefined;
   const restoredBook: BookRecord = {
     ...imported.book,
@@ -241,7 +270,7 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
     restoreRevision,
     importedAt: finiteNumber(state.book.importedAt, imported.book.importedAt),
     lastOpenedAt: finiteNumber(state.book.lastOpenedAt, imported.book.lastOpenedAt),
-    progress: clamp(finiteNumber(state.book.progress, 0), 0, 1),
+    progress: copyProgress(state.book, imported.book),
     lastLocator,
   };
   const resources = imported.resources.map((resource) => ({ ...resource, bookId }));

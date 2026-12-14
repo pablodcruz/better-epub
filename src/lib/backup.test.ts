@@ -8,13 +8,16 @@ import * as storage from "./db";
 import { db, saveImportedBook, saveReaderChange, saveReadingPosition, updateBook } from "./db";
 import { importEpub } from "./epub";
 
-function makeEpub(identifier = "backup-book", title = "Backup Book") {
+function makeEpub(identifier = "backup-book", title = "Backup Book", preface = false) {
   const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
   const toBytes = (value: string) => new ByteArray(Buffer.from(value));
+  const firstItem = preface ? '<item id="first" href="first.xhtml" media-type="application/xhtml+xml" />' : "";
+  const firstRef = preface ? '<itemref idref="first" />' : "";
   const files = {
     mimetype: toBytes("application/epub+zip"),
     "META-INF/container.xml": toBytes(`<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OPS/package.opf" media-type="application/oebps-package+xml" /></rootfiles></container>`),
-    "OPS/package.opf": toBytes(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier>${identifier}</dc:identifier><dc:title>${title}</dc:title><dc:creator>Reader</dc:creator></metadata><manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml" /></manifest><spine><itemref idref="chapter" /></spine></package>`),
+    "OPS/package.opf": toBytes(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier>${identifier}</dc:identifier><dc:title>${title}</dc:title><dc:creator>Reader</dc:creator></metadata><manifest>${firstItem}<item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml" /></manifest><spine>${firstRef}<itemref idref="chapter" /></spine></package>`),
+    ...(preface && { "OPS/first.xhtml": toBytes('<html xmlns="http://www.w3.org/1999/xhtml"><body>Preface</body></html>') }),
     "OPS/chapter.xhtml": toBytes(`<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Keep every word.</p></body></html>`),
   };
   const archive = zipSync(files);
@@ -115,8 +118,8 @@ describe("library backup", () => {
 
   // Two books in a fixed manifest order; writes to the first must not survive a
   // failure on the second. The local copy deliberately differs from the backup.
-  async function pair() {
-    const epub = makeEpub();
+  async function pair(preface = false) {
+    const epub = makeEpub("backup-book", "Backup Book", preface);
     const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
     const source = new ByteArray(await epub.arrayBuffer());
     const otherSource = new ByteArray(await makeEpub("second-book", "Second Book").arrayBuffer());
@@ -155,6 +158,75 @@ describe("library backup", () => {
     };
     return { archive, expectLocalIntact, states, note };
   }
+
+  it("reviews both copies and restores within-chapter progress without changing the saved session", async () => {
+    const { archive, states } = await pair(true);
+    const chapter = states[0].book.manifest.readingOrder[1];
+    const at = (progression: number) => ({
+      href: chapter.href, type: chapter.type, locations: { position: 2, progression, totalProgression: 0.5 },
+    });
+    const local = { progress: 0.5, lastLocator: at(0.75) };
+    await updateBook("first", local);
+    const incoming = { progress: 0.5, lastLocator: at(5 / 36), lastOpenedAt: 1234567890000 };
+    const session = { id: "saved", bookId: "first", startedAt: 1, endedAt: 2, startProgress: 0, endProgress: 0.5 };
+    const review = await reviewLibraryBackup(archive(false, [
+      { ...states[0], book: { ...states[0].book, ...incoming }, sessions: [session] },
+    ]));
+    const progress = (1 + 5 / 36) / 2;
+    expect(review.books[0].local?.progress).toBe(0.875);
+    expect(review.books[0].incoming.progress).toBe(progress);
+    expect(await db.books.get("first")).toMatchObject(local);
+    expect(await review.confirm()).toBe(1);
+    expect(await db.books.get("first")).toMatchObject({ ...incoming, progress });
+    expect(await db.sessions.get("saved")).toEqual(session);
+  });
+
+  it("corrects a single chapter even when its saved total is zero", async () => {
+    const { archive, states } = await pair();
+    const lastLocator = {
+      href: "OPS/chapter.xhtml", type: "application/xhtml+xml",
+      locations: { position: 1, progression: 0.42, totalProgression: 0 },
+    };
+    await restoreLibraryBackup(archive(false, [
+      { ...states[0], book: { ...states[0].book, progress: 0, lastLocator } },
+    ]));
+    expect(await db.books.get("first")).toMatchObject({ progress: 0.42, lastLocator });
+  });
+
+  it("preserves the saved percentage for incomplete, disagreeing or already precise positions", async () => {
+    const { archive, states } = await pair(true);
+    const locations = { position: 2, progression: 0.25, totalProgression: 0.5 };
+    const lastLocator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml", locations };
+    const book = { ...states[0].book, progress: 0.5, lastLocator };
+    for (const variant of [
+      { progress: 0.72 }, { progress: 0.625 }, { manifest: undefined }, { manifest: { readingOrder: [null, null] } },
+      { lastLocator: undefined }, { lastLocator: { ...lastLocator, href: "OPS/first.xhtml" } },
+      { lastLocator: { ...lastLocator, href: 123 } }, { lastLocator: { ...lastLocator, type: "text/plain" } },
+      ...[
+        { position: undefined }, { position: "2" }, { position: 1.5 }, { position: 3 },
+        { totalProgression: 0.4 }, { totalProgression: undefined },
+        { progression: "0.25" }, { progression: 1.1 }, { progression: undefined },
+      ].map(change => ({ lastLocator: { ...lastLocator, locations: { ...locations, ...change } } })),
+    ]) {
+      const incoming = { ...book, ...variant };
+      const review = await reviewLibraryBackup(archive(false, [{ ...states[0], book: incoming }]));
+      expect(review.books[0].incoming.progress).toBe(incoming.progress);
+      await review.confirm();
+      expect((await db.books.get("first"))?.progress).toBe(incoming.progress);
+    }
+  });
+
+  it("rolls back when the reviewed correction depends on a different EPUB reading order", async () => {
+    const { archive, states, expectLocalIntact } = await pair();
+    const book = states[1].book;
+    book.manifest = { ...book.manifest, readingOrder: [{ href: "other.xhtml", type: "application/xhtml+xml" }] };
+    book.progress = 0;
+    book.lastLocator = { ...book.manifest.readingOrder[0], locations: { position: 1, progression: 0.4, totalProgression: 0 } };
+    const review = await reviewLibraryBackup(archive());
+    expect(review.books[1].incoming.progress).toBe(0.4);
+    await expect(review.confirm()).rejects.toThrow(/reading order/);
+    await expectLocalIntact();
+  });
 
   it("reviews additions and replacements without writing, then restores only those books", async () => {
     const { archive, states, note, expectLocalIntact } = await pair();
