@@ -1649,16 +1649,17 @@ function SearchPanel({ query, results, activeIndex, searching, onQuery, onSubmit
   );
 }
 
-function ProgressScrubber({ progress, onSeek }: { progress: number; onSeek: (progress: number) => void }) {
-  const [value, setValue] = useState(progress);
-  const dragging = useRef(false);
-  useEffect(() => {
-    if (!dragging.current) setValue(progress);
-  }, [progress]);
-  const commit = (nextValue = value) => {
-    if (!dragging.current) return;
-    dragging.current = false;
-    onSeek(nextValue);
+export function ProgressScrubber({ progress, onSeek }: { progress: number; onSeek: (progress: number) => void }) {
+  const [preview, setPreview] = useState<number>();
+  const value = preview ?? progress;
+  // A range step can be smaller than a page. Let successive presses build on
+  // the last target, but show the actual position between presses.
+  const lastStep = useRef<{ key: string; target: number } | null>(null);
+  useEffect(() => { lastStep.current = null; }, [progress]);
+  const commit = () => {
+    if (preview === undefined) return;
+    setPreview(undefined);
+    onSeek(preview);
   };
   return (
     <label className="footer-progress">
@@ -1670,13 +1671,21 @@ function ProgressScrubber({ progress, onSeek }: { progress: number; onSeek: (pro
         step="0.001"
         value={value}
         aria-valuetext={`${Math.round(value * 100)}% complete`}
-        onPointerDown={() => { dragging.current = true; }}
-        onChange={(event) => setValue(Number(event.target.value))}
-        onPointerUp={(event) => commit(Number(event.currentTarget.value))}
-        onBlur={(event) => commit(Number(event.currentTarget.value))}
-        onKeyUp={(event) => {
-          if (["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
-            onSeek(Number(event.currentTarget.value));
+        onChange={(event) => setPreview(event.currentTarget.valueAsNumber)}
+        onPointerDown={() => { lastStep.current = null; }}
+        onPointerUp={commit}
+        onPointerCancel={() => setPreview(undefined)}
+        onBlur={() => {
+          lastStep.current = null;
+          commit();
+        }}
+        onKeyDown={({ key }) => {
+          if (preview === undefined && lastStep.current?.key === key) setPreview(lastStep.current.target);
+        }}
+        onKeyUp={({ key }) => {
+          if (preview !== undefined && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(key)) {
+            lastStep.current = { key, target: preview };
+            commit();
           }
         }}
       />
