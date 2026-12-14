@@ -45,7 +45,7 @@ describe("library backup", () => {
     const lastLocator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml", locations: { progression: 0.42 } };
     await updateBook(imported.book, { progress: 0.42, lastLocator });
     await db.annotations.put({
-      id: "note-1",
+      id: "note-1", sourceId: "from-notebook",
       bookId: imported.book.id,
       type: "note",
       locator: { href: "OPS/chapter.xhtml", type: "application/xhtml+xml", locations: { progression: 0.5 } },
@@ -69,7 +69,12 @@ describe("library backup", () => {
     const restored = await restoreLibraryBackup(new File([backup.bytes], backup.name, { type: backup.blob.type }));
     expect(restored).toBe(1);
     expect(await db.books.get(imported.book.id)).toMatchObject({ title: "Backup Book", progress: 0.42, lastLocator });
-    expect(await db.annotations.get("note-1")).toMatchObject({ note: "Important", bookId: imported.book.id });
+    const note = (await db.annotations.get("note-1"))!;
+    expect(note).toMatchObject({ note: "Important", bookId: imported.book.id, sourceId: "from-notebook" });
+    const current = (await db.books.get(imported.book.id))!;
+    expect(await storage.saveImportedAnnotations(current, [{ ...note, id: "fresh-local-id" }]))
+      .toMatchObject({ added: 0, skipped: 1 });
+    expect(await db.annotations.count()).toBe(1);
     expect(await db.preferences.get(imported.book.id)).toMatchObject({ theme: "night", fontSize: 130 });
     expect(await db.sessions.get("session-1")).toMatchObject({ bookId: imported.book.id, endProgress: 0.42 });
     expect(await db.resources.get([imported.book.id, "__source__.epub"])).toBeDefined();

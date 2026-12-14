@@ -6,6 +6,13 @@ const GENERATOR = "https://better-epub.rweb.site/";
 
 export type AnnotationExportFormat = "markdown" | "json";
 
+// Carry Better ePub IDs across devices, without copying a third-party
+// identifier (which may be a private URL) into a shared notebook.
+function exportId(id: string, sourceId?: string) {
+  const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+  return sourceId && uuid.test(sourceId) ? sourceId : id;
+}
+
 export function createAnnotationExport(
   book: Pick<BookRecord, "title" | "author">,
   annotations: AnnotationRecord[],
@@ -13,9 +20,10 @@ export function createAnnotationExport(
 ) {
   const safeName = book.title.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase() || "book";
   if (format === "json") {
+    const entries = annotations.map(({ sourceId, ...entry }) => ({ ...entry, id: exportId(entry.id, sourceId) }));
     return {
       name: `${safeName}-annotations.json`,
-      content: JSON.stringify({ book: { title: book.title, author: book.author }, annotations }, null, 2),
+      content: JSON.stringify({ book: { title: book.title, author: book.author }, annotations: entries }, null, 2),
       type: "application/json",
     };
   }
@@ -34,6 +42,7 @@ export function createAnnotationExport(
 
 export function createAnnotationArchive(book: BookRecord, annotations: AnnotationRecord[]) {
   const items = annotations.map((annotation) => {
+    const id = exportId(annotation.id, annotation.sourceId);
     const locator = Locator.deserialize(annotation.locator);
     const selectors: Array<Record<string, unknown>> = [];
     for (const fragment of locator?.locations.fragments ?? []) {
@@ -49,7 +58,7 @@ export function createAnnotationArchive(book: BookRecord, annotations: Annotatio
       });
     }
     return {
-      id: annotation.id.startsWith("urn:") ? annotation.id : `urn:uuid:${annotation.id}`,
+      id: id.startsWith("urn:") ? id : `urn:uuid:${id}`,
       type: "Annotation",
       motivation: annotation.type === "bookmark" ? "bookmarking" : annotation.type === "note" ? "commenting" : "highlighting",
       created: new Date(annotation.createdAt).toISOString(),
@@ -111,13 +120,30 @@ export async function importAnnotations(file: File, book: BookRecord): Promise<A
   }
   if (!parsed || typeof parsed !== "object") throw new Error("The annotation file is invalid.");
   const value = parsed as Record<string, unknown>;
-  if (value.type === "AnnotationSet") return importW3cSet(value, book);
-  if (Array.isArray(value.annotations)) {
+  let entries: AnnotationRecord[];
+  if (value.type === "AnnotationSet") {
+    entries = importW3cSet(value, book);
+  } else if (Array.isArray(value.annotations)) {
     const source = value.book as Record<string, unknown> | undefined;
     checkPublication(book, source?.title, source?.author);
-    return importBetterEpubJson(value.annotations, book.id);
+    entries = importBetterEpubJson(value.annotations, book.id);
+  } else {
+    throw new Error("This annotation format is not supported.");
   }
-  throw new Error("This annotation format is not supported.");
+
+  // Without IDs we can only recognize an exact file replay. Include the
+  // ordinal so separate identical entries in that file remain separate.
+  if (entries.some(entry => !entry.sourceId)) {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+    entries.forEach((entry, index) => { entry.sourceId ??= `file-${hash}-${index}`; });
+  }
+  return entries;
+}
+
+function sourceId(id: unknown) {
+  // Better ePub wraps the same JSON ID in a UUID URN in .annotations.
+  return typeof id === "string" ? id.trim().replace(/^urn:uuid:/, "") || undefined : undefined;
 }
 
 function normalized(value: unknown) {
@@ -148,6 +174,7 @@ function importBetterEpubJson(items: unknown[], bookId: string) {
     const now = Date.now();
     return [{
       id: crypto.randomUUID(),
+      sourceId: sourceId(annotation.id),
       bookId,
       type: annotation.type as AnnotationRecord["type"],
       locator: annotation.locator,
@@ -204,6 +231,7 @@ function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
     const now = Date.now();
     return [{
       id: crypto.randomUUID(),
+      sourceId: sourceId(record.id),
       bookId: book.id,
       type,
       locator: locator.serialize(),

@@ -146,3 +146,36 @@ describe("notebook publication checks", () => {
     await expect(importAnnotations(set("urn:isbn:456"), book)).rejects.toThrow(/different EPUB/);
   });
 });
+
+describe("notebook entry identities", () => {
+  it("preserves a UUID across formats and local ID changes", async () => {
+    const id = crypto.randomUUID();
+    const json = createAnnotationExport(book, [{ ...annotations[0], id }], "json");
+    const [first] = await importAnnotations(new File([json.content], json.name), book);
+    expect(first.sourceId).toBe(id);
+    expect(first.id).not.toBe(id);
+    const archive = createAnnotationArchive(book, [first]);
+    const [second] = await importAnnotations(new File([archive.content], archive.name), book);
+    expect(second.sourceId).toBe(id);
+    expect(second.id).not.toBe(first.id);
+    const exported = JSON.parse(createAnnotationExport(book, [second], "json").content);
+    expect(exported.annotations[0].id).toBe(id);
+    expect(exported.annotations[0]).not.toHaveProperty("sourceId");
+  });
+
+  it("recognizes an exact legacy replay without combining identical rows or sharing private IDs", async () => {
+    const entries = [undefined, undefined, "private-key", "https://example.org/private"].map(id => ({ ...annotations[0], id }));
+    const file = new File([JSON.stringify({ annotations: entries })], "legacy.json");
+    const imported = await importAnnotations(file, book);
+    const keys = imported.map(row => row.sourceId);
+    expect(new Set(keys).size).toBe(4);
+    expect((await importAnnotations(file, book)).map(row => row.sourceId)).toEqual(keys);
+    const json = createAnnotationExport(book, imported, "json");
+    const archive = createAnnotationArchive(book, imported);
+    for (const exported of [json, archive]) {
+      const rows = await importAnnotations(new File([exported.content], exported.name), book);
+      expect(rows.map(row => row.sourceId)).toEqual(imported.map(row => row.id));
+    }
+    expect(json.content).not.toContain("sourceId");
+  });
+});

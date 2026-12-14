@@ -16,6 +16,7 @@ import {
   getStorageStatus,
   removeBook,
   requestPersistentStorage,
+  saveImportedAnnotations,
   saveImportedBook,
   subscribeLibraryChanges,
   saveReaderChange,
@@ -1032,9 +1033,16 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const handleAnnotationImport = async (file: File) => {
     try {
       const imported = await importAnnotations(file, book);
-      if (!await saveReaderChange(book, "annotations", () => db.annotations.bulkPut(imported), reportStale)) return;
-      setAnnotations((current) => [...current, ...imported]);
-      setNotice(`${imported.length} ${imported.length === 1 ? "annotation" : "annotations"} imported.`);
+      const result = await saveImportedAnnotations(book, imported);
+      if (!result) return reportStale();
+      const { annotations, added, skipped } = result;
+      setAnnotations(current => {
+        // Include entries saved by another tab, keeping open drafts in place.
+        const visible = new Set(current.map(row => row.id));
+        return [...current, ...annotations.filter(row => !visible.has(row.id))];
+      });
+      const summary = `${added} ${added === 1 ? "annotation" : "annotations"} imported.`;
+      setNotice(skipped ? `${summary} ${skipped} skipped. Existing entries kept.` : summary);
     } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : "The annotations could not be imported.");
     }

@@ -353,6 +353,7 @@ function normalizeAnnotations(value: unknown, bookId: string): AnnotationRecord[
     if (!annotation.id || !["highlight", "note", "bookmark"].includes(annotation.type ?? "")) return [];
     return [{
       id: String(annotation.id),
+      sourceId: typeof annotation.sourceId === "string" && annotation.sourceId.trim() ? annotation.sourceId : undefined,
       bookId,
       type: annotation.type as AnnotationRecord["type"],
       locator: annotation.locator,

@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import * as storage from "./lib/db";
+import { createAnnotationArchive, createAnnotationExport } from "./lib/annotations";
 import * as epub from "./lib/epub";
 import type { BookRecord } from "./lib/types";
 
@@ -300,6 +301,28 @@ it("shows the current annotation instead of deleting a newer edit", async () => 
   await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("Nothing was deleted"));
   expect(document.querySelector(".annotation-open")).toHaveTextContent(latest.note);
   expect(await storage.db.annotations.toArray()).toEqual([latest]);
+});
+
+it.each(["JSON", ".annotations"])("reports added and skipped %s entries without duplicating cards", async format => {
+  await openNotes();
+  const entries = [{ ...note, note: "Older version" }, { ...note, id: "second", note: "Added" }];
+  const exported = format === "JSON"
+    ? createAnnotationExport(book, entries, "json")
+    : createAnnotationArchive(book, entries);
+  const picker = document.querySelector<HTMLInputElement>('input[accept^=".annotations"]')!;
+  Object.defineProperty(picker, "files", { value: [new File([exported.content], exported.name)] });
+  for (const summary of ["1 annotation imported. 1 skipped.", "0 annotations imported. 2 skipped."]) {
+    await act(async () => {
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      await storage.db.annotations.count();
+    });
+    await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]"))
+      .toHaveTextContent(`${summary} Existing entries kept.`));
+    expect(document.querySelectorAll(".annotation-card")).toHaveLength(2);
+    expect(document.querySelector(".notes-panel")).toHaveTextContent("Added");
+    expect(document.querySelector(".notes-panel")).toHaveTextContent("Original");
+    expect(await storage.db.annotations.count()).toBe(2);
+  }
 });
 
 async function clickExport(format: string) {

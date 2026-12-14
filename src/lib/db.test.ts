@@ -109,6 +109,39 @@ describe("annotation changes from open readers", () => {
     await db.annotations.add(original);
   });
 
+  it("adds each new ID once across simultaneous imports and retains local edits", async () => {
+    const incoming = () => ["a", "b", "b", "c"].map(sourceId => ({
+      ...original, sourceId, id: crypto.randomUUID(), note: "Same text",
+    }));
+    const unrelated = { ...original, id: "other", bookId: "another-book", sourceId: "b" };
+    await db.annotations.add(unrelated);
+    const results = await Promise.all([1, 2].map(() => storage.saveImportedAnnotations(book, incoming())));
+    expect(results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ added: 2, skipped: 2 }),
+      expect.objectContaining({ added: 0, skipped: 4 }),
+    ]));
+    expect(await db.annotations.get("a")).toEqual(original);
+    expect(await db.annotations.get(unrelated.id)).toEqual(unrelated);
+    const added = await db.annotations.where("bookId").equals(book.id).toArray();
+    expect(added).toHaveLength(3);
+    const saved = added.find(row => row.sourceId === "b")!;
+    await changeAnnotation(book, saved, { note: "Edited here", color: "green" });
+    const revised = incoming().map(row => ({ ...row, note: "Edited elsewhere" }));
+    await expect(storage.saveImportedAnnotations(book, [...revised, {
+      ...original, id: "new", sourceId: "d",
+    }])).resolves.toMatchObject({ added: 1, skipped: 4 });
+    expect((await db.annotations.get(saved.id))?.note).toBe("Edited here");
+    expect(await db.annotations.count()).toBe(5);
+  });
+
+  it("rejects a stale notebook and rolls back all inserts on a local key collision", async () => {
+    const rows = [{ ...original, id: "new" }, { ...original, sourceId: "external" }];
+    await expect(storage.saveImportedAnnotations(book, rows)).rejects.toThrow();
+    await db.books.put({ ...book, importRevision: "replacement" });
+    expect(await storage.saveImportedAnnotations(book, rows)).toBe(false);
+    expect(await db.annotations.toArray()).toEqual([original]);
+  });
+
   it("accepts only one competing edit and protects it from a stale delete in the same millisecond", async () => {
     using clock = vi.spyOn(Date, "now").mockReturnValue(original.updatedAt);
     const [first, second] = await Promise.all(["First", "Second"].map(note =>

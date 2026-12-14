@@ -58,6 +58,8 @@ export interface ResourceRecord {
 
 export interface AnnotationRecord {
   id: string;
+  // Notebook identity travels with the book. The database key stays local.
+  sourceId?: string;
   bookId: string;
   type: "highlight" | "note" | "bookmark";
   locator: ReturnType<Locator["serialize"]>;

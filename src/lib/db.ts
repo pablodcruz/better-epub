@@ -162,6 +162,25 @@ export function getAnnotationExportSnapshot(book: BookRecord) {
   });
 }
 
+export function saveImportedAnnotations(book: BookRecord, incoming: AnnotationRecord[]) {
+  return withCurrentBook(book, "annotations", async () => {
+    // Read and insert under one lock. A second tab sees the first import,
+    // and a matching ID never replaces a local edit or a different book.
+    const saved = await db.annotations.where("bookId").equals(book.id).toArray();
+    const seen = new Set(saved.map(row => row.id));
+    for (const row of saved) if (row.sourceId) seen.add(row.sourceId);
+    const added = incoming.filter(row => {
+      if (row.bookId !== book.id) throw new Error("An annotation belongs to another book.");
+      const key = row.sourceId ?? row.id;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (added.length) await db.annotations.bulkAdd(added);
+    return { annotations: [...saved, ...added], added: added.length, skipped: incoming.length - added.length };
+  });
+}
+
 export function changeAnnotation(
   book: BookRecord,
   expected: AnnotationRecord,
