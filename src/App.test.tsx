@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import * as storage from "./lib/db";
+import * as epub from "./lib/epub";
 import type { BookRecord } from "./lib/types";
 
 const book: BookRecord = {
@@ -46,6 +47,24 @@ async function openFirst() {
   await act(async () => button("Open First")!.click());
   await vi.waitFor(() => expect(reader()).toHaveTextContent("First"));
 }
+
+it("reports an import conflict and still shows other files in the same selection", async () => {
+  const added = { ...book, id: "third", title: "Third" };
+  vi.spyOn(epub, "importEpub")
+    .mockResolvedValueOnce({ book: replacement, resources: [] })
+    .mockResolvedValueOnce({ book: added, resources: [] });
+  const picker = document.querySelector<HTMLInputElement>('input[accept^=".epub"]')!;
+  const files = ["conflict.epub", "third.epub"].map(name => new File([], name));
+  Object.defineProperty(picker, "files", { value: files });
+  await act(async () => {
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(storage.db.books.count()).resolves.toBe(3));
+  });
+  await vi.waitFor(() => expect(button("Open Third")).toBeVisible());
+  expect(button("Open First")).toBeVisible();
+  expect(shelf()).toHaveTextContent(/Third.*imported locally.*conflict.epub.*Rename/);
+  expect(await storage.db.books.get(book.id)).toEqual(book);
+});
 
 it("uses legacy page positions for the whole shelf without rewriting the library", async () => {
   const readingOrder = ["one.xhtml", "two.xhtml"].map(href => ({ href, type: "application/xhtml+xml" }));

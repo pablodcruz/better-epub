@@ -47,26 +47,44 @@ class BetterEpubDatabase extends Dexie {
 
 export const db = new BetterEpubDatabase();
 
-export async function saveImportedBook(book: BookRecord, resources: ResourceRecord[]) {
-  await db.transaction("rw", db.books, db.resources, db.preferences, async () => {
-    const existing = await db.books.get(book.id);
-    const existingPreferences = await db.preferences.get(book.id);
-    if (existing) {
-      await db.resources.where("bookId").equals(book.id).delete();
+async function sameSource(original: Blob, incoming: Blob) {
+  if (!original.size || original.size !== incoming.size) return false;
+  // Avoid loading two more complete archives into memory during import.
+  const chunk = 1024 * 1024;
+  for (let start = 0; start < original.size; start += chunk) {
+    const end = Math.min(original.size, start + chunk);
+    const a = new Uint8Array(await original.slice(start, end).arrayBuffer());
+    const b = new Uint8Array(await incoming.slice(start, end).arrayBuffer());
+    if (a.length !== end - start || b.length !== a.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
     }
-    await db.books.put(existing ? {
-      ...book,
-      importedAt: existing.importedAt,
-      restoreRevision: existing.restoreRevision,
-      lastLocator: existing.lastLocator,
-      progress: existing.progress,
-    } : book);
+  }
+  return true;
+}
+
+export async function saveImportedBook(book: BookRecord, resources: ResourceRecord[]) {
+  const added = await db.transaction("rw", db.books, db.resources, db.preferences, async () => {
+    const existing = await db.books.get(book.id);
+    if (existing) {
+      // The ID uses identifier, filename and size. Check the actual bytes
+      // under the write lock so another tab cannot replace the original.
+      const original = await db.resources.get([book.id, "__source__.epub"]);
+      const incoming = resources.find(row => row.path === "__source__.epub" && row.bookId === book.id);
+      if (original && incoming && await Dexie.waitFor(sameSource(original.blob, incoming.blob)).catch(() => false)) {
+        return false;
+      }
+      throw new Error(`“${existing.title}” is already in your library. The files could not be verified as identical. Rename the incoming EPUB to import it separately.`);
+    }
+    await db.books.add(book);
     await db.resources.bulkPut(resources);
-    if (!existingPreferences) {
+    if (!await db.preferences.get(book.id)) {
       await db.preferences.put({ bookId: book.id, ...DEFAULT_PREFERENCES });
     }
+    return true;
   });
-  notifyLibraryChange(book.id);
+  if (added) notifyLibraryChange(book.id);
+  return added;
 }
 
 export async function removeBook(bookId: string) {

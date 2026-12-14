@@ -131,23 +131,38 @@ export default function App() {
   const handleImport = useCallback(async (files: FileList | File[]) => {
     const candidates = [...files].filter((file) => file.name.toLowerCase().endsWith(".epub"));
     if (candidates.length === 0) {
-      setMessage("Choose an EPUB file to import.");
-      return;
+      const message = "Choose an EPUB file to import.";
+      setMessage(message);
+      return message;
     }
     setImporting(true);
     setMessage("");
     try {
-      const importedTitles: string[] = [];
+      const added: string[] = [];
+      const existing: string[] = [];
+      const failures: string[] = [];
       for (const file of candidates) {
-        const imported = await importEpub(file);
-        await saveImportedBook(imported.book, imported.resources);
-        importedTitles.push(imported.book.title);
+        try {
+          const { book, resources } = await importEpub(file);
+          if (await saveImportedBook(book, resources)) added.push(book.title);
+          else existing.push(book.title);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : "The EPUB could not be imported.";
+          failures.push(`${file.name} — ${reason}`);
+        }
       }
-      await requestPersistentStorage();
-      await refresh();
-      setMessage(`${candidates.length === 1 ? `“${importedTitles[0]}”` : `${candidates.length} books`} imported locally.`);
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "The EPUB could not be imported.");
+      if (added.length) await requestPersistentStorage().catch(() => false);
+      await refresh().catch(() => failures.push("Reload to see the latest library."));
+      const summary = [];
+      if (added.length) {
+        summary.push(added.length === 1 ? `“${added[0]}” imported locally.` : `${added.length} books imported locally.`);
+      }
+      if (existing.length) {
+        summary.push(existing.length === 1 ? `“${existing[0]}” is already in your library.` : `${existing.length} books already in your library.`);
+      }
+      const message = [...summary, ...failures].join(" ");
+      setMessage(message);
+      return message;
     } finally {
       setImporting(false);
     }
@@ -364,7 +379,7 @@ function LibraryView({
   importing: boolean;
   message: string;
   storageStatus: StorageStatus;
-  onImport: (files: FileList | File[]) => void | Promise<void>;
+  onImport: (files: FileList | File[]) => Promise<string>;
   onOpen: (bookId: string) => void;
   onDelete: (book: BookRecord) => void;
   canInstall: boolean;
@@ -424,8 +439,8 @@ function LibraryView({
       if (!response.ok) throw new Error(`The provider returned ${response.status}.`);
       const blob = await response.blob();
       if (blob.size > 250 * 1024 * 1024) throw new Error("This EPUB exceeds the 250 MB import limit.");
-      await onImport([new File([blob], catalogBook.fileName, { type: "application/epub+zip" })]);
-      setCatalogMessage(`“${catalogBook.title}” is now in your local library.`);
+      const file = new File([blob], catalogBook.fileName, { type: "application/epub+zip" });
+      setCatalogMessage(await onImport([file]));
     } catch (reason) {
       setCatalogMessage(reason instanceof Error ? reason.message : "The free book could not be imported.");
     } finally {
@@ -469,7 +484,11 @@ function LibraryView({
           aria-label="Choose EPUB files"
           accept=".epub,application/epub+zip"
           multiple
-          onChange={(event) => event.target.files && onImport(event.target.files)}
+          onChange={(event) => {
+            const files = Array.from(event.target.files ?? []);
+            event.target.value = "";
+            if (files.length) void onImport(files);
+          }}
         />
         <input
           ref={restoreInputRef}

@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { Blob as NodeBlob } from "node:buffer";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Locator } from "@readium/shared";
 import { unzipSync, zipSync } from "fflate";
 import { db, saveImportedBook, updateBook } from "./db";
@@ -32,9 +33,17 @@ function makeEpub(overrides: Record<string, string> = {}) {
     "OPS/images/cover.svg": toBytes(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 150"><rect width="100" height="150" fill="green" /></svg>`),
   };
   for (const [path, content] of Object.entries(overrides)) files[path] = toBytes(content);
-  const zipped = zipSync(files);
+  const zipped = zipSync(files, { level: 0, mtime: new Date(2024, 0, 1) });
   const bytes = zipped.buffer.slice(zipped.byteOffset, zipped.byteOffset + zipped.byteLength) as ArrayBuffer;
   return new File([bytes], "small-book.epub", { type: "application/epub+zip" });
+}
+
+// Fake IndexedDB can clone Node blobs, but loses the jsdom Blob contents.
+async function importForStorage(file: File) {
+  const imported = await importEpub(file);
+  const source = imported.resources.find(row => row.path === "__source__.epub")!;
+  source.blob = new NodeBlob([await file.arrayBuffer()]) as unknown as Blob;
+  return imported;
 }
 
 describe("EPUB import", () => {
@@ -131,14 +140,14 @@ describe("EPUB import", () => {
   });
 
   it("keeps reading state, annotations, and preferences when the same EPUB is refreshed", async () => {
-    const firstImport = await importEpub(makeEpub());
+    const firstImport = await importForStorage(makeEpub());
     await saveImportedBook(firstImport.book, firstImport.resources);
     const locator = Locator.deserialize({
       href: "OPS/text/chapter.xhtml",
       type: "application/xhtml+xml",
       locations: { progression: 0.75, totalProgression: 0.6, position: 7 },
     })!;
-    await updateBook(firstImport.book.id, { lastLocator: locator.serialize(), progress: 0.6 });
+    await updateBook(firstImport.book.id, { lastLocator: locator.serialize(), progress: 0.6, lastOpenedAt: 321 });
     await db.annotations.put({
       id: "note-1",
       bookId: firstImport.book.id,
@@ -152,15 +161,59 @@ describe("EPUB import", () => {
     const preferences = await db.preferences.get(firstImport.book.id);
     await db.preferences.put({ ...preferences!, theme: "sepia", fontSize: 135 });
 
-    const refreshedImport = await importEpub(makeEpub());
+    const refreshedImport = await importForStorage(makeEpub());
     await saveImportedBook(refreshedImport.book, refreshedImport.resources);
 
     expect(await db.books.get(firstImport.book.id)).toMatchObject({
       progress: 0.6,
+      lastOpenedAt: 321,
       lastLocator: locator.serialize(),
     });
     expect(await db.annotations.get("note-1")).toMatchObject({ note: "Keep this thought." });
     expect(await db.preferences.get(firstImport.book.id)).toMatchObject({ theme: "sepia", fontSize: 135 });
+  });
+
+  it("protects notes and original bytes when even the title, identifier, filename and size match", async () => {
+    const a = makeEpub({ "OPS/text/chapter.xhtml": "<html><body>River</body></html>" });
+    const b = makeEpub({ "OPS/text/chapter.xhtml": "<html><body>Ocean</body></html>" });
+    const first = await importForStorage(a);
+    const next = await importForStorage(b);
+    const id = first.book.id;
+    expect(next.book).toMatchObject({ id, title: first.book.title, size: first.book.size });
+    await saveImportedBook(first.book, first.resources);
+    await db.annotations.put({ id: "citation", bookId: id, type: "note", note: "River",
+      locator: { href: "OPS/text/chapter.xhtml", type: "application/xhtml+xml" }, createdAt: 1, updatedAt: 1 });
+    await expect(saveImportedBook(next.book, next.resources)).rejects.toThrow(/rename/i);
+    expect(await db.books.get(id)).toEqual(first.book);
+    expect((await db.annotations.get("citation"))?.note).toBe("River");
+    const stored = await db.resources.get([id, "__source__.epub"]);
+    expect(await stored!.blob.arrayBuffer()).toEqual(await a.arrayBuffer());
+  });
+
+  it("keeps the local record when the original cannot be read or is missing", async () => {
+    const { book, resources } = await importForStorage(makeEpub());
+    await saveImportedBook(book, resources);
+    const incoming = { ...book, title: "Changed" };
+    {
+      using read = vi.spyOn(NodeBlob.prototype, "slice").mockImplementation(() => { throw new Error("unreadable"); });
+      await expect(saveImportedBook(incoming, resources)).rejects.toThrow(/rename/i);
+      expect(read).toHaveBeenCalled();
+    }
+    await db.resources.delete([book.id, "__source__.epub"]);
+    await expect(saveImportedBook(incoming, resources)).rejects.toThrow(/rename/i);
+    expect(await db.books.get(book.id)).toEqual(book);
+    expect(await db.resources.get([book.id, "__source__.epub"])).toBeUndefined();
+  });
+
+  it("accepts only one of two concurrent imports with the same ID and different sources", async () => {
+    const files = ["A", "B"].map(text => makeEpub({ "OPS/tail.txt": text }));
+    const imports = await Promise.all(files.map(importForStorage));
+    const outcomes = await Promise.allSettled(imports.map(({ book, resources }) => saveImportedBook(book, resources)));
+    expect(outcomes.map(result => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    const winner = outcomes.findIndex(result => result.status === "fulfilled");
+    const source = await db.resources.get([imports[winner].book.id, "__source__.epub"]);
+    expect(await source!.blob.arrayBuffer()).toEqual(await files[winner].arrayBuffer());
+    expect(await db.books.count()).toBe(1);
   });
 
   it("parses an EPUB 2 NCX table of contents", async () => {
