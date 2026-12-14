@@ -1,6 +1,7 @@
 import type { AnnotationRecord, BookRecord } from "./types";
 import { Locator } from "@readium/shared";
 import { unzipSync, zipSync } from "fflate";
+import { isAnnotationType, isReadableLocator } from "./annotation-validation";
 
 const GENERATOR = "https://better-epub.rweb.site/";
 
@@ -166,17 +167,23 @@ function checkPublication(book: BookRecord, title: unknown, author: unknown) {
 }
 
 function importBetterEpubJson(items: unknown[], bookId: string) {
-  return items.flatMap((item): AnnotationRecord[] => {
-    if (!item || typeof item !== "object") return [];
+  return items.map((item, index): AnnotationRecord => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`Notebook entry ${index + 1} is invalid. Nothing was imported.`);
+    }
     const annotation = item as Partial<AnnotationRecord>;
-    if (!annotation.locator || !Locator.deserialize(annotation.locator)) return [];
-    if (!["highlight", "note", "bookmark"].includes(annotation.type ?? "")) return [];
+    if (!isReadableLocator(annotation.locator)) {
+      throw new Error(`Notebook entry ${index + 1} has an invalid location. Nothing was imported.`);
+    }
+    if (!isAnnotationType(annotation.type)) {
+      throw new Error(`Notebook entry ${index + 1} has an invalid type. Nothing was imported.`);
+    }
     const now = Date.now();
-    return [{
+    return {
       id: crypto.randomUUID(),
       sourceId: sourceId(annotation.id),
       bookId,
-      type: annotation.type as AnnotationRecord["type"],
+      type: annotation.type,
       locator: annotation.locator,
       quote: cleanString(annotation.quote, 20_000),
       note: noteBody(annotation.note),
@@ -184,7 +191,7 @@ function importBetterEpubJson(items: unknown[], bookId: string) {
       tags: cleanTags(annotation.tags),
       createdAt: finiteTimestamp(annotation.createdAt, now),
       updatedAt: finiteTimestamp(annotation.updatedAt, now),
-    }];
+    };
   });
 }
 

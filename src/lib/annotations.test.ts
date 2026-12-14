@@ -76,6 +76,32 @@ describe("annotation exports", () => {
 describe("notebook import fidelity and size limits", () => {
   const limit = 10 * 1024 * 1024;
 
+  it("rejects an entire JSON notebook and identifies the bad entry without exposing its text", async () => {
+    const entry = { ...annotations[0], id: "second", note: "Private notebook text" };
+    const { locator } = entry;
+    for (const [row, message] of [
+      [null, /entry 2.*invalid/i],
+      ["not an entry", /entry 2.*invalid/i],
+      [[], /entry 2.*invalid/i],
+      [{ ...entry, locator: undefined }, /entry 2.*location/i],
+      [{ ...entry, locator: { ...locator, href: 42 } }, /entry 2.*location/i],
+      [{ ...entry, locator: { ...locator, href: "  " } }, /entry 2.*location/i],
+      [{ ...entry, locator: { ...locator, type: "\t" } }, /entry 2.*location/i],
+      [{ ...entry, locator: { ...locator, type: false } }, /entry 2.*location/i],
+      [{ ...entry, type: undefined }, /entry 2.*type/i],
+      [{ ...entry, type: "unknown" }, /entry 2.*type/i],
+    ] as const) {
+      const file = new File([JSON.stringify({ annotations: [...annotations, row] })], "notes.json");
+      const result = importAnnotations(file, book);
+      await expect(result).rejects.toThrow(message);
+      await expect(result).rejects.not.toThrow(entry.note);
+    }
+  });
+
+  it("accepts an empty JSON notebook", async () => {
+    await expect(importAnnotations(new File(['{"annotations":[]}'], "notes.json"), book)).resolves.toEqual([]);
+  });
+
   it.each(["json", "annotations"])("preserves the entire note in a .%s round trip", async (format) => {
     const note = "  " + "x".repeat(19_999) + "📚\r\n\tCafe\u0301\n  ";
     const records = [{ ...annotations[0], note }];

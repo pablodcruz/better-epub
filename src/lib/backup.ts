@@ -1,6 +1,7 @@
 import { strFromU8, unzipSync, zipSync } from "fflate";
 import Dexie from "dexie";
 import { Locator } from "@readium/shared";
+import { isAnnotationType, isReadableLocator } from "./annotation-validation";
 import { db, DEFAULT_PREFERENCES, notifyLibraryChange } from "./db";
 import { importEpub } from "./epub";
 import { legacyPageProgress } from "./navigation";
@@ -362,22 +363,12 @@ function checkIdentities(rows: unknown, book: BookRecord, kind: "annotation" | "
   }
 }
 
-function isReadableLocator(locator: AnnotationRecord["locator"]) {
-  if (typeof locator?.href !== "string" || !locator.href.trim()) return false;
-  if (typeof locator.type !== "string" || !locator.type.trim()) return false;
-  try {
-    return Boolean(Locator.deserialize(locator));
-  } catch {
-    return false;
-  }
-}
-
 function normalizeAnnotations(annotations: AnnotationRecord[], book: BookRecord): AnnotationRecord[] {
   return annotations.map((annotation, index) => {
     if (!isReadableLocator(annotation.locator)) {
       throw new Error(`Annotation ${index + 1} for “${book.title}” has an invalid location. Nothing was restored.`);
     }
-    if (!["highlight", "note", "bookmark"].includes(annotation.type)) {
+    if (!isAnnotationType(annotation.type)) {
       throw new Error(`Annotation ${index + 1} for “${book.title}” has an invalid type. Nothing was restored.`);
     }
     return {

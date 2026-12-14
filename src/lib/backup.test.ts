@@ -102,6 +102,29 @@ describe("library backup", () => {
     return (await db.books.get(book.id))!;
   }
 
+  it("saves no part of a damaged JSON notebook and restores a corrected retry without duplicates", async () => {
+    const file = makeEpub();
+    const { book, resources } = await importEpub(file);
+    await saveImportedBook(book, resources);
+    const locator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml" };
+    const first = { type: "note", locator, note: "Legacy note" };
+    const second = { id: "second", type: "bookmark", locator };
+    const load = async (current: BookRecord, href: string) => {
+      const annotations = [first, { ...second, locator: { ...locator, href } }];
+      const json = new File([JSON.stringify({ annotations })], "notes.json");
+      return storage.saveImportedAnnotations(current, await importAnnotations(json, current));
+    };
+
+    await expect(load(book, "  ")).rejects.toThrow(/entry 2.*location.*nothing was imported/i);
+    expect(await db.annotations.count()).toBe(0);
+    await expect(load(book, locator.href)).resolves.toMatchObject({ added: 2, skipped: 0 });
+    const restored = await roundTrip(book, file);
+    expect(await db.annotations.toArray()).toEqual(expect.arrayContaining([
+      expect.objectContaining(first), expect.objectContaining({ ...second, id: expect.any(String), sourceId: second.id }),
+    ]));
+    await expect(load(restored, locator.href)).resolves.toMatchObject({ added: 0, skipped: 2 });
+  });
+
   it("accepts an old generated notebook ID through two restores and exports a portable ID", async () => {
     const file = makeEpub("");
     const { book, resources } = await importEpub(file);
