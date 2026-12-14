@@ -292,17 +292,16 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
   if (sessions.length) await db.sessions.bulkAdd(sessions);
 }
 
-function normalizeSessions(value: unknown, bookId: string): ReadingSessionRecord[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item): ReadingSessionRecord[] => {
-    if (!item || typeof item !== "object") return [];
-    const session = item as Partial<ReadingSessionRecord>;
+function normalizeSessions(sessions: ReadingSessionRecord[], book: BookRecord): ReadingSessionRecord[] {
+  return sessions.map((session, index) => {
     const startedAt = finiteNumber(session.startedAt, 0);
     const endedAt = finiteNumber(session.endedAt, 0);
-    if (!session.id || startedAt <= 0 || endedAt < startedAt) return [];
-    return [{
-      id: String(session.id),
-      bookId,
+    if (startedAt <= 0 || endedAt < startedAt) {
+      throw new Error(`Reading session ${index + 1} for “${book.title}” has invalid start or end times. Nothing was restored.`);
+    }
+    return {
+      id: session.id,
+      bookId: book.id,
       startedAt,
       endedAt,
       ...(session.activeMs !== undefined && {
@@ -310,7 +309,7 @@ function normalizeSessions(value: unknown, bookId: string): ReadingSessionRecord
       }),
       startProgress: clamp(finiteNumber(session.startProgress, 0), 0, 1),
       endProgress: clamp(finiteNumber(session.endProgress, 0), 0, 1),
-    }];
+    };
   });
 }
 
@@ -341,38 +340,51 @@ function parseManifest(source: string): BackupManifest {
     // Only the local database can identify an imported or restored copy.
     delete state.book.importRevision;
     delete state.book.restoreRevision;
-    checkIdentities(state.annotations, id, annotationIds);
-    checkIdentities(state.sessions, id, sessionIds);
-    state.annotations = normalizeAnnotations(state.annotations, id);
-    state.sessions = normalizeSessions(state.sessions, id);
+    // Early backups always included annotations but predate reading history.
+    // Reject unreadable entries here so neither review nor restore can silently drop them.
+    const { book, annotations, sessions = [] } = state;
+    checkIdentities(annotations, book, "annotation", annotationIds);
+    checkIdentities(sessions, book, "reading session", sessionIds);
+    state.annotations = normalizeAnnotations(annotations, book);
+    state.sessions = normalizeSessions(sessions, book);
   }
   return candidate as BackupManifest;
 }
 
-function checkIdentities(rows: unknown, bookId: string, seen: Set<string>) {
-  if (rows === undefined) return;
-  if (!Array.isArray(rows)) throw new Error("Invalid annotations or reading history.");
-  for (const row of rows) {
-    if (typeof row?.id !== "string" || !row.id.trim() || (row.bookId !== undefined && row.bookId !== bookId)) {
-      throw new Error("A backup annotation or reading session has an invalid identity.");
+function checkIdentities(rows: unknown, book: BookRecord, kind: "annotation" | "reading session", seen: Set<string>) {
+  if (!Array.isArray(rows)) throw new Error(`The ${kind} list for “${book.title}” is missing or invalid. Nothing was restored.`);
+  for (const [index, row] of rows.entries()) {
+    if (typeof row?.id !== "string" || !row.id.trim() || (row.bookId !== undefined && row.bookId !== book.id)) {
+      throw new Error(`The ${kind} at entry ${index + 1} for “${book.title}” has an invalid identity. Nothing was restored.`);
     }
-    if (seen.has(row.id)) throw new Error("The backup contains a duplicate annotation or reading session.");
+    if (seen.has(row.id)) throw new Error(`The backup contains a duplicate ${kind} ID for “${book.title}”. Nothing was restored.`);
     seen.add(row.id);
   }
 }
 
-function normalizeAnnotations(value: unknown, bookId: string): AnnotationRecord[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item): AnnotationRecord[] => {
-    if (!item || typeof item !== "object") return [];
-    const annotation = item as Partial<AnnotationRecord>;
-    if (!annotation.locator || !Locator.deserialize(annotation.locator)) return [];
-    if (!annotation.id || !["highlight", "note", "bookmark"].includes(annotation.type ?? "")) return [];
-    return [{
-      id: String(annotation.id),
+function isReadableLocator(locator: AnnotationRecord["locator"]) {
+  if (typeof locator?.href !== "string" || !locator.href.trim()) return false;
+  if (typeof locator.type !== "string" || !locator.type.trim()) return false;
+  try {
+    return Boolean(Locator.deserialize(locator));
+  } catch {
+    return false;
+  }
+}
+
+function normalizeAnnotations(annotations: AnnotationRecord[], book: BookRecord): AnnotationRecord[] {
+  return annotations.map((annotation, index) => {
+    if (!isReadableLocator(annotation.locator)) {
+      throw new Error(`Annotation ${index + 1} for “${book.title}” has an invalid location. Nothing was restored.`);
+    }
+    if (!["highlight", "note", "bookmark"].includes(annotation.type)) {
+      throw new Error(`Annotation ${index + 1} for “${book.title}” has an invalid type. Nothing was restored.`);
+    }
+    return {
+      id: annotation.id,
       sourceId: typeof annotation.sourceId === "string" && annotation.sourceId.trim() ? annotation.sourceId : undefined,
-      bookId,
-      type: annotation.type as AnnotationRecord["type"],
+      bookId: book.id,
+      type: annotation.type,
       locator: annotation.locator,
       quote: typeof annotation.quote === "string" ? annotation.quote : undefined,
       note: typeof annotation.note === "string" ? annotation.note : undefined,
@@ -380,7 +392,7 @@ function normalizeAnnotations(value: unknown, bookId: string): AnnotationRecord[
       tags: Array.isArray(annotation.tags) ? annotation.tags.filter((tag): tag is string => typeof tag === "string").slice(0, 50) : undefined,
       createdAt: finiteNumber(annotation.createdAt, Date.now()),
       updatedAt: finiteNumber(annotation.updatedAt, Date.now()),
-    }];
+    };
   });
 }
 

@@ -234,6 +234,49 @@ describe("library backup", () => {
     return { archive, expectLocalIntact, states, note };
   }
 
+  it.each([
+    ["review", reviewLibraryBackup],
+    ["direct restore", restoreLibraryBackup],
+  ] as const)("stops %s before replacing any book if a later record is unreadable", async (_, read) => {
+    const { archive, states, note, expectLocalIntact } = await pair();
+    const validNote = { ...note, id: "saved", bookId: "second" };
+    const badNote = { ...validNote, id: "damaged", note: "Private notebook text" };
+    const validSession = { id: "saved", bookId: "second", startedAt: 10, endedAt: 20 };
+    const badSession = { ...validSession, id: "damaged" };
+    const invalidLocation = /annotation 2.*Second Book.*location/i;
+    const invalidTime = /reading session 2.*Second Book.*time/i;
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    using writes = vi.spyOn(db.books, "put");
+    for (const [entries, message] of [
+      [{ annotations: [validNote, { ...badNote, locator: undefined }] }, invalidLocation],
+      [{ annotations: [validNote, { ...badNote, locator: { href: 42, type: "text/html" } }] }, invalidLocation],
+      [{ annotations: [validNote, { ...badNote, locator: { href: "chapter.xhtml" } }] }, invalidLocation],
+      [{ annotations: [validNote, { ...badNote, type: "unknown" }] }, /annotation 2.*Second Book.*type/i],
+      [{ sessions: [validSession, { ...badSession, startedAt: 0 }] }, invalidTime],
+      [{ sessions: [validSession, { ...badSession, endedAt: undefined }] }, invalidTime],
+      [{ sessions: [validSession, { ...badSession, endedAt: 9 }] }, invalidTime],
+      [{ annotations: undefined }, /annotation list.*Second Book/i],
+      [{ sessions: null }, /reading session list.*Second Book/i],
+    ] as const) {
+      const file = archive(false, [states[0], { ...states[1], ...entries }]);
+      const result = read(file);
+      await expect(result).rejects.toThrow(message);
+      await expect(result).rejects.not.toThrow(badNote.note);
+    }
+    expect(writes).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    await expectLocalIntact();
+  });
+
+  it("restores annotations from legacy backups that predate reading history", async () => {
+    const { archive, states, note } = await pair();
+    const legacy = { ...states[1], annotations: [{ ...note, id: "saved", bookId: undefined }], sessions: undefined };
+    const review = await reviewLibraryBackup(archive(false, [legacy]));
+    expect(review.books[0].incoming).toMatchObject({ annotations: 1, sessions: 0 });
+    expect(await review.confirm()).toBe(1);
+    expect(await db.annotations.get("saved")).toMatchObject({ bookId: "second", note: note.note });
+  });
+
   it("bounds restored active time and keeps zero distinct from legacy elapsed time", async () => {
     const { archive, states } = await pair();
     const sessions = [undefined, 0, -1, "bad", 90_000].map((activeMs, i) => ({
