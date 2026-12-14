@@ -73,6 +73,34 @@ describe("annotation exports", () => {
   });
 });
 
+describe("notebook import fidelity and size limits", () => {
+  const limit = 10 * 1024 * 1024;
+
+  it.each(["json", "annotations"])("preserves the entire note in a .%s round trip", async (format) => {
+    const note = "  " + "x".repeat(19_999) + "📚\r\n\tCafe\u0301\n  ";
+    const records = [{ ...annotations[0], note }];
+    const exported = format === "json"
+      ? createAnnotationExport(book, records, "json")
+      : createAnnotationArchive(book, records);
+    const file = new File([exported.content], exported.name, { type: exported.type });
+    const [restored] = await importAnnotations(file, book);
+    expect(restored.note).toHaveLength(note.length);
+    expect(restored.note).toBe(note);
+  });
+
+  it("rejects files larger than 10 MiB", async () => {
+    const file = new File([new Uint8Array(limit + 1)], "oversized.json");
+    await expect(importAnnotations(file, book)).rejects.toThrow("limited to 10 MB");
+  });
+
+  it("rejects compressed notebooks that expand beyond 10 MiB", async () => {
+    const exported = createAnnotationArchive(book, [{ ...annotations[0], note: "x".repeat(limit) }]);
+    const file = new File([exported.content], exported.name, { type: exported.type });
+    expect(file.size).toBeLessThan(limit);
+    await expect(importAnnotations(file, book)).rejects.toThrow("annotation set is too large");
+  });
+});
+
 describe("notebook publication checks", () => {
   const exports = [
     createAnnotationExport(book, annotations, "json"),

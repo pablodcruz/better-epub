@@ -152,7 +152,7 @@ function importBetterEpubJson(items: unknown[], bookId: string) {
       type: annotation.type as AnnotationRecord["type"],
       locator: annotation.locator,
       quote: cleanString(annotation.quote, 20_000),
-      note: cleanString(annotation.note, 20_000),
+      note: noteBody(annotation.note),
       color: annotationColor(annotation.color),
       tags: cleanTags(annotation.tags),
       createdAt: finiteTimestamp(annotation.createdAt, now),
@@ -208,7 +208,7 @@ function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
       type,
       locator: locator.serialize(),
       quote: exact,
-      note: cleanString(body.value, 20_000),
+      note: noteBody(body.value),
       color: annotationColor(body.color),
       tags: cleanTags(body.tags),
       createdAt: parseDate(record.created, now),
@@ -223,6 +223,11 @@ function parseJson(source: string) {
   } catch {
     throw new Error("The annotation file is not valid JSON.");
   }
+}
+
+function noteBody(value: unknown) {
+  // File and expanded archive limits already bound the text. Preserve the reader's formatting.
+  return typeof value === "string" && value.trim() ? value : undefined;
 }
 
 function cleanString(value: unknown, maxLength: number) {
