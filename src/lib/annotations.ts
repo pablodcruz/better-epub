@@ -193,7 +193,9 @@ function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
   const identifier = about["dc:identifier"];
   const identifiers = Array.isArray(identifier) ? identifier : typeof identifier === "string" && identifier.trim() ? [identifier] : [];
   const bookIdentifier = book.manifest.metadata.identifier;
-  if (bookIdentifier && identifiers.length && !identifiers.includes(bookIdentifier)) {
+  const legacyMatch = value.generator === GENERATOR && identifiers.length === 1
+    && book.legacyAnnotationIdentifier && identifiers[0] === book.legacyAnnotationIdentifier;
+  if (bookIdentifier && identifiers.length && !identifiers.includes(bookIdentifier) && !legacyMatch) {
     throw new Error("This annotation set belongs to a different EPUB.");
   }
   // Other generators may reverse names or list several contributors.

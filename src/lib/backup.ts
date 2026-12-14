@@ -247,6 +247,11 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
   if (imported.book.title !== state.book.title) {
     throw new Error("An EPUB title does not match its backup entry. Nothing was restored.");
   }
+  const saved = state.book.manifest?.metadata?.identifier;
+  const identifier = imported.book.manifest.metadata.identifier;
+  if (typeof saved === "string" && /^urn:sha256:[a-f0-9]{64}$/.test(saved) && saved !== identifier) {
+    throw new Error("The EPUB content does not match its backup entry. Nothing was restored.");
+  }
   const bookId = state.book.id;
   const locator = state.book.lastLocator;
   const lastLocator = typeof locator?.href === "string" && typeof locator.type === "string" && Locator.deserialize(locator)
@@ -261,6 +266,15 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
     progress: copyProgress(state.book, imported.book),
     lastLocator,
   };
+  if (imported.generatedIdentifier) {
+    // Old exports used randomUUID() when the EPUB lacked an identifier.
+    // Preserve only that notebook alias. Later backups carry it alongside
+    // the digest, which must still match the embedded EPUB.
+    const alias = saved === identifier ? state.book.legacyAnnotationIdentifier : saved;
+    if (typeof alias === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(alias)) {
+      restoredBook.legacyAnnotationIdentifier = alias;
+    }
+  }
   const resources = imported.resources.map((resource) => ({ ...resource, bookId }));
   const annotations = state.annotations;
   const preferences = normalizePreferences(state.preferences, bookId);

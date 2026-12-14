@@ -7,6 +7,8 @@ import { Locator } from "@readium/shared";
 import * as storage from "./db";
 import { db, saveImportedBook, saveReaderChange, saveReadingPosition, updateBook } from "./db";
 import { importEpub } from "./epub";
+import { createAnnotationArchive, importAnnotations } from "./annotations";
+import type { BookRecord } from "./types";
 
 function makeEpub(identifier = "backup-book", title = "Backup Book", preface = false) {
   const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
@@ -80,6 +82,74 @@ describe("library backup", () => {
     expect(await db.resources.get([imported.book.id, "__source__.epub"])).toBeDefined();
   });
 
+  function notebook(book: BookRecord) {
+    const archive = createAnnotationArchive(book, [{
+      id: "later", bookId: book.id, type: "bookmark", createdAt: 1, updatedAt: 1,
+      locator: { href: "OPS/chapter.xhtml", type: "application/xhtml+xml" },
+    }]);
+    return new File([archive.content], archive.name);
+  }
+
+  async function roundTrip(book: BookRecord, source: File) {
+    // The fake database only retains source bytes for Node blobs.
+    await db.resources.put({ bookId: book.id, path: "__source__.epub", mediaType: source.type,
+      blob: new NodeBlob([await source.arrayBuffer()]) as unknown as Blob });
+    const backup = await createLibraryBackup();
+    await db.delete();
+    await db.open();
+    const review = await reviewLibraryBackup(new File([backup.bytes], backup.name));
+    await review.confirm();
+    return (await db.books.get(book.id))!;
+  }
+
+  it("accepts an old generated notebook ID through two restores and exports a portable ID", async () => {
+    const file = makeEpub("");
+    const { book, resources } = await importEpub(file);
+    const canonical = book.manifest.metadata.identifier;
+    book.manifest.metadata.identifier = crypto.randomUUID();
+    await saveImportedBook(book, resources);
+    const old = notebook(book);
+    const first = await roundTrip(book, file);
+    expect(first.manifest.metadata.identifier).toBe(canonical);
+    await expect(importAnnotations(old, first)).resolves.toHaveLength(1);
+    const again = await roundTrip(first, file);
+    await expect(importAnnotations(old, again)).resolves.toHaveLength(1);
+    const copy = await importEpub(new File([file], "copy.epub"));
+    await expect(importAnnotations(notebook(again), copy.book)).resolves.toHaveLength(1);
+    await expect(importAnnotations(old, copy.book)).rejects.toThrow(/different EPUB/);
+  });
+
+  it("never overrides an embedded publication ID with a saved UUID or alias", async () => {
+    const file = makeEpub("real-identifier");
+    const { book, resources } = await importEpub(file);
+    book.manifest.metadata.identifier = crypto.randomUUID();
+    await saveImportedBook({ ...book, legacyAnnotationIdentifier: book.manifest.metadata.identifier }, resources);
+    const restored = await roundTrip(book, file);
+    expect(restored.manifest.metadata.identifier).toBe("real-identifier");
+    expect(restored.legacyAnnotationIdentifier).toBeUndefined();
+    await expect(importAnnotations(notebook(book), restored)).rejects.toThrow(/different EPUB/);
+  });
+
+  it("ignores arbitrary identifiers in backups of books without a publication ID", async () => {
+    const file = makeEpub("");
+    const { book, resources } = await importEpub(file);
+    book.manifest.metadata.identifier = "other-publication";
+    await saveImportedBook(book, resources);
+    const restored = await roundTrip(book, file);
+    await expect(importAnnotations(notebook(book), restored)).rejects.toThrow(/different EPUB/);
+  });
+
+  it("rebuilds a missing backup identifier from the original EPUB", async () => {
+    const file = makeEpub("");
+    const { book, resources } = await importEpub(file);
+    const canonical = book.manifest.metadata.identifier;
+    delete book.manifest.metadata.identifier;
+    await saveImportedBook(book, resources);
+    const restored = await roundTrip(book, file);
+    expect(restored.manifest.metadata.identifier).toBe(canonical);
+    expect(restored.legacyAnnotationIdentifier).toBeUndefined();
+  });
+
   it("rejects an oversized UTF-8 manifest before reading any EPUB or changing the library", async () => {
     const file = makeEpub();
     const { book, resources } = await importEpub(file);
@@ -123,11 +193,11 @@ describe("library backup", () => {
 
   // Two books in a fixed manifest order; writes to the first must not survive a
   // failure on the second. The local copy deliberately differs from the backup.
-  async function pair(preface = false) {
+  async function pair(preface = false, second = makeEpub("second-book", "Second Book")) {
     const epub = makeEpub("backup-book", "Backup Book", preface);
     const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
     const source = new ByteArray(await epub.arrayBuffer());
-    const otherSource = new ByteArray(await makeEpub("second-book", "Second Book").arrayBuffer());
+    const otherSource = new ByteArray(await second.arrayBuffer());
     const { book, resources } = await importEpub(epub);
     const local = { ...book, id: "first", progress: 0.73 };
     await saveImportedBook(local, resources.map(row => ({ ...row, bookId: local.id })));
@@ -354,6 +424,15 @@ describe("library backup", () => {
     states[1].book.title = "False title";
     const review = await reviewLibraryBackup(archive());
     await expect(review.confirm()).rejects.toThrow(/title does not match/);
+    await expectLocalIntact();
+  });
+
+  it("rolls back all books when a same-title EPUB has different bytes from its saved digest", async () => {
+    const { archive, states, expectLocalIntact } = await pair(false, makeEpub("", "Second Book", true));
+    const original = await importEpub(makeEpub("", "Second Book"));
+    states[1].book.manifest = original.book.manifest;
+    const review = await reviewLibraryBackup(archive());
+    await expect(review.confirm()).rejects.toThrow(/content does not match/);
     await expectLocalIntact();
   });
 

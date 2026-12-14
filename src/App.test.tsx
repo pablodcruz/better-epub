@@ -193,8 +193,8 @@ it("reports a real restore failure and leaves the original book alone", async ()
 it("reports an import conflict and still shows other files in the same selection", async () => {
   const added = { ...book, id: "third", title: "Third" };
   vi.spyOn(epub, "importEpub")
-    .mockResolvedValueOnce({ book: replacement, resources: [] })
-    .mockResolvedValueOnce({ book: added, resources: [] });
+    .mockResolvedValueOnce({ book: replacement, resources: [], generatedIdentifier: false })
+    .mockResolvedValueOnce({ book: added, resources: [], generatedIdentifier: false });
   const picker = document.querySelector<HTMLInputElement>('input[accept^=".epub"]')!;
   const files = ["conflict.epub", "third.epub"].map(name => new File([], name));
   Object.defineProperty(picker, "files", { value: files });

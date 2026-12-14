@@ -3,12 +3,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Locator } from "@readium/shared";
 import { strFromU8, unzipSync, zipSync } from "fflate";
 import { createLibraryBackup } from "./backup";
+import { createAnnotationArchive, importAnnotations } from "./annotations";
 import { db, getAnnotationExportSnapshot, removeBook, saveImportedBook, saveReaderChange, updateBook } from "./db";
 import { assertSecureImportSupport, importEpub } from "./epub";
 import { resolveArchivePath } from "./paths";
 import { startReadingSession } from "./reading-session";
 
-function makeEpub(overrides: Record<string, string> = {}) {
+function makeEpub(overrides: Record<string, string> = {}, identifier = "book-123") {
   const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
   const toBytes = (value: string) => new ByteArray(Buffer.from(value));
   const files: Record<string, Uint8Array> = {
@@ -20,7 +21,7 @@ function makeEpub(overrides: Record<string, string> = {}) {
     "OPS/package.opf": toBytes(`<?xml version="1.0"?>
       <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
         <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-          <dc:identifier>book-123</dc:identifier><dc:title>A Small Book</dc:title>
+          ${identifier && `<dc:identifier>${identifier}</dc:identifier>`}<dc:title>A Small Book</dc:title>
           <dc:creator>Example Author</dc:creator><dc:language>en</dc:language>
         </metadata>
         <manifest>
@@ -79,6 +80,34 @@ describe("EPUB import", () => {
     await saveImportedBook(imported.book, imported.resources);
     expect(await db.books.get(imported.book.id)).toMatchObject({ title: "A Small Book" });
     expect(await db.resources.get([imported.book.id, "OPS/text/chapter.xhtml"])).toBeDefined();
+  });
+
+  it.each(["", "   "])("recognizes the same EPUB with a missing or blank ID (%j) by its bytes", async identifier => {
+    const chapter = "OPS/text/chapter.xhtml";
+    const file = makeEpub({ [chapter]: "<html><body>River</body></html>" }, identifier);
+    const other = makeEpub({ [chapter]: "<html><body>Ocean</body></html>" }, identifier);
+    expect(other.size).toBe(file.size);
+    const original = await importForStorage(file);
+    const repeat = await importForStorage(file);
+    const { book } = original;
+    expect(repeat.book.id).toBe(book.id);
+    expect(repeat.book.importRevision).not.toBe(book.importRevision);
+    await saveImportedBook(book, original.resources);
+    await updateBook(book, { progress: 0.65 });
+    expect(await saveImportedBook(repeat.book, repeat.resources)).toBe(false);
+    expect(await db.books.count()).toBe(1);
+    expect((await db.books.get(book.id))?.progress).toBe(0.65);
+
+    const exported = createAnnotationArchive(book, [{
+      id: "mark", type: "bookmark", bookId: book.id, createdAt: 1, updatedAt: 1,
+      locator: { href: chapter, type: "application/xhtml+xml" },
+    }]);
+    const notes = new File([exported.content], exported.name);
+    const renamed = await importEpub(new File([file], "renamed.epub"));
+    await expect(importAnnotations(notes, renamed.book)).resolves.toMatchObject([{ type: "bookmark" }]);
+    const different = await importEpub(other);
+    expect(different.book.id).not.toBe(book.id);
+    await expect(importAnnotations(notes, different.book)).rejects.toThrow(/different EPUB/);
   });
 
   it("restores the exact locator, highlight, and preferences after closing the database", async () => {

@@ -36,6 +36,8 @@ export interface BookRecord {
   // marks a reviewed position, which a fresh import does not have.
   importRevision?: string;
   restoreRevision?: string;
+  // Only for notebooks exported before identifier-less EPUBs used a content digest.
+  legacyAnnotationIdentifier?: string;
   title: string;
   author: string;
   description?: string;
@@ -100,6 +102,7 @@ export interface ReaderPreferencesRecord {
 }
 
 export interface ImportedBook {
+  generatedIdentifier: boolean;
   book: BookRecord;
   resources: ResourceRecord[];
 }
