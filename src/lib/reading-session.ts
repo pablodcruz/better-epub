@@ -1,0 +1,56 @@
+import type { Locator } from "@readium/shared";
+import { db, saveReaderChange, saveReadingPosition } from "./db";
+import { readingProgress } from "./navigation";
+import type { BookRecord } from "./types";
+
+// A guarded no-op (unchanged, restored or removed) is safe. Only a rejected
+// transaction should show a storage warning when returning to the library.
+function completed(write: Promise<boolean>) {
+  return write.then(() => true, () => false);
+}
+
+export function startReadingSession(book: BookRecord) {
+  const id = crypto.randomUUID();
+  const startedAt = Date.now();
+  let progress = book.progress;
+  let pending: Locator | undefined;
+  let timer: number | undefined;
+  let saving: Promise<boolean> | undefined;
+  let closing: Promise<boolean> | undefined;
+
+  function flushPosition() {
+    if (!pending) return;
+    window.clearTimeout(timer);
+    saving = completed(saveReadingPosition(book, pending, progress));
+    pending = undefined;
+  }
+
+  function positionChanged(locator: Locator) {
+    if (closing) return false;
+    // Debounce storage only. The session must already know the displayed page.
+    pending = locator;
+    progress = readingProgress(locator.locations, book.manifest.readingOrder.length);
+    window.clearTimeout(timer);
+    timer = window.setTimeout(flushPosition, 250);
+    return true;
+  }
+
+  async function persist(): Promise<boolean> {
+    if (closing) return closing;
+    flushPosition();
+    const endedAt = Date.now();
+    const snapshot = { id, bookId: book.id, startedAt, endedAt, startProgress: book.progress, endProgress: progress };
+    const history = endedAt - startedAt >= 5_000
+      ? completed(saveReaderChange(book, "sessions", () => db.sessions.put(snapshot)))
+      : undefined;
+    // Include a position write already in flight when the debounce timer fired.
+    const results = await Promise.all([saving, history]);
+    return !results.includes(false);
+  }
+
+  function finish() {
+    return closing ??= persist();
+  }
+
+  return { positionChanged, persist, finish };
+}

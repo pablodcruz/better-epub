@@ -16,10 +16,10 @@ import {
   saveImportedBook,
   subscribeLibraryChanges,
   saveReaderChange,
-  saveReadingPosition,
   updateBook,
 } from "./lib/db";
 import { importEpub } from "./lib/epub";
+import { startReadingSession } from "./lib/reading-session";
 import { createPositions, createPublication, flattenToc } from "./lib/readium";
 import { virtualResourceUrl } from "./lib/paths";
 import {
@@ -240,8 +240,8 @@ export default function App() {
     return (
       <ReaderView
         book={book}
-        onBack={() => {
-          setLibrary((state) => ({ ...state, selection: undefined }));
+        onBack={(message) => {
+          setLibrary((state) => ({ ...state, selection: undefined, message }));
           void refresh();
         }}
       />
@@ -589,7 +589,7 @@ function BookCard({ book, onOpen, onDelete }: { book: BookRecord; onOpen: () => 
 }
 
 type ReaderPanel = "toc" | "notes" | "appearance" | "search" | null;
-type ReaderViewProps = { book: BookRecord; onBack: () => void };
+type ReaderViewProps = { book: BookRecord; onBack: (message: string) => void };
 
 function ReaderView(props: ReaderViewProps) {
   const [panel, setPanel] = useState<ReaderPanel>("toc");
@@ -618,7 +618,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const speechSessionRef = useRef(0);
   const speechQueueRef = useRef<SpeechSegment[]>([]);
   const speechIndexRef = useRef(0);
-  const progressRef = useRef(book.progress);
+  const sessionRef = useRef<ReturnType<typeof startReadingSession> | null>(null);
   const [preferences, setPreferences] = useState<ReaderPreferencesRecord | null>(null);
   const [annotations, setAnnotations] = useState<AnnotationRecord[]>([]);
   const [selection, setSelection] = useState<BasicTextSelection | null>(null);
@@ -645,30 +645,27 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const [speechVoiceUri, setSpeechVoiceUri] = useState("");
 
   useEffect(() => {
-    const session: ReadingSessionRecord = {
-      id: crypto.randomUUID(),
-      bookId: book.id,
-      startedAt: Date.now(),
-      endedAt: Date.now(),
-      startProgress: book.progress,
-      endProgress: book.progress,
-    };
-    const persist = () => {
-      session.endedAt = Date.now();
-      session.endProgress = progressRef.current;
-      if (session.endedAt - session.startedAt < 5_000) return;
-      const snapshot = { ...session };
-      void saveReaderChange(book, "sessions", () => db.sessions.put(snapshot));
-    };
-    const handleVisibility = () => { if (document.visibilityState === "hidden") persist(); };
+    const session = startReadingSession(book);
+    sessionRef.current = session;
+    const handleVisibility = () => { if (document.visibilityState === "hidden") session.persist(); };
     document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("pagehide", persist);
+    window.addEventListener("pagehide", session.persist);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("pagehide", persist);
-      persist();
+      window.removeEventListener("pagehide", session.persist);
+      void session.finish();
+      sessionRef.current = null;
     };
   }, [book.id]);
+
+  const returnToLibrary = async () => {
+    // A shelf read or an immediate backup must see the completed writes.
+    const session = sessionRef.current;
+    const saved = await session?.finish();
+    // A restore or removal can replace this reader while storage is busy.
+    if (sessionRef.current !== session) return;
+    onBack(saved === false ? "Your latest reading progress or history could not be saved." : "");
+  };
 
   useEffect(() => {
     void Promise.all([
@@ -708,7 +705,6 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   useEffect(() => {
     if (!preferences || !navigatorContainer.current) return;
     let disposed = false;
-    let saveTimer = 0;
 
     const mount = async () => {
       try {
@@ -741,14 +737,8 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
         const listeners: EpubNavigatorListeners = {
           frameLoaded: labelFrames,
           positionChanged: (locator) => {
-            if (disposed) return;
+            if (disposed || !sessionRef.current?.positionChanged(locator)) return;
             setCurrentLocator(locator);
-            window.clearTimeout(saveTimer);
-            saveTimer = window.setTimeout(() => {
-              const progress = readingProgress(locator.locations, book.manifest.readingOrder.length);
-              progressRef.current = Math.min(1, Math.max(0, progress));
-              void saveReadingPosition(book, locator, progressRef.current);
-            }, 250);
           },
           timelineItemChanged: () => undefined,
           tap: () => false,
@@ -808,7 +798,6 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
     void mount();
     return () => {
       disposed = true;
-      window.clearTimeout(saveTimer);
       const navigator = navigatorRef.current;
       navigatorRef.current = null;
       publicationRef.current = null;
@@ -1182,7 +1171,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   return (
     <div className={`reader-app theme-${preferences?.theme ?? "paper"} ${immersive ? "is-immersive" : ""} ${preferences?.reduceMotion ? "reduce-motion" : ""} ${preferences?.screenReaderMode ? "screen-reader-mode" : ""}`}>
       <header className="reader-header">
-        <button className="icon-button" type="button" onClick={onBack} aria-label="Back to library"><Icon name="back" /></button>
+        <button className="icon-button" type="button" onClick={returnToLibrary} aria-label="Back to library"><Icon name="back" /></button>
         <div className="reader-title"><strong>{book.title}</strong><span>{book.author}</span></div>
         <div className="reader-tools" role="toolbar" aria-label="Reading tools">
           <ToolButton icon="list" label="Contents" active={panel === "toc"} onClick={() => setPanel(panel === "toc" ? null : "toc")} />
@@ -1215,7 +1204,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
           onPointerMove={(event) => preferences?.readingRuler && setRulerY(event.clientY - event.currentTarget.getBoundingClientRect().top)}
         >
           {loading && <LoadingScreen label="Preparing your book…" compact />}
-          {error && <div className="reader-error" role="alert"><h2>This book could not be opened</h2><p>{error}</p><button className="secondary-button" type="button" onClick={onBack}>Return to library</button></div>}
+          {error && <div className="reader-error" role="alert"><h2>This book could not be opened</h2><p>{error}</p><button className="secondary-button" type="button" onClick={returnToLibrary}>Return to library</button></div>}
           <div ref={navigatorContainer} className="readium-container" role="region" aria-label={`Reading ${book.title}`} />
           {preferences?.readingRuler && rulerY > 0 && <div className="reading-ruler" style={{ top: rulerY }} aria-hidden="true" />}
           {!loading && !error && (
