@@ -78,6 +78,44 @@ describe("reader save timing", () => {
     expect(await db.books.get(legacy.id)).toEqual(legacy);
   });
 
+  it("keeps a restored location across passive reflow, then flushes the first real turn on exit", async () => {
+    const original = location(3 / 36);
+    const restored = { ...opened, restoreRevision: "restored", progress: (1 + 3 / 36) / 2, lastLocator: original.serialize() };
+    await db.books.put(restored);
+    const session = startReadingSession(restored);
+    using writes = vi.spyOn(storage, "saveReadingPosition");
+    session.positionChanged(original, "layout");
+    session.positionChanged(location(3 / 43), "layout");
+    vi.advanceTimersByTime(6_000);
+    session.positionChanged(location(3 / 47), "layout");
+    await session.persist();
+    expect(writes).not.toHaveBeenCalled();
+    expect(await db.books.get(restored.id)).toEqual(restored);
+    expect(await db.sessions.toArray()).toMatchObject([{ startProgress: restored.progress, endProgress: restored.progress }]);
+
+    const next = location(4 / 47);
+    session.positionChanged(next, "navigation");
+    await session.finish();
+    const progress = (1 + 4 / 47) / 2;
+    expect(writes).toHaveBeenCalledOnce();
+    expect(await db.books.get(restored.id)).toEqual({
+      ...restored, lastLocator: next.serialize(), progress, lastOpenedAt: Date.now(),
+    });
+    expect(await db.sessions.toArray()).toMatchObject([{ startProgress: restored.progress, endProgress: progress }]);
+  });
+
+  it("repairs a legacy chapter-start total on an exact layout echo only", async () => {
+    const restored = { ...opened, restoreRevision: "legacy", progress: 0.5 };
+    await db.books.put(restored);
+    const session = startReadingSession(restored);
+    session.positionChanged(location(0.01), "layout");
+    await session.persist();
+    expect(await db.books.get(restored.id)).toEqual(restored);
+    session.positionChanged(location(0.02), "layout");
+    await session.finish();
+    expect(await db.books.get(restored.id)).toEqual({ ...restored, progress: 0.51 });
+  });
+
   it("includes the last turn and session end in a backup started immediately on return", async () => {
     await db.resources.put({
       bookId: opened.id, path: "__source__.epub", mediaType: "application/epub+zip",

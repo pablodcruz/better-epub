@@ -1,4 +1,4 @@
-import type { Locator } from "@readium/shared";
+import { Locator } from "@readium/shared";
 import { db, saveReaderChange, saveReadingPosition } from "./db";
 import { legacyPageProgress, readingProgress } from "./navigation";
 import type { BookRecord } from "./types";
@@ -26,8 +26,15 @@ export function startReadingSession(book: BookRecord) {
     pending = undefined;
   }
 
-  function positionChanged(locator: Locator) {
+  function positionChanged(locator: Locator, source: "navigation" | "layout" = "navigation") {
     if (closing) return false;
+    // A remount can report several new page boundaries before any input.
+    // Only an exact echo can repair an older chapter-start percentage.
+    if (source === "layout" && (book.lastLocator || book.restoreRevision)) {
+      const saved = book.lastLocator && Locator.deserialize(book.lastLocator);
+      if (!saved || book.progress !== saved.locations.totalProgression || !saved.locations.progression
+        || JSON.stringify(saved.serialize()) !== JSON.stringify(locator.serialize())) return false;
+    }
     // Debounce storage only. The session must already know the displayed page.
     pending = locator;
     progress = readingProgress(locator.locations, book.manifest.readingOrder.length);

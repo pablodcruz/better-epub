@@ -627,6 +627,8 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const navigatorContainer = useRef<HTMLDivElement>(null);
   const navigatorRef = useRef<EpubNavigator | null>(null);
   const publicationRef = useRef<Publication | null>(null);
+  const hasNavigated = useRef(false);
+  const markNavigation = () => { hasNavigated.current = true; };
   const pointerStart = useRef<{ x: number; y: number } | null>(null);
   const readerInputHandlers = useRef<{
     keyDown: (event: KeyboardEvent) => void;
@@ -745,9 +747,19 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
             const document = frame.contentDocument;
             if (!document || wiredDocuments.has(document)) return;
             wiredDocuments.add(document);
-            document.addEventListener("keydown", (event) => readerInputHandlers.current.keyDown(event), true);
+            // Readium handles native scrolling, touch swipes and links inside the
+            // frame without going through our page or chapter controls.
+            document.addEventListener("wheel", markNavigation, { passive: true });
+            document.addEventListener("touchmove", markNavigation, { passive: true });
+            document.addEventListener("keydown", (event) => {
+              if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) markNavigation();
+              readerInputHandlers.current.keyDown(event);
+            }, true);
             document.addEventListener("pointerdown", (event) => readerInputHandlers.current.pointerDown(event), true);
-            document.addEventListener("pointerup", (event) => readerInputHandlers.current.pointerUp(event), true);
+            document.addEventListener("pointerup", (event) => {
+              if ((event.target as Element).closest?.("a[href]")) markNavigation();
+              readerInputHandlers.current.pointerUp(event);
+            }, true);
             document.addEventListener("click", (event) => {
               const target = event.target instanceof Element ? event.target.closest("a") : null;
               if (!target || target.tagName.toLowerCase() !== "a") return;
@@ -758,21 +770,33 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
             }, true);
           });
         };
+        // Readium routes a centre click/tap to miscPointer (toggle controls)
+        // and an edge click/tap to a page turn.
+        let pageTap = false;
+        const frameTap = () => {
+          pageTap = true;
+          return false;
+        };
         const listeners: EpubNavigatorListeners = {
           frameLoaded: labelFrames,
           positionChanged: (locator) => {
-            if (disposed || !sessionRef.current?.positionChanged(locator)) return;
+            if (disposed) return;
+            if (pageTap) markNavigation();
+            if (!sessionRef.current?.positionChanged(locator, hasNavigated.current ? "navigation" : "layout")) return;
             setCurrentLocator(locator);
           },
           timelineItemChanged: () => undefined,
-          tap: () => false,
-          click: () => false,
+          tap: frameTap,
+          click: frameTap,
           zoom: () => undefined,
-          miscPointer: () => setImmersive((current) => {
-            const next = !current;
-            if (next) setPanel(null);
-            return next;
-          }),
+          miscPointer: () => {
+            pageTap = false;
+            setImmersive((current) => {
+              const next = !current;
+              if (next) setPanel(null);
+              return next;
+            });
+          },
           scroll: () => undefined,
           customEvent: () => undefined,
           handleLocator: () => false,
@@ -808,7 +832,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
         await navigator.load();
         labelFrames();
         if (!disposed) {
-          setCurrentLocator(navigator.currentLocator);
+          setCurrentLocator(hasNavigated.current ? navigator.currentLocator : initialPosition ?? navigator.currentLocator);
           setLoading(false);
         }
       } catch (reason) {
@@ -1027,7 +1051,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
     speechIndexRef.current = Math.max(0, index);
     setSpeechSegment(segment);
     setReadAloudStatus("playing");
-    navigatorRef.current?.go(segment.locator, !preferences?.reduceMotion, () => undefined);
+    navigateToLocator(segment.locator, false);
     navigatorRef.current?.applyDecorations([{
       id: segment.id,
       locator: segment.locator,
@@ -1097,6 +1121,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
       const previous = navigator.currentLocator ?? currentLocator;
       if (previous) setNavigationHistory((history) => [...history.slice(-18), previous.serialize()]);
     }
+    markNavigation();
     navigator.go(locator, !preferences?.reduceMotion, () => undefined);
   };
 
@@ -1176,8 +1201,10 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
     if (locator) navigateToLocator(locator);
   };
   const turnPage = (direction: PageTurn) => {
-    if (direction === "forward") navigatorRef.current?.goForward(!preferences?.reduceMotion, () => undefined);
-    else navigatorRef.current?.goBackward(!preferences?.reduceMotion, () => undefined);
+    if (!navigatorRef.current) return;
+    markNavigation();
+    if (direction === "forward") navigatorRef.current.goForward(!preferences?.reduceMotion, () => undefined);
+    else navigatorRef.current.goBackward(!preferences?.reduceMotion, () => undefined);
   };
   const handlePointerDown = (event: Pick<PointerEvent, "clientX" | "clientY">) => {
     pointerStart.current = { x: event.clientX, y: event.clientY };
