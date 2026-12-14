@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import * as storage from "./lib/db";
+import * as reading from "./lib/reading-session";
 import { createAnnotationArchive, createAnnotationExport } from "./lib/annotations";
 import * as epub from "./lib/epub";
 import * as backup from "./lib/backup";
@@ -73,6 +74,34 @@ it("keeps books and history visible when one storage check fails", async () => {
   expect(storageBadge()).toHaveTextContent("2.0 KB used");
   expect(storageBadge()).not.toHaveClass("is-safe");
   expect(button("Open Replacement")).toBeVisible();
+});
+
+it("counts two visible minutes across a half-hour in the background", async () => {
+  const startedAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const sessions = vi.spyOn(reading, "startReadingSession");
+  await openFirst();
+  await vi.waitFor(() => expect(sessions).toHaveBeenCalledOnce());
+  clock.mockReturnValue(startedAt + 60_000);
+  visibility.mockReturnValue("hidden");
+  document.dispatchEvent(new Event("visibilitychange"));
+  window.dispatchEvent(new Event("pagehide"));
+  await vi.waitFor(async () => {
+    expect(await storage.db.sessions.toArray()).toMatchObject([{ startedAt, endedAt: startedAt + 60_000 }]);
+  });
+
+  clock.mockReturnValue(startedAt + 31 * 60_000);
+  visibility.mockReturnValue("visible");
+  window.dispatchEvent(new Event("pageshow"));
+  clock.mockReturnValue(startedAt + 31.5 * 60_000);
+  document.dispatchEvent(new Event("visibilitychange"));
+  clock.mockReturnValue(startedAt + 32 * 60_000);
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(document.querySelector(".reading-overview")).toHaveTextContent(/In progress2Minutes this week/));
+  expect(await storage.db.sessions.toArray()).toMatchObject([{
+    startedAt, endedAt: startedAt + 32 * 60_000, activeMs: 120_000,
+  }]);
 });
 
 it("never waits for an estimate or lets it replace a more recent one", async () => {

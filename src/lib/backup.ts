@@ -291,6 +291,9 @@ function normalizeSessions(value: unknown, bookId: string): ReadingSessionRecord
       bookId,
       startedAt,
       endedAt,
+      ...(session.activeMs !== undefined && {
+        activeMs: clamp(finiteNumber(session.activeMs, 0), 0, endedAt - startedAt),
+      }),
       startProgress: clamp(finiteNumber(session.startProgress, 0), 0, 1),
       endProgress: clamp(finiteNumber(session.endProgress, 0), 0, 1),
     }];

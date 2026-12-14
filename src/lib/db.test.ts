@@ -342,6 +342,56 @@ describe("reader save timing", () => {
     expect(onStale).not.toHaveBeenCalled();
   });
 
+  it.each([2_999, 3_000])("applies the five-second minimum to 2s plus %i ms of visible reading", async tail => {
+    using visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const session = startReadingSession(opened);
+    vi.advanceTimersByTime(60_000);
+    await session.pause();
+    visibility.mockReturnValue("visible");
+    session.resume();
+    vi.advanceTimersByTime(2_000);
+    session.positionChanged(latest);
+    await session.pause();
+    expect(await db.books.get(opened.id)).toMatchObject({ progress: 0.53 });
+    expect(await db.sessions.count()).toBe(0);
+    vi.advanceTimersByTime(30 * 60_000);
+    session.resume();
+    vi.advanceTimersByTime(tail);
+    session.positionChanged(location(0.04));
+    await session.finish();
+    expect(await db.books.get(opened.id)).toMatchObject({ progress: 0.52 });
+    expect(await db.sessions.toArray()).toMatchObject(tail === 3_000
+      ? [{ activeMs: 5_000, startProgress: 0.51, endProgress: 0.52 }]
+      : []);
+  });
+
+  it("reuses a hide write on a quick return and keeps the last visible end time", async () => {
+    using writes = vi.spyOn(storage, "saveReaderChange");
+    const session = startReadingSession(opened);
+    vi.advanceTimersByTime(60_000);
+    session.positionChanged(latest);
+    const endedAt = Date.now();
+    const hide = session.pause();
+    const pagehide = session.pause();
+    vi.advanceTimersByTime(30 * 60_000);
+    session.resume();
+    const finish = session.finish();
+    expect(await Promise.all([hide, pagehide, finish])).toEqual([true, true, true]);
+    expect(writes).toHaveBeenCalledOnce();
+    expect(await db.sessions.toArray()).toMatchObject([{ activeMs: 60_000, endedAt, endProgress: 0.53 }]);
+    expect(await db.books.get(opened.id)).toMatchObject({ progress: 0.53 });
+  });
+
+  it("reports a failed hide write on exit while hidden without writing a second time", async () => {
+    using writes = vi.spyOn(storage, "saveReaderChange").mockRejectedValueOnce(new Error("Storage full"));
+    const session = startReadingSession(opened);
+    vi.advanceTimersByTime(6_000);
+    void session.pause();
+    vi.advanceTimersByTime(60_000);
+    expect(await session.finish()).toBe(false);
+    expect(writes).toHaveBeenCalledOnce();
+  });
+
   it("reports a failed write and leaves the previous position intact", async () => {
     using write = vi.spyOn(storage, "saveReadingPosition").mockRejectedValueOnce(new Error("Storage full"));
     const session = startReadingSession(opened);

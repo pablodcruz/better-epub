@@ -471,7 +471,11 @@ function LibraryView({
     });
   }, [books, libraryFilter, libraryQuery, librarySort]);
   const weekStart = Date.now() - 7 * 24 * 60 * 60 * 1_000;
-  const readingMinutes = Math.round(sessions.filter((session) => session.endedAt >= weekStart).reduce((total, session) => total + Math.min(6 * 60 * 60 * 1_000, Math.max(0, session.endedAt - session.startedAt)), 0) / 60_000);
+  const readingMinutes = Math.round(sessions.reduce((total, session) => {
+    if (session.endedAt < weekStart) return total;
+    const duration = session.activeMs ?? (session.endedAt - session.startedAt);
+    return total + Math.min(6 * 60 * 60 * 1_000, Math.max(0, duration));
+  }, 0) / 60_000);
   const inProgress = books.filter((book) => book.progress > 0 && book.progress < 0.98).length;
   const finished = books.filter((book) => book.progress >= 0.98).length;
 
@@ -726,12 +730,17 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   useEffect(() => {
     const session = startReadingSession(book, reportStale);
     sessionRef.current = session;
-    const handleVisibility = () => { if (document.visibilityState === "hidden") session.persist(); };
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") void session.pause();
+      else session.resume();
+    };
     document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("pagehide", session.persist);
+    window.addEventListener("pagehide", session.pause);
+    window.addEventListener("pageshow", handleVisibility);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("pagehide", session.persist);
+      window.removeEventListener("pagehide", session.pause);
+      window.removeEventListener("pageshow", handleVisibility);
       void session.finish();
       sessionRef.current = null;
     };

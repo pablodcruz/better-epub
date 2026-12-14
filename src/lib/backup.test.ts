@@ -55,7 +55,7 @@ describe("library backup", () => {
       updatedAt: 10,
     });
     await db.preferences.update(imported.book.id, { theme: "night", fontSize: 130 });
-    await db.sessions.put({ id: "session-1", bookId: imported.book.id, startedAt: 100, endedAt: 1_000, startProgress: 0.1, endProgress: 0.42 });
+    await db.sessions.put({ id: "session-1", bookId: imported.book.id, startedAt: 100, endedAt: 1_920_100, activeMs: 120_000, startProgress: 0.1, endProgress: 0.42 });
 
     const backup = await createLibraryBackup();
     expect(backup.bookCount).toBe(1);
@@ -76,7 +76,7 @@ describe("library backup", () => {
       .toMatchObject({ added: 0, skipped: 1 });
     expect(await db.annotations.count()).toBe(1);
     expect(await db.preferences.get(imported.book.id)).toMatchObject({ theme: "night", fontSize: 130 });
-    expect(await db.sessions.get("session-1")).toMatchObject({ bookId: imported.book.id, endProgress: 0.42 });
+    expect(await db.sessions.get("session-1")).toMatchObject({ bookId: imported.book.id, activeMs: 120_000, endProgress: 0.42 });
     expect(await db.resources.get([imported.book.id, "__source__.epub"])).toBeDefined();
   });
 
@@ -163,6 +163,17 @@ describe("library backup", () => {
     };
     return { archive, expectLocalIntact, states, note };
   }
+
+  it("bounds restored active time and keeps zero distinct from legacy elapsed time", async () => {
+    const { archive, states } = await pair();
+    const sessions = [undefined, 0, -1, "bad", 90_000].map((activeMs, i) => ({
+      id: String(i), bookId: "first", startedAt: 1, endedAt: 60_001, startProgress: 0, endProgress: 0.5, activeMs,
+    }));
+    const review = await reviewLibraryBackup(archive(false, [{ ...states[0], sessions }]));
+    await review.confirm();
+    const rows = await db.sessions.bulkGet(sessions.map(row => row.id));
+    expect(rows.map(row => row?.activeMs)).toEqual([undefined, 0, 0, 0, 60_000]);
+  });
 
   it("reviews both copies and restores within-chapter progress without changing the saved session", async () => {
     const { archive, states } = await pair(true);

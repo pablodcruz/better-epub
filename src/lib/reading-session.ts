@@ -12,8 +12,12 @@ function completed(write: Promise<boolean>) {
 export function startReadingSession(book: BookRecord, onStale?: () => void) {
   const id = crypto.randomUUID();
   const startedAt = Date.now();
+  let visibleSince = document.visibilityState === "hidden" ? undefined : startedAt;
+  let activeMs = 0;
   const startProgress = legacyPageProgress(book) ?? book.progress;
   let progress = startProgress;
+  let savedProgress = startProgress;
+  let history: Promise<boolean> | undefined;
   let pending: Locator | undefined;
   let timer: number | undefined;
   let saving: Promise<boolean> | undefined;
@@ -43,22 +47,38 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
     return true;
   }
 
-  async function persist(): Promise<boolean> {
+  async function persist(pausing = false): Promise<boolean> {
     if (closing) return closing;
     flushPosition();
-    const endedAt = Date.now();
-    const snapshot = { id, bookId: book.id, startedAt, endedAt, startProgress, endProgress: progress };
-    const history = endedAt - startedAt >= 5_000
-      ? completed(saveReaderChange(book, "sessions", () => db.sessions.put(snapshot), onStale))
-      : undefined;
-    // Include a position write already in flight when the debounce timer fired.
+    // A visibilitychange and pagehide can describe the same transition.
+    // Close each span synchronously, even if its save is still in flight.
+    if (visibleSince !== undefined) {
+      const endedAt = Date.now();
+      const elapsed = Math.max(0, endedAt - visibleSince);
+      activeMs += elapsed;
+      visibleSince = pausing ? undefined : endedAt;
+      if (activeMs >= 5_000 && (elapsed > 0 || progress !== savedProgress)) {
+        const snapshot = { id, bookId: book.id, startedAt, endedAt, activeMs, startProgress, endProgress: progress };
+        history = completed(saveReaderChange(book, "sessions", () => db.sessions.put(snapshot), onStale));
+        savedProgress = progress;
+      }
+    }
+    // Include writes started by the debounce timer or an earlier hide.
     const results = await Promise.all([saving, history]);
     return !results.includes(false);
   }
 
-  function finish() {
-    return closing ??= persist();
+  function pause() {
+    return persist(true);
   }
 
-  return { positionChanged, persist, finish };
+  function resume() {
+    if (!closing) visibleSince ??= Date.now();
+  }
+
+  function finish() {
+    return closing ??= pause();
+  }
+
+  return { positionChanged, persist, pause, resume, finish };
 }

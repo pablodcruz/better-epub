@@ -76,6 +76,8 @@ export interface ReadingSessionRecord {
   bookId: string;
   startedAt: number;
   endedAt: number;
+  // Older sessions only stored wall-clock timestamps.
+  activeMs?: number;
   startProgress: number;
   endProgress: number;
 }
