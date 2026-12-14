@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   EpubNavigator,
   EpubPreferences,
@@ -28,7 +28,7 @@ import {
   importAnnotations,
   type AnnotationExportFormat,
 } from "./lib/annotations";
-import { createLibraryBackup, restoreLibraryBackup } from "./lib/backup";
+import { createLibraryBackup, reviewLibraryBackup, type RestoreReview } from "./lib/backup";
 import { extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
 import { pageTurnForKey, pageTurnForSwipe, readingProgress, type PageTurn } from "./lib/navigation";
 import { adjacentResourceLocator, loadSpeechSegments, type SpeechSegment } from "./lib/read-aloud";
@@ -76,6 +76,7 @@ export default function App() {
   const [importing, setImporting] = useState(false);
   const [message, setMessage] = useState("");
   const [managingLibrary, setManagingLibrary] = useState(false);
+  const [restoreReview, setRestoreReview] = useState<RestoreReview | null>(null);
   const [storageStatus, setStorageStatus] = useState<StorageStatus>({ persisted: false, usage: 0, quota: 0 });
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
 
@@ -163,16 +164,31 @@ export default function App() {
     setManagingLibrary(true);
     setMessage("");
     try {
-      const count = await restoreLibraryBackup(file);
+      const review = await reviewLibraryBackup(file);
+      if (review.books.length) setRestoreReview(review);
+      else setMessage("This backup contains no books.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "The backup could not be reviewed.");
+    } finally {
+      setManagingLibrary(false);
+    }
+  }, []);
+
+  const confirmRestore = async () => {
+    if (!restoreReview || managingLibrary) return;
+    setManagingLibrary(true);
+    try {
+      const count = await restoreReview.confirm();
       await requestPersistentStorage();
       await refresh();
       setMessage(`${count} ${count === 1 ? "book" : "books"} restored with reading progress, history, preferences, and notes.`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "The library backup could not be restored.");
     } finally {
+      setRestoreReview(null);
       setManagingLibrary(false);
     }
-  }, [refresh]);
+  };
 
   const openBook = useCallback(async (bookId: string) => {
     await updateBook(bookId, { lastOpenedAt: Date.now() });
@@ -225,7 +241,71 @@ export default function App() {
       managingLibrary={managingLibrary}
       onBackup={handleBackup}
       onRestore={handleRestore}
+      restoreReview={restoreReview}
+      onCancelRestore={() => setRestoreReview(null)}
+      onConfirmRestore={confirmRestore}
     />
+  );
+}
+
+function CopyDetails({ copy }: { copy: RestoreReview["books"][number]["incoming"] }) {
+  return (
+    <span>
+      {Math.round(copy.progress * 100)}% read · {copy.annotations} {copy.annotations === 1 ? "annotation" : "annotations"}
+      {" "}({copy.notes} {copy.notes === 1 ? "note" : "notes"}) · {copy.sessions} {copy.sessions === 1 ? "session" : "sessions"}
+    </span>
+  );
+}
+
+function RestoreDialog({ review, busy, onConfirm, onCancel }: {
+  review: RestoreReview;
+  busy: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const replacements = review.books.filter(book => book.local).length;
+  useLayoutEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    cancel.current?.focus({ preventScroll: true });
+    return () => node.close();
+  }, []);
+
+  return (
+    <dialog ref={dialog} className="restore-dialog" aria-labelledby="restore-title" aria-describedby="restore-effects"
+      onCancel={event => {
+        event.preventDefault();
+        if (!busy) onCancel();
+      }}>
+      <div className="restore-details" tabIndex={0} role="region" aria-label="Books in this backup">
+        <p className="eyebrow">LIBRARY BACKUP</p>
+        <h2 id="restore-title">Review restore</h2>
+        <strong>{review.books.length - replacements} to add · {replacements} to replace</strong>
+        <p id="restore-effects">
+          {replacements
+            ? "For matching books, the backup will replace your local progress, reading history, preferences, notes, highlights and bookmarks."
+            : "New books will include their saved progress, reading history, preferences and annotations."}
+          {" "}Other books stay unchanged.
+        </p>
+        <ul>
+          {review.books.map(({ id, local, incoming }) => (
+            <li key={id}>
+              <strong>{local ? "Replace" : "Add"} “<bdi>{local?.title ?? incoming.title}</bdi>”</strong>
+              {local && <div>On this device · <CopyDetails copy={local} /></div>}
+              <div>Backup{local && local.title !== incoming.title && <> “<bdi>{incoming.title}</bdi>”</>} · <CopyDetails copy={incoming} /></div>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <footer>
+        <button ref={cancel} type="button" className="secondary-button" disabled={busy} onClick={onCancel}>Cancel</button>
+        <button type="button" className="primary-button" disabled={busy} onClick={onConfirm}>
+          {busy ? "Restoring…" : "Restore library"}
+        </button>
+      </footer>
+    </dialog>
   );
 }
 
@@ -244,6 +324,9 @@ function LibraryView({
   managingLibrary,
   onBackup,
   onRestore,
+  restoreReview,
+  onCancelRestore,
+  onConfirmRestore,
 }: {
   books: BookRecord[];
   sessions: ReadingSessionRecord[];
@@ -259,7 +342,14 @@ function LibraryView({
   managingLibrary: boolean;
   onBackup: () => void;
   onRestore: (file: File) => void;
+  restoreReview: RestoreReview | null;
+  onCancelRestore: () => void;
+  onConfirmRestore: () => void;
 }) {
+  const restoreButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (restoreReview) return () => restoreButton.current?.focus();
+  }, [restoreReview]);
   const inputRef = useRef<HTMLInputElement>(null);
   const restoreInputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -309,6 +399,10 @@ function LibraryView({
 
   return (
     <div className="app-shell library-shell">
+      {restoreReview && (
+        <RestoreDialog review={restoreReview} busy={managingLibrary} onConfirm={onConfirmRestore}
+          onCancel={onCancelRestore} />
+      )}
       <header className="library-header">
         <Brand />
         <div className="library-actions">
@@ -325,7 +419,7 @@ function LibraryView({
               <Icon name="download" /> Backup
             </button>
           )}
-          <button className="secondary-button" type="button" onClick={() => restoreInputRef.current?.click()} disabled={managingLibrary || importing}>
+          <button ref={restoreButton} aria-haspopup="dialog" className="secondary-button" type="button" onClick={() => restoreInputRef.current?.click()} disabled={managingLibrary || importing}>
             <Icon name="upload" /> {managingLibrary ? "Working…" : "Restore"}
           </button>
           <button className="primary-button" type="button" onClick={() => inputRef.current?.click()} disabled={importing || managingLibrary}>

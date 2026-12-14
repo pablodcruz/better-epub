@@ -9,7 +9,7 @@ from threading import Thread
 from time import monotonic
 from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright, expect
-from check_restore_locator import restore
+from check_restore_locator import restore, select_backup
 
 ASSET = r'src="(\./assets/index-[^"]+\.js)"'
 DATABASE_SNAPSHOT = """async () => {
@@ -47,13 +47,65 @@ SEED_METADATA = """async () => {
     request.onsuccess = () => res(request.result); request.onerror = () => rej(request.error);
   });
   await new Promise((res, rej) => {
-    const tx = db.transaction(['annotations', 'sessions'], 'readwrite');
+    const tx = db.transaction(['books', 'annotations', 'sessions'], 'readwrite');
+    // Explicitly seed a legacy v2 record even when the base already writes revisions.
+    const books = tx.objectStore('books');
+    const read = books.get('locator-qa');
+    read.onsuccess = () => {
+      const book = read.result;
+      delete book.restoreRevision;
+      books.put(book);
+    };
     tx.objectStore('annotations').put({id: 'seed-note', bookId: 'locator-qa', quote: 'Synthetic text', note: 'Keep this across update', createdAt: 1234, updatedAt: 1234});
     tx.objectStore('sessions').put({id: 'seed-session', bookId: 'locator-qa', startedAt: 1234, endedAt: 2345, durationSeconds: 1, mode: 'read'});
     tx.oncomplete = res; tx.onerror = rej; tx.onabort = rej;
   });
   db.close();
 }"""
+
+
+def review_restore(page, passive, old):
+    page.set_viewport_size({'width': 320, 'height': 440})
+    dialog = page.get_by_role('dialog', name='Review restore')
+    cancel = dialog.get_by_role('button', name='Cancel')
+    confirm = dialog.get_by_role('button', name='Restore library')
+    for action in ('Cancel', 'Escape', 'concurrent edit'):
+        select_backup(page, 'Incoming Copy', progress=0.25)
+        expect(dialog).to_contain_text('Replace “Existing v2 Copy”')
+        expect(dialog).to_contain_text('1 annotation (1 note) · 1 session')
+        expect(dialog).to_contain_text('Backup “Incoming Copy” · 25% read · 0 annotations')
+        expect(cancel).to_be_focused()
+        expect(cancel).to_be_in_viewport(ratio=1)
+        expect(confirm).to_be_in_viewport(ratio=1)
+        assert dialog.evaluate('(d) => d.scrollWidth === d.clientWidth')
+        assert page.evaluate(DATABASE_SNAPSHOT) == old
+        if action == 'Cancel':
+            cancel.click()
+        elif action == 'Escape':
+            page.keyboard.press('Escape')
+        else:
+            passive.evaluate("""async () => {
+              const db = await new Promise((res, rej) => {
+                const r = indexedDB.open('better-epub');
+                r.onsuccess = () => res(r.result); r.onerror = rej;
+              });
+              await new Promise((res, rej) => {
+                const tx = db.transaction('annotations', 'readwrite');
+                const notes = tx.objectStore('annotations'), r = notes.get('seed-note');
+                r.onsuccess = () => notes.put({...r.result, note: 'Edited during review'});
+                tx.oncomplete = res; tx.onabort = rej;
+              });
+              db.close();
+            }""")
+            old = passive.evaluate(DATABASE_SNAPSHOT)
+            assert old['data']['annotations'][0]['note'] == 'Edited during review'
+            confirm.click()
+            expect(page.get_by_role('status')).to_contain_text('library changed during review')
+        expect(dialog).to_have_count(0)
+        expect(page.get_by_role('button', name='Restore', exact=True)).to_be_focused()
+        assert page.evaluate(DATABASE_SNAPSHOT) == old
+    page.set_viewport_size({'width': 1280, 'height': 720})
+    print('PASS restore review: narrow screen, Cancel, Escape, and a concurrent edit left all data intact', flush=True)
 
 
 def expected_asset(dist):
@@ -112,7 +164,7 @@ def exercise(browser, origin, dist, baseline, selector):
     page = ctx.new_page()
     page.goto(f'{origin}/index.html')
     wait_stage(page, old_asset)
-    restore(page, 'Existing v2 Copy', progress=0.5, locator=dict(
+    restore(page, 'Existing v2 Copy', baseline=True, progress=0.5, locator=dict(
         href='OPS/two.xhtml', type='application/xhtml+xml',
         locations=dict(position=2, progression=0.25, totalProgression=0.5)))
     page.evaluate(SEED_METADATA)
@@ -132,6 +184,7 @@ def exercise(browser, origin, dist, baseline, selector):
     assert_offline(ctx, origin, new_asset, 'Existing v2 Copy')
     print('PASS upgrade: same origin/profile, both open old tabs reloaded automatically, existing library remained byte-equivalent', flush=True)
 
+    review_restore(page, passive, old)
     restore(page, 'Restored v2 Copy', progress=0.75, locator=dict(
         href='OPS/two.xhtml', type='application/xhtml+xml',
         locations=dict(position=2, progression=0.5, totalProgression=0.75)), stamp=1234567890000)
@@ -161,8 +214,10 @@ def main():
     selector = {'dist': baseline}
 
     class Handler(SimpleHTTPRequestHandler):
-        def __init__(self, *handler_args):
-            super().__init__(*handler_args, directory=str(selector['dist']))
+        def do_GET(self):
+            # Chromium may preconnect before the test switches releases.
+            self.directory = str(selector['dist'])
+            super().do_GET()
 
         def end_headers(self):
             self.send_header('Cache-Control', 'no-store')

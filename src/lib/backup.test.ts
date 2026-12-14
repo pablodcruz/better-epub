@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Blob as NodeBlob } from "node:buffer";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { checkExportSize, createLibraryBackup, restoreLibraryBackup } from "./backup";
+import { checkExportSize, createLibraryBackup, restoreLibraryBackup, reviewLibraryBackup } from "./backup";
 import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import * as storage from "./db";
@@ -134,12 +134,12 @@ describe("library backup", () => {
     const extra = { bookId: local.id, path: "local-only", mediaType: "text/plain", blob: new NodeBlob(["local"]) as unknown as Blob };
     await db.resources.put(extra);
     const states = ["first", "second"].map(id => ({
-      source: `books/${id}.epub`, book: { ...book, id, progress: 0.11 },
+      source: `books/${id}.epub`, book: { ...book, id, title: id === "first" ? book.title : "Second Book", progress: 0.11 },
       annotations: [], preferences: { theme: "paper" }, sessions: [],
     }));
-    const archive = (badSecond = false) => {
+    const archive = (badSecond = false, books: unknown[] = states) => {
       const files = {
-        "backup.json": new ByteArray(Buffer.from(JSON.stringify({ format: "better-epub-backup", version: 1, books: states }))),
+        "backup.json": new ByteArray(Buffer.from(JSON.stringify({ format: "better-epub-backup", version: 1, books }))),
         "books/first.epub": source, "books/second.epub": badSecond ? zipSync({}) : otherSource,
       };
       return new File([zipSync(files).slice().buffer as ArrayBuffer], "pair.zip");
@@ -153,8 +153,110 @@ describe("library backup", () => {
       expect(await saved?.blob.text()).toBe("local");
       expect(await db.books.get("second")).toBeUndefined();
     };
-    return { archive, expectLocalIntact };
+    return { archive, expectLocalIntact, states, note };
   }
+
+  it("reviews additions and replacements without writing, then restores only those books", async () => {
+    const { archive, states, note, expectLocalIntact } = await pair();
+    const unrelated = { ...states[0].book, id: "another", title: "Unrelated Book" };
+    await db.books.put(unrelated);
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    const review = await reviewLibraryBackup(archive(false, [
+      states[0], { ...states[1], annotations: [{ ...note, id: "incoming", bookId: "second" }] },
+    ]));
+    expect(review.books).toEqual([
+      {
+        id: "first",
+        local: { title: "Backup Book", progress: 0.73, annotations: 1, notes: 1, sessions: 1 },
+        incoming: { title: "Backup Book", progress: 0.11, annotations: 0, notes: 0, sessions: 0 },
+      },
+      {
+        id: "second", local: undefined,
+        incoming: { title: "Second Book", progress: 0.11, annotations: 1, notes: 1, sessions: 0 },
+      },
+    ]);
+    await expectLocalIntact();
+    expect(changed).not.toHaveBeenCalled();
+    await updateBook(unrelated.id, { progress: 0.65 });
+    expect(await review.confirm()).toBe(2);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(await db.books.get(unrelated.id)).toEqual({ ...unrelated, progress: 0.65 });
+    expect(await db.annotations.get("incoming")).toMatchObject({ bookId: "second", note: note.note });
+    await expect(review.confirm()).rejects.toThrow(/library changed/i);
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
+  it("rejects ambiguous book, ZIP, annotation and session identities", async () => {
+    const { archive, states, note, expectLocalIntact } = await pair();
+    await expect(reviewLibraryBackup(archive(false, [states[0], states[0]]))).rejects.toThrow(/duplicate book/);
+    const session = await db.sessions.get("local-session");
+    for (const entries of [{ annotations: [note, note] }, { sessions: [session, session] }]) {
+      await expect(reviewLibraryBackup(archive(false, [{ ...states[0], ...entries }]))).rejects.toThrow(/duplicate/);
+    }
+    const mismatch = { ...states[1], annotations: [note] };
+    await expect(reviewLibraryBackup(archive(false, [mismatch]))).rejects.toThrow(/invalid identity/);
+    // Change the second central-directory name to a duplicate of the first.
+    const zip = Buffer.from(zipSync({ "backup.json": strToU8("{}"), "backup.jso2": strToU8("{}") }));
+    zip.write("backup.json", zip.lastIndexOf("backup.jso2"));
+    await expect(reviewLibraryBackup(new File([new Uint8Array(zip)], "duplicate.zip"))).rejects.toThrow(/duplicate ZIP/);
+    await expectLocalIntact();
+  });
+
+  it("rejects ownership conflicts before review and under the confirmation lock", async () => {
+    const { archive, states, note, expectLocalIntact } = await pair();
+    const session = await db.sessions.get("local-session");
+    for (const entries of [
+      { annotations: [{ ...note, bookId: "second" }] },
+      { sessions: [{ ...session, bookId: "second" }] },
+    ]) {
+      const file = archive(false, [states[0], { ...states[1], ...entries }]);
+      await expect(reviewLibraryBackup(file)).rejects.toThrow(/another local book/);
+    }
+    const incoming = { ...note, id: "taken-later", bookId: "second" };
+    const review = await reviewLibraryBackup(archive(false, [{ ...states[1], annotations: [incoming] }]));
+    await db.annotations.put({ ...incoming, bookId: "other" });
+    await expect(review.confirm()).rejects.toThrow(/another local book/);
+    expect(await db.annotations.get(incoming.id)).toMatchObject({ bookId: "other" });
+    await expectLocalIntact();
+  });
+
+  it.each(["note", "session", "preferences", "progress", "addition", "deletion"] as const)(
+    "preserves a concurrent %s change and rejects the stale review",
+    async (change) => {
+      const { archive, states } = await pair();
+      const second = { ...states[1].book, title: "Another local copy" };
+      if (change === "deletion") await db.books.put(second);
+      const review = await reviewLibraryBackup(archive());
+      // In-place edits deliberately keep the same counts and timestamps.
+      await ({
+        note: () => db.annotations.update("local-note", { note: "Edited in another tab" }),
+        session: () => db.sessions.update("local-session", { endProgress: 0.75 }),
+        preferences: () => db.preferences.update("first", { theme: "sepia" }),
+        progress: () => updateBook("first", { progress: 0.4 }),
+        addition: () => db.books.put(second),
+        deletion: () => db.books.delete("second"),
+      })[change]();
+
+      using changed = vi.spyOn(storage, "notifyLibraryChange");
+      await expect(review.confirm()).rejects.toThrow(/library changed/i);
+      expect(changed).not.toHaveBeenCalled();
+      expect(await db.annotations.get("local-note")).toMatchObject({
+        note: change === "note" ? "Edited in another tab" : "Keep my newer notes",
+      });
+      expect(await db.sessions.get("local-session")).toMatchObject({ endProgress: change === "session" ? 0.75 : 0.73 });
+      expect(await db.preferences.get("first")).toMatchObject({ theme: change === "preferences" ? "sepia" : "night" });
+      expect(await db.books.get("first")).toMatchObject({ progress: change === "progress" ? 0.4 : 0.73 });
+      expect(await db.books.get("second")).toEqual(change === "addition" ? second : undefined);
+    },
+  );
+
+  it("rolls back if an EPUB does not match the title that was reviewed", async () => {
+    const { archive, states, expectLocalIntact } = await pair();
+    states[1].book.title = "False title";
+    const review = await reviewLibraryBackup(archive());
+    await expect(review.confirm()).rejects.toThrow(/title does not match/);
+    await expectLocalIntact();
+  });
 
   it("keeps the current library when the second EPUB cannot be imported", async () => {
     const { archive, expectLocalIntact } = await pair();
@@ -170,7 +272,8 @@ describe("library backup", () => {
     const failSecond = (key: unknown) => { if (key === "second") throw new Error("simulated write failure"); };
     db.books.hook("creating", failSecond);
     try {
-      await expect(restoreLibraryBackup(archive())).rejects.toThrow("simulated write failure");
+      const review = await reviewLibraryBackup(archive());
+      await expect(review.confirm()).rejects.toThrow("simulated write failure");
     } finally {
       db.books.hook("creating").unsubscribe(failSecond);
     }

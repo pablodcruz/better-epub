@@ -74,7 +74,8 @@ def exercise(browser, origin, selector, candidate, baseline):
     try:
         active.goto(f'{origin}/index.html')
         wait_stage(active, old_asset)
-        restore(active, 'Old Reader Copy')
+        restore(active, 'Old Reader Copy', baseline=True)
+        old_revision = active.evaluate(READ_JS).get('restoreRevision')
         reader.goto(f'{origin}/index.html')
         wait_stage(reader, old_asset)
         reader.evaluate(PROBE, PREFIX)
@@ -100,7 +101,7 @@ def exercise(browser, origin, selector, candidate, baseline):
         while events.count('old-write-committed') == old_commits and monotonic() < deadline:
             active.wait_for_timeout(80)
         assert events.count('old-write-committed') > old_commits, 'No verified pre-freeze probe write'
-        assert moved['lastLocator']['href'] == 'OPS/two.xhtml' and not moved.get('restoreRevision')
+        assert moved['lastLocator']['href'] == 'OPS/two.xhtml' and moved.get('restoreRevision') == old_revision
         expect(reader.locator('.reader-title strong')).to_have_text('Old Reader Copy')
         emit('old-reader-positioned', **position(moved))
 
@@ -134,6 +135,7 @@ def exercise(browser, origin, selector, candidate, baseline):
                                  locations=dict(position=1, progression=0, totalProgression=0.125)))
             restored = position(active.evaluate(READ_JS))
             assert restored['restoreRevision'] and restored['lastLocator']['href'] == 'OPS/one.xhtml'
+            assert restored['restoreRevision'] != old_revision
             assert restored['progress'] == 0.125 and restored['lastOpenedAt'] == 1234567890000
             emit('restore-committed-before-thaw', **restored)
             before_thaw = events[freeze_window:]
@@ -191,8 +193,10 @@ def main():
     selector = {'dist': baseline}
 
     class Handler(SimpleHTTPRequestHandler):
-        def __init__(self, *handler_args):
-            super().__init__(*handler_args, directory=str(selector['dist']))
+        def do_GET(self):
+            # Chromium may preconnect before the test switches releases.
+            self.directory = str(selector['dist'])
+            super().do_GET()
 
         def end_headers(self):
             self.send_header('Cache-Control', 'no-store')

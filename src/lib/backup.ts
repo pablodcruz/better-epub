@@ -114,27 +114,106 @@ export async function createLibraryBackup() {
   };
 }
 
-export async function restoreLibraryBackup(file: File) {
+async function readBackup(file: File, metadataOnly: boolean) {
   checkArchiveSize(file.size);
   let expandedBytes = 0;
-  let entryCount = 0;
+  const names = new Set<string>();
   const archive = unzipSync(new Uint8Array(await file.arrayBuffer()), {
     filter: (entry) => {
-      entryCount += 1;
-      if (entryCount > MAX_BOOKS + 1) throw new Error("This backup contains too many files.");
+      if (names.has(entry.name)) throw new Error("The backup contains a duplicate ZIP entry.");
+      names.add(entry.name);
+      if (names.size > MAX_BOOKS + 1) throw new Error("This backup contains too many files.");
       expandedBytes = addEntry(expandedBytes, entry.name, entry.originalSize);
-      return true;
+      return !metadataOnly || entry.name === "backup.json";
     },
   });
   const manifestBytes = archive["backup.json"];
   if (!manifestBytes) throw new Error("This is not a Better ePub library backup.");
-  const manifest = parseManifest(strFromU8(manifestBytes));
+  const text = strFromU8(manifestBytes);
+  const manifest = parseManifest(text);
+  for (const state of manifest.books) {
+    if (!names.has(state.source)) throw new Error("An EPUB is missing from the backup.");
+  }
+  return { archive, manifest, text };
+}
+
+function describeCopy(book: BookRecord, annotations: AnnotationRecord[], sessions: ReadingSessionRecord[]) {
+  return {
+    title: book.title,
+    progress: clamp(finiteNumber(book.progress, 0), 0, 1),
+    annotations: annotations.length,
+    notes: annotations.filter(row => row.type === "note" || row.note).length,
+    sessions: sessions.length,
+  };
+}
+
+async function inspectBook(state: BackupBookState) {
+  const id = state.book.id;
+  // Annotation and session IDs are global primary keys. A restore may only
+  // replace them on the same book, even if another affected book owns them.
+  const [book, annotations, sessions, preferences, noteOwners, sessionOwners] = await Promise.all([
+    db.books.get(id),
+    db.annotations.where("bookId").equals(id).toArray(),
+    db.sessions.where("bookId").equals(id).toArray(),
+    db.preferences.get(id),
+    db.annotations.bulkGet(state.annotations.map(row => row.id)),
+    db.sessions.bulkGet((state.sessions ?? []).map(row => row.id)),
+  ]);
+  if (noteOwners.some(row => row && row.bookId !== id) || sessionOwners.some(row => row && row.bookId !== id)) {
+    throw new Error("A backup annotation or reading session belongs to another local book.");
+  }
+  if (!book && (annotations.length || sessions.length || preferences)) {
+    throw new Error("Local reading data has no matching book. Restore stopped to protect it.");
+  }
+  // A same-count note edit is still a conflict. Keep only a digest of each
+  // local copy, not an extra library of note bodies and reading history.
+  const bytes = new TextEncoder().encode(JSON.stringify([book, annotations, sessions, preferences]));
+  const digest = await Dexie.waitFor(crypto.subtle.digest("SHA-256", bytes));
+  return {
+    fingerprint: new Uint8Array(digest).join(","),
+    summary: {
+      id,
+      local: book ? describeCopy(book, annotations, sessions) : undefined,
+      incoming: describeCopy(state.book, state.annotations, state.sessions ?? []),
+    },
+  };
+}
+
+export type RestoreReview = Awaited<ReturnType<typeof reviewLibraryBackup>>;
+
+export async function reviewLibraryBackup(file: File) {
+  // Only inflate the bounded manifest while waiting for a decision. The File
+  // is an immutable snapshot. Reopen it and check the manifest on confirmation.
+  const { manifest, text } = await readBackup(file, true);
+  const copies = await db.transaction("r", [db.books, db.annotations, db.preferences, db.sessions], async () => {
+    const result = [];
+    for (const state of manifest.books) result.push(await inspectBook(state));
+    return result;
+  });
+  const fingerprints = copies.map(copy => copy.fingerprint);
+  return {
+    books: copies.map(copy => copy.summary),
+    confirm: () => restoreLibraryBackup(file, { text, fingerprints }),
+  };
+}
+
+export async function restoreLibraryBackup(file: File, review?: { text: string; fingerprints: string[] }) {
+  const { manifest, archive, text } = await readBackup(file, false);
+  if (review && review.text !== text) throw new Error("The backup changed. Select it again to review.");
   if (!manifest.books.length) return 0;
 
   // One transaction across all books and stores. Prepare each book in turn
   // rather than keeping an entire library of expanded EPUBs in memory.
   const restoreRevision = crypto.randomUUID();
   await db.transaction("rw", [db.books, db.resources, db.annotations, db.preferences, db.sessions], async (tx) => {
+    // Check *all* ownership and freshness under the write lock, before
+    // deleting any rows. Other tabs cannot slip edits between check and write.
+    for (const [index, state] of manifest.books.entries()) {
+      const { fingerprint } = await inspectBook(state);
+      if (review && fingerprint !== review.fingerprints[index]) {
+        throw new Error("Your library changed during review. Nothing was restored. Select the backup again to review.");
+      }
+    }
     for (const state of manifest.books) await restoreBook(state, archive[state.source], restoreRevision);
     // The native transaction also covers an enclosing Dexie transaction, if any.
     tx.idbtrans.addEventListener("complete", () => notifyLibraryChange(), { once: true });
@@ -147,8 +226,11 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
   // EPUB import reads a File and uses Web Crypto. Both await non-IDB work;
   // keep this transaction active so a later parse or write failure aborts it.
   const imported = await Dexie.waitFor(importEpub(new File(
-    [copyArrayBuffer(source)], `${state.book.id}.epub`, { type: "application/epub+zip" },
+    [copyArrayBuffer(source)], `${state.book.title}.epub`, { type: "application/epub+zip" },
   )));
+  if (imported.book.title !== state.book.title) {
+    throw new Error("An EPUB title does not match its backup entry. Nothing was restored.");
+  }
   const bookId = state.book.id;
   const lastLocator = state.book.lastLocator && Locator.deserialize(state.book.lastLocator)
     ? state.book.lastLocator
@@ -163,9 +245,9 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
     lastLocator,
   };
   const resources = imported.resources.map((resource) => ({ ...resource, bookId }));
-  const annotations = normalizeAnnotations(state.annotations, bookId);
+  const annotations = state.annotations;
   const preferences = normalizePreferences(state.preferences, bookId);
-  const sessions = normalizeSessions(state.sessions, bookId);
+  const sessions = state.sessions ?? [];
 
   await Promise.all([
     db.resources.where("bookId").equals(bookId).delete(),
@@ -174,9 +256,9 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
   ]);
   await db.books.put(restoredBook);
   await db.resources.bulkPut(resources);
-  if (annotations.length) await db.annotations.bulkPut(annotations);
+  if (annotations.length) await db.annotations.bulkAdd(annotations);
   await db.preferences.put(preferences);
-  if (sessions.length) await db.sessions.bulkPut(sessions);
+  if (sessions.length) await db.sessions.bulkAdd(sessions);
 }
 
 function normalizeSessions(value: unknown, bookId: string): ReadingSessionRecord[] {
@@ -211,12 +293,35 @@ function parseManifest(source: string): BackupManifest {
     throw new Error("This backup format is not supported.");
   }
   if (candidate.books.length > MAX_BOOKS) throw new Error("This backup contains too many books.");
+  const bookIds = new Set<string>();
+  const annotationIds = new Set<string>();
+  const sessionIds = new Set<string>();
   for (const state of candidate.books) {
     if (!state || typeof state !== "object" || !isSafeBookId(state.book?.id) || state.source !== `books/${state.book.id}.epub`) {
       throw new Error("The backup contains an invalid book entry.");
     }
+    const id = state.book.id;
+    if (bookIds.has(id)) throw new Error("The backup contains a duplicate book.");
+    bookIds.add(id);
+    if (typeof state.book.title !== "string" || !state.book.title.trim()) throw new Error("A backup book has no title.");
+    checkIdentities(state.annotations, id, annotationIds);
+    checkIdentities(state.sessions, id, sessionIds);
+    state.annotations = normalizeAnnotations(state.annotations, id);
+    state.sessions = normalizeSessions(state.sessions, id);
   }
   return candidate as BackupManifest;
+}
+
+function checkIdentities(rows: unknown, bookId: string, seen: Set<string>) {
+  if (rows === undefined) return;
+  if (!Array.isArray(rows)) throw new Error("Invalid annotations or reading history.");
+  for (const row of rows) {
+    if (typeof row?.id !== "string" || !row.id.trim() || (row.bookId !== undefined && row.bookId !== bookId)) {
+      throw new Error("A backup annotation or reading session has an invalid identity.");
+    }
+    if (seen.has(row.id)) throw new Error("The backup contains a duplicate annotation or reading session.");
+    seen.add(row.id);
+  }
 }
 
 function normalizeAnnotations(value: unknown, bookId: string): AnnotationRecord[] {

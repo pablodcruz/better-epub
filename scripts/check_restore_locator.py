@@ -28,7 +28,7 @@ def epub(title):
         "OPS/two.xhtml": f'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Long second chapter</title></head><body><h1>Long second chapter</h1>{paras}</body></html>',
     })
 
-def restore(p, title, progress=0, locator=None, stamp=1000000000000):
+def select_backup(p, title, progress=0, locator=None, stamp=1000000000000):
     book = dict(id="locator-qa", title=title, progress=progress, lastLocator=locator,
                 importedAt=stamp, lastOpenedAt=stamp)
     content = zipped({"books/locator-qa.epub": epub(title), "backup.json": json.dumps(dict(
@@ -38,6 +38,15 @@ def restore(p, title, progress=0, locator=None, stamp=1000000000000):
             annotations=[], sessions=[])]))})
     p.locator('input[accept*="betterepub-backup"]').set_input_files(
         dict(name="qa.betterepub-backup", mimeType="application/zip", buffer=content))
+
+def restore(p, title, progress=0, locator=None, stamp=1000000000000, *, baseline=False):
+    # The old release restored immediately. Always require review on the candidate.
+    review = not baseline or p.get_by_role('button', name='Restore', exact=True).get_attribute('aria-haspopup') == 'dialog'
+    select_backup(p, title, progress, locator, stamp)
+    if review:
+        dialog = p.get_by_role('dialog', name='Review restore')
+        expect(dialog).to_contain_text(title)
+        dialog.get_by_role('button', name='Restore library').click()
     expect(p.get_by_role('status')).to_contain_text('1 book restored', timeout=12000)
 
 READ_JS = """() => new Promise((resolve,reject)=>{
