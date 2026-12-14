@@ -4,6 +4,7 @@ import { unzipSync, zipSync } from "fflate";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
 
 const GENERATOR = "https://better-epub.rweb.site/";
+const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const MAX_ANNOTATION_BYTES = 10 * 1024 * 1024;
 
 export type AnnotationExportFormat = "markdown" | "json";
@@ -11,21 +12,23 @@ export type AnnotationExportFormat = "markdown" | "json";
 // Carry Better ePub IDs across devices, without copying a third-party
 // identifier (which may be a private URL) into a shared notebook.
 function exportId(id: string, sourceId?: string) {
-  const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
-  return sourceId && uuid.test(sourceId) ? sourceId : id;
+  return sourceId && UUID.test(sourceId) ? sourceId : id;
 }
 
 export function createAnnotationExport(
-  book: Pick<BookRecord, "title" | "author">,
+  book: Pick<BookRecord, "title" | "author"> & { manifest?: BookRecord["manifest"] },
   annotations: AnnotationRecord[],
   format: AnnotationExportFormat,
 ) {
   const safeName = safeBookName(book.title);
   if (format === "json") {
+    const metadata = { title: book.title, author: book.author, identifier: book.manifest?.metadata.identifier };
+    // Older libraries can still use a generated UUID until a backup is restored.
+    const generator = metadata.identifier && UUID.test(metadata.identifier) ? GENERATOR : undefined;
     const entries = annotations.map(({ sourceId, ...entry }) => ({ ...entry, id: exportId(entry.id, sourceId) }));
     return {
       name: `${safeName}-annotations.json`,
-      content: JSON.stringify({ book: { title: book.title, author: book.author }, annotations: entries }, null, 2),
+      content: JSON.stringify({ book: metadata, generator, annotations: entries }, null, 2),
       type: "application/json",
     };
   }
@@ -168,6 +171,7 @@ export async function importAnnotations(file: File, book: BookRecord): Promise<A
     entries = importW3cSet(value, book);
   } else if (Array.isArray(value.annotations)) {
     const source = value.book as Record<string, unknown> | undefined;
+    if (source?.identifier !== undefined) checkIdentifiers(book, [source.identifier], value.generator);
     checkPublication(book, source?.title, source?.author);
     entries = importBetterEpubJson(value.annotations, book.id);
   } else {
@@ -191,6 +195,15 @@ function sourceId(id: unknown) {
 
 function normalized(value: unknown) {
   return typeof value === "string" ? value.normalize().trim().replace(/\s+/g, " ").toLowerCase() : "";
+}
+
+function checkIdentifiers(book: BookRecord, identifiers: unknown[], generator: unknown) {
+  const identifier = book.manifest.metadata.identifier;
+  if (!identifier || !identifiers.length || identifiers.includes(identifier)) return;
+  // Restore retains a single former UUID only for books with a generated digest.
+  if (generator === GENERATOR && identifiers.length === 1 && book.legacyAnnotationIdentifier
+    && identifiers[0] === book.legacyAnnotationIdentifier) return;
+  throw new Error("These annotations belong to a different EPUB. Open the matching EPUB and try again.");
 }
 
 // Check the whole file before assigning any notes to this copy. Local book
@@ -241,12 +254,7 @@ function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
   const about = value.about && typeof value.about === "object" ? value.about as Record<string, unknown> : {};
   const identifier = about["dc:identifier"];
   const identifiers = Array.isArray(identifier) ? identifier : typeof identifier === "string" && identifier.trim() ? [identifier] : [];
-  const bookIdentifier = book.manifest.metadata.identifier;
-  const legacyMatch = value.generator === GENERATOR && identifiers.length === 1
-    && book.legacyAnnotationIdentifier && identifiers[0] === book.legacyAnnotationIdentifier;
-  if (bookIdentifier && identifiers.length && !identifiers.includes(bookIdentifier) && !legacyMatch) {
-    throw new Error("This annotation set belongs to a different EPUB.");
-  }
+  checkIdentifiers(book, identifiers, value.generator);
   // Other generators may reverse names or list several contributors.
   const creators = about["dc:creator"];
   const author = value.generator === GENERATOR && Array.isArray(creators) && creators.length === 1

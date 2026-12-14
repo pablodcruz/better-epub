@@ -7,7 +7,7 @@ import { Locator } from "@readium/shared";
 import * as storage from "./db";
 import { db, saveImportedBook, saveReaderChange, saveReadingPosition, updateBook } from "./db";
 import { importEpub } from "./epub";
-import { createAnnotationArchive, importAnnotations } from "./annotations";
+import { createAnnotationDownloads, importAnnotations } from "./annotations";
 import type { BookRecord } from "./types";
 
 function makeEpub(identifier = "backup-book", title = "Backup Book", preface = false) {
@@ -82,12 +82,12 @@ describe("library backup", () => {
     expect(await db.resources.get([imported.book.id, "__source__.epub"])).toBeDefined();
   });
 
-  function notebook(book: BookRecord) {
-    const archive = createAnnotationArchive(book, [{
+  function notebook(book: BookRecord, format: "archive" | "json" = "archive") {
+    const [file] = createAnnotationDownloads(book, [{
       id: "later", bookId: book.id, type: "bookmark", createdAt: 1, updatedAt: 1,
       locator: { href: "OPS/chapter.xhtml", type: "application/xhtml+xml" },
-    }]);
-    return new File([archive.content], archive.name);
+    }], format);
+    return file;
   }
 
   async function roundTrip(book: BookRecord, source: File) {
@@ -132,12 +132,23 @@ describe("library backup", () => {
     book.manifest.metadata.identifier = crypto.randomUUID();
     await saveImportedBook(book, resources);
     const old = notebook(book);
+    const oldJson = notebook(book, "json");
     const first = await roundTrip(book, file);
     expect(first.manifest.metadata.identifier).toBe(canonical);
     await expect(importAnnotations(old, first)).resolves.toHaveLength(1);
+    await expect(importAnnotations(oldJson, first)).resolves.toHaveLength(1);
     const again = await roundTrip(first, file);
     await expect(importAnnotations(old, again)).resolves.toHaveLength(1);
+    await expect(importAnnotations(oldJson, again)).resolves.toHaveLength(1);
+    const unmarked = JSON.parse(await oldJson.text());
+    delete unmarked.generator;
+    await expect(importAnnotations(new File([JSON.stringify(unmarked)], "unmarked.json"), again))
+      .rejects.toThrow(/different EPUB/);
+    const json = notebook(first, "json");
+    await expect(importAnnotations(json, again)).resolves.toHaveLength(1);
     const copy = await importEpub(new File([file], "copy.epub"));
+    await expect(importAnnotations(json, copy.book)).resolves.toHaveLength(1);
+    await expect(importAnnotations(oldJson, copy.book)).rejects.toThrow(/different EPUB/);
     await expect(importAnnotations(notebook(again), copy.book)).resolves.toHaveLength(1);
     await expect(importAnnotations(old, copy.book)).rejects.toThrow(/different EPUB/);
   });
@@ -151,6 +162,7 @@ describe("library backup", () => {
     expect(restored.manifest.metadata.identifier).toBe("real-identifier");
     expect(restored.legacyAnnotationIdentifier).toBeUndefined();
     await expect(importAnnotations(notebook(book), restored)).rejects.toThrow(/different EPUB/);
+    await expect(importAnnotations(notebook(book, "json"), restored)).rejects.toThrow(/different EPUB/);
   });
 
   it("ignores arbitrary identifiers in backups of books without a publication ID", async () => {

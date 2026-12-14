@@ -35,6 +35,7 @@ describe("annotation exports", () => {
     const exported = createAnnotationExport({ title: "A Better Book", author: "Ada Reader" }, annotations, "json");
     const parsed = JSON.parse(exported.content);
     expect(exported).toMatchObject({ name: "a-better-book-annotations.json", type: "application/json" });
+    expect(parsed.book).toEqual({ title: book.title, author: book.author });
     expect(parsed.annotations[0]).toMatchObject({
       quote: "A useful passage",
       note: "Remember this idea.",
@@ -94,6 +95,9 @@ describe("notebook import fidelity and size limits", () => {
       ? `a-better-book-annotations-part-${index}-of-2.json`
       : `a-better-book-part-${index}-of-2.annotations`));
     const copy = { ...book, id: "renamed-copy" };
+    const otherEdition = {
+      ...copy, manifest: { ...copy.manifest, metadata: { ...copy.manifest.metadata, identifier: "urn:isbn:456" } },
+    };
     for (const index of [1, 0]) {
       const file = parts[index];
       expect(file.size).toBeLessThanOrEqual(limit);
@@ -103,6 +107,7 @@ describe("notebook import fidelity and size limits", () => {
       expect(rows[0].sourceId).toBe(index === 0 ? entries[0].sourceId : entries[1].id);
       expect(rows[0]).toMatchObject({ bookId: copy.id, tags: entries[index].tags, locator: entries[index].locator });
       await expect(importAnnotations(file, { ...copy, title: "Other" })).rejects.toThrow(/different EPUB/);
+      await expect(importAnnotations(file, otherEdition)).rejects.toThrow(/different EPUB/);
     }
   });
 
@@ -196,11 +201,15 @@ describe("notebook publication checks", () => {
     });
   }
 
-  it("accepts older JSON without book metadata or a known author", async () => {
+  it("keeps title and author checks for older JSON without an identifier", async () => {
     for (const metadata of [undefined, { title: book.title, author: "Unknown author" }]) {
       const file = new File([JSON.stringify({ book: metadata, annotations })], "old.json");
       await expect(importAnnotations(file, book)).resolves.toHaveLength(1);
     }
+    const legacy = new File([JSON.stringify({ book: { title: book.title, author: book.author }, annotations })], "old.json");
+    await expect(importAnnotations(legacy, book)).resolves.toHaveLength(1);
+    await expect(importAnnotations(legacy, { ...book, title: "Other" })).rejects.toThrow(/different EPUB/);
+    await expect(importAnnotations(legacy, { ...book, author: "Other" })).rejects.toThrow(/different EPUB/);
   });
 
   it("accepts other tools' creator conventions, but rejects a contradictory publication identifier", async () => {

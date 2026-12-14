@@ -3,8 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Locator } from "@readium/shared";
 import { strFromU8, unzipSync, zipSync } from "fflate";
 import { createLibraryBackup } from "./backup";
-import { createAnnotationArchive, importAnnotations } from "./annotations";
-import { db, getAnnotationExportSnapshot, removeBook, saveImportedBook, saveReaderChange, updateBook } from "./db";
+import { createAnnotationArchive, createAnnotationDownloads, importAnnotations } from "./annotations";
+import { db, getAnnotationExportSnapshot, removeBook, saveImportedAnnotations, saveImportedBook, saveReaderChange, updateBook } from "./db";
 import { assertSecureImportSupport, importEpub } from "./epub";
 import { resolveArchivePath } from "./paths";
 import { startReadingSession } from "./reading-session";
@@ -108,6 +108,34 @@ describe("EPUB import", () => {
     const different = await importEpub(other);
     expect(different.book.id).not.toBe(book.id);
     await expect(importAnnotations(notes, different.book)).rejects.toThrow(/different EPUB/);
+  });
+
+  it.each([
+    ["embedded", "edition-A", "edition-a"],
+    ["generated", "", ""],
+  ])("keeps JSON notes with their edition using the %s publication ID", async (_, firstId, otherId) => {
+    const chapter = "OPS/text/chapter.xhtml";
+    const file = makeEpub({ [chapter]: "<html><body>River</body></html>" }, firstId);
+    const other = makeEpub({ [chapter]: "<html><body>Ocean</body></html>" }, otherId);
+    expect(other.size).toBe(file.size);
+    const { book } = await importEpub(file);
+    const [notes] = createAnnotationDownloads(book, [{
+      id: "note", type: "note", note: "Private note", bookId: book.id, createdAt: 1, updatedAt: 1,
+      locator: { href: chapter, type: "application/xhtml+xml" },
+    }], "json");
+    const different = await importEpub(other);
+    await saveImportedBook(different.book, different.resources);
+    const load = async () => saveImportedAnnotations(different.book, await importAnnotations(notes, different.book));
+    await expect(load()).rejects.toThrow(/different EPUB.*open the matching EPUB/i);
+    expect(await db.annotations.count()).toBe(0);
+
+    const renamed = await importEpub(new File([file], "renamed.epub"));
+    await expect(importAnnotations(notes, renamed.book)).resolves.toMatchObject([
+      { bookId: renamed.book.id, note: "Private note" },
+    ]);
+    expect(JSON.parse(await notes.text()).book).toEqual({
+      title: book.title, author: book.author, identifier: book.manifest.metadata.identifier,
+    });
   });
 
   it("restores the exact locator, highlight, and preferences after closing the database", async () => {
