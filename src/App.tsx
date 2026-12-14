@@ -30,7 +30,7 @@ import {
 } from "./lib/annotations";
 import { createLibraryBackup, reviewLibraryBackup, type RestoreReview } from "./lib/backup";
 import { extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
-import { pageTurnForKey, pageTurnForSwipe, readingProgress, type PageTurn } from "./lib/navigation";
+import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, type PageTurn } from "./lib/navigation";
 import { adjacentResourceLocator, loadSpeechSegments, type SpeechSegment } from "./lib/read-aloud";
 import { findResourceMatches, type BookSearchResult } from "./lib/search";
 import type {
@@ -341,7 +341,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
 }
 
 function LibraryView({
-  books,
+  books: storedBooks,
   sessions,
   importing,
   message,
@@ -390,6 +390,11 @@ function LibraryView({
   const [discovering, setDiscovering] = useState(false);
   const [catalogImporting, setCatalogImporting] = useState("");
   const [catalogMessage, setCatalogMessage] = useState("");
+  // Derive the whole shelf from the same positions without migrating stored books.
+  const books = useMemo(() => storedBooks.map(book => {
+    const progress = legacyPageProgress(book);
+    return progress === undefined ? book : { ...book, progress };
+  }), [storedBooks]);
   const visibleBooks = useMemo(() => {
     const needle = libraryQuery.trim().toLocaleLowerCase();
     const filtered = books.filter((book) => {

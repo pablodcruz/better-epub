@@ -1,4 +1,5 @@
 import type { LocatorLocations } from "@readium/shared";
+import type { BookRecord } from "./types";
 
 export type PageTurn = "forward" | "backward";
 
@@ -34,4 +35,26 @@ export function readingProgress(
     return Math.min(1, Math.max(0, totalProgression));
   }
   return knownChapter ? (position - 1) / chapterCount : 0;
+}
+
+export function legacyPageProgress(book: BookRecord): number | undefined {
+  // A restore already reviewed the percentage. Its rebuilt manifest may
+  // contain information that was missing from the original backup.
+  if (book.restoreRevision) return undefined;
+  const order = book.manifest?.readingOrder;
+  const locator = book.lastLocator;
+  const { position, progression, totalProgression } = locator?.locations ?? {};
+
+  // Older versions used the start of the chapter for both totals. Only
+  // reconstruct a percentage when the locator matches that exact pattern.
+  if (!Array.isArray(order) || !Number.isInteger(position) || position < 1 || position > order.length
+    || !Number.isFinite(progression) || progression <= 0 || progression > 1
+    || totalProgression !== (position - 1) / order.length || book.progress !== totalProgression) return undefined;
+  const chapter = order[position - 1];
+  if (order.some(link => typeof link?.href !== "string" || !link.href.trim()
+    || typeof link.type !== "string" || !link.type.trim())) return undefined;
+  if (chapter.href !== locator.href || chapter.type !== locator.type
+    || (chapter.type !== "application/xhtml+xml" && chapter.type !== "text/html")) return undefined;
+
+  return readingProgress({ position, progression }, order.length);
 }

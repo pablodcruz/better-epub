@@ -47,6 +47,43 @@ async function openFirst() {
   await vi.waitFor(() => expect(reader()).toHaveTextContent("First"));
 }
 
+it("uses legacy page positions for the whole shelf without rewriting the library", async () => {
+  const readingOrder = ["one.xhtml", "two.xhtml"].map(href => ({ href, type: "application/xhtml+xml" }));
+  const legacy = (position: number, progression: number) => ({
+    ...book,
+    manifest: { ...book.manifest, readingOrder },
+    progress: (position - 1) / 2,
+    lastLocator: { ...readingOrder[position - 1], locations: { position, progression, totalProgression: (position - 1) / 2 } },
+  });
+  const first = legacy(1, 1 / 18);
+  const finished = { ...legacy(2, 0.98), id: "done", title: "Done" };
+  // A different stored percentage is not a chapter-start value.
+  const precise = { ...first, id: other.id, title: other.title, progress: 0.01 };
+  const untouched = { ...first, id: "new", title: "New", restoreRevision: "reviewed" };
+  const entries = [first, finished, precise, untouched];
+  await storage.db.books.bulkPut(entries);
+  await act(refresh);
+
+  expect(button("Open First")).toHaveTextContent("3% complete");
+  expect(button("Open Done")).toHaveTextContent("99% complete");
+  expect(button("Open Other")).toHaveTextContent("1% complete");
+  expect(document.querySelector(".reading-overview")).toHaveTextContent(/2In progress.*1Finished/);
+  const sort = document.querySelector<HTMLSelectElement>(".library-sort select")!;
+  await act(async () => {
+    sort.value = "progress";
+    sort.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const titles = () => Array.from(document.querySelectorAll(".book-copy strong"), el => el.textContent);
+  expect(titles()).toEqual(["Done", "First", "Other", "New"]);
+  for (const [filter, expected] of Object.entries({ unread: ["New"], reading: ["First", "Other"], finished: ["Done"] })) {
+    const filters = Array.from(document.querySelectorAll<HTMLButtonElement>(".library-filter button"));
+    await act(async () => filters.find(el => el.textContent === filter)!.click());
+    expect(titles()).toEqual(expected);
+  }
+  expect(await storage.db.books.bulkGet(entries.map(entry => entry.id))).toEqual(entries);
+  expect(await storage.db.sessions.count()).toBe(0);
+});
+
 it("returns to the remaining books and never auto-opens a later replacement", async () => {
   await openFirst();
   await storage.removeBook(book.id);

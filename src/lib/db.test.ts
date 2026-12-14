@@ -67,6 +67,17 @@ describe("reader save timing", () => {
 
   afterEach(() => { vi.useRealTimers(); });
 
+  it("starts a session at the saved page of an upgraded book without inventing a page turn", async () => {
+    const readingOrder = opened.manifest.readingOrder.map(link => ({ ...link, type: "application/xhtml+xml" }));
+    const legacy = { ...opened, progress: 0.5, manifest: { ...opened.manifest, readingOrder } };
+    await db.books.put(legacy);
+    const session = startReadingSession(legacy);
+    vi.advanceTimersByTime(5_000);
+    await session.finish();
+    expect(await db.sessions.toArray()).toMatchObject([{ startProgress: 0.51, endProgress: 0.51 }]);
+    expect(await db.books.get(legacy.id)).toEqual(legacy);
+  });
+
   it("includes the last turn and session end in a backup started immediately on return", async () => {
     await db.resources.put({
       bookId: opened.id, path: "__source__.epub", mediaType: "application/epub+zip",

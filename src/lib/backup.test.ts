@@ -216,6 +216,17 @@ describe("library backup", () => {
     }
   });
 
+  it("keeps a reviewed fallback after rebuilding the manifest and ignores foreign restore revisions", async () => {
+    const { archive, states } = await pair(true);
+    const lastLocator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml",
+      locations: { position: 2, progression: 0.25, totalProgression: 0.5 } };
+    const book = { ...states[0].book, progress: 0.5, lastLocator };
+    await restoreLibraryBackup(archive(false, [{ ...states[0], book: { ...book, manifest: undefined } }]));
+    const review = await reviewLibraryBackup(archive(false, [{ ...states[0], book: { ...book, restoreRevision: "foreign" } }]));
+    expect(review.books[0].local?.progress).toBe(0.5);
+    expect(review.books[0].incoming.progress).toBe(0.625);
+  });
+
   it("rolls back when the reviewed correction depends on a different EPUB reading order", async () => {
     const { archive, states, expectLocalIntact } = await pair();
     const book = states[1].book;

@@ -1,6 +1,6 @@
 import type { Locator } from "@readium/shared";
 import { db, saveReaderChange, saveReadingPosition } from "./db";
-import { readingProgress } from "./navigation";
+import { legacyPageProgress, readingProgress } from "./navigation";
 import type { BookRecord } from "./types";
 
 // A guarded no-op (unchanged, restored or removed) is safe. Only a rejected
@@ -12,7 +12,8 @@ function completed(write: Promise<boolean>) {
 export function startReadingSession(book: BookRecord) {
   const id = crypto.randomUUID();
   const startedAt = Date.now();
-  let progress = book.progress;
+  const startProgress = legacyPageProgress(book) ?? book.progress;
+  let progress = startProgress;
   let pending: Locator | undefined;
   let timer: number | undefined;
   let saving: Promise<boolean> | undefined;
@@ -39,7 +40,7 @@ export function startReadingSession(book: BookRecord) {
     if (closing) return closing;
     flushPosition();
     const endedAt = Date.now();
-    const snapshot = { id, bookId: book.id, startedAt, endedAt, startProgress: book.progress, endProgress: progress };
+    const snapshot = { id, bookId: book.id, startedAt, endedAt, startProgress, endProgress: progress };
     const history = endedAt - startedAt >= 5_000
       ? completed(saveReaderChange(book, "sessions", () => db.sessions.put(snapshot)))
       : undefined;
