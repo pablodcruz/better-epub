@@ -678,8 +678,13 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const navigatorContainer = useRef<HTMLDivElement>(null);
   const navigatorRef = useRef<EpubNavigator | null>(null);
   const publicationRef = useRef<Publication | null>(null);
-  const hasNavigated = useRef(false);
-  const markNavigation = () => { hasNavigated.current = true; };
+  // Readium emits the same position events for page turns and repagination.
+  // Keep every event in a scroll or jump, but only in the layout it began in.
+  const navigationSize = useRef<{ width: number; height: number } | null>(null);
+  const markNavigation = () => {
+    const stage = navigatorContainer.current?.parentElement;
+    if (stage) navigationSize.current = { width: stage.clientWidth, height: stage.clientHeight };
+  };
   const pointerStart = useRef<{ x: number; y: number } | null>(null);
   const readerInputHandlers = useRef<{
     keyDown: (event: KeyboardEvent) => void;
@@ -834,17 +839,20 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
         };
         // Readium routes a centre click/tap to miscPointer (toggle controls)
         // and an edge click/tap to a page turn.
-        let pageTap = false;
         const frameTap = () => {
-          pageTap = true;
+          markNavigation();
           return false;
         };
         const listeners: EpubNavigatorListeners = {
           frameLoaded: labelFrames,
           positionChanged: (locator) => {
             if (disposed) return;
-            if (pageTap) markNavigation();
-            if (!sessionRef.current?.positionChanged(locator, hasNavigated.current ? "navigation" : "layout")) return;
+            const stage = navigatorContainer.current?.parentElement;
+            const size = navigationSize.current;
+            if (size && (size.width !== stage?.clientWidth || size.height !== stage.clientHeight)) {
+              navigationSize.current = null;
+            }
+            if (!sessionRef.current?.positionChanged(locator, navigationSize.current ? "navigation" : "layout")) return;
             setCurrentLocator(locator);
           },
           timelineItemChanged: () => undefined,
@@ -852,7 +860,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
           click: frameTap,
           zoom: () => undefined,
           miscPointer: () => {
-            pageTap = false;
+            navigationSize.current = null;
             setImmersive((current) => {
               const next = !current;
               if (next) setPanel(null);
@@ -894,7 +902,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
         await navigator.load();
         labelFrames();
         if (!disposed) {
-          setCurrentLocator(hasNavigated.current ? navigator.currentLocator : initialPosition ?? navigator.currentLocator);
+          setCurrentLocator(navigationSize.current ? navigator.currentLocator : initialPosition ?? navigator.currentLocator);
           setLoading(false);
         }
       } catch (reason) {
@@ -918,6 +926,8 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   useEffect(() => {
     const navigator = navigatorRef.current;
     if (!navigator || !preferences) return;
+    // Font and flow changes can move page boundaries without resizing the stage.
+    navigationSize.current = null;
     void navigator.submitPreferences(new EpubPreferences(toReadiumPreferences(preferences)));
   }, [preferences]);
 

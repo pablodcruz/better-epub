@@ -203,13 +203,19 @@ export function changeAnnotation(
   });
 }
 
-export function saveReadingPosition(book: BookRecord, locator: Locator, progress: number, onStale?: () => void) {
+export function saveReadingPosition(
+  book: BookRecord, locator: Locator, progress: number, onStale?: () => void,
+  source: "navigation" | "layout" = "navigation",
+) {
   const next = locator.serialize();
   return saveReaderChange(book, "books", async (current) => {
     // Readium can report the existing locator as soon as its frame is ready.
     // That is not a page turn, and should not make a restored book look newly opened.
     const previous = current.lastLocator && Locator.deserialize(current.lastLocator)?.serialize();
     const samePosition = previous && JSON.stringify(previous) === JSON.stringify(next);
+    // A delayed initial report may seed a new book or repair the exact page.
+    // Another window can have turned the page before we acquired the lock.
+    if (source === "layout" && current.lastLocator && !samePosition) return false;
     if (samePosition && current.progress === progress) return false;
     // Older backups saved the chapter start even when the locator was farther in.
     const lastOpenedAt = samePosition ? current.lastOpenedAt : Date.now();

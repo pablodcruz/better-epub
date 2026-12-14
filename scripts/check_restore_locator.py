@@ -67,6 +67,41 @@ def wait_move(page, lower):
         page.wait_for_timeout(80)
     raise AssertionError(f'Reading did not advance from {lower}; final stored locator was {loc}')
 
+def check_passive_resize(ctx, base, shelf, reader, previous):
+    # Both windows must have navigated since opening the same copy.
+    reader.get_by_role('button', name='Next page').click()
+    first = wait_move(shelf, previous['lastLocator']['locations']['progression'])
+    other = ctx.new_page()
+    other.goto(base)
+    other.get_by_role('button', name='Open Restored Copy').click()
+    nxt = other.get_by_role('button', name='Next page')
+    expect(nxt).to_be_visible(timeout=15000)
+    other.wait_for_timeout(900)
+    latest = first
+    for _ in range(3):
+        nxt.click()
+        latest = wait_move(shelf, latest['lastLocator']['locations']['progression'])
+
+    reader.set_viewport_size({'width': 1040, 'height': 645})
+    reader.wait_for_timeout(1500)  # Allow Readium's reflow and the debounced write.
+    with shelf.expect_download() as download:
+        shelf.get_by_role('button', name='Backup', exact=True).click()
+    with ZipFile(download.value.path()) as archive:
+        [entry] = json.loads(archive.read('backup.json'))['books']
+    stored = shelf.evaluate(READ_JS)
+    for key in ('lastLocator', 'lastOpenedAt', 'progress'):
+        assert stored[key] == entry['book'][key] == latest[key], key
+
+    # The older reader can still deliberately go back and immediately exit.
+    progress = reader.locator('.footer-progress output')
+    before = progress.inner_text()
+    reader.get_by_role('button', name='Previous page').click()
+    expect(progress).not_to_have_text(before)
+    reader.get_by_role('button', name='Back to library').click()
+    expect(reader.get_by_role('button', name='Open Restored Copy')).to_be_visible()
+    assert shelf.evaluate(READ_JS)['progress'] < first['progress']
+    print('PASS older window resize preserved the newer page and backup, deliberate backward turn saved')
+
 def locator_flow(browser, base):
     ctx=browser.new_context(viewport={'width':1040,'height':760})
     ctx.route('**/*', lambda r:r.continue_() if urlsplit(r.request.url).hostname=='127.0.0.1' else r.abort())
@@ -130,6 +165,7 @@ def locator_flow(browser, base):
     final=sender.evaluate(READ_JS)
     print('AFTER NEXT + REOPEN', json.dumps({k:final[k] for k in ('lastLocator','progress','lastOpenedAt')},sort_keys=True))
     assert_progress(final)
+    check_passive_resize(ctx, base, sender, reader, final)
     ctx.close()
     assert passive['lastLocator']==reopened['lastLocator']==exact, 'Exact in-chapter locator changed on remount/reopen'
     assert passive['progress'] == reopened['progress'] == moved['progress']

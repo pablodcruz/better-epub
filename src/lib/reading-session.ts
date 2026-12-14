@@ -18,6 +18,7 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
   let progress = startProgress;
   let savedProgress = startProgress;
   let history: Promise<boolean> | undefined;
+  let navigated = false;
   let pending: Locator | undefined;
   let timer: number | undefined;
   let saving: Promise<boolean> | undefined;
@@ -26,12 +27,16 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
   function flushPosition() {
     if (!pending) return;
     window.clearTimeout(timer);
-    saving = completed(saveReadingPosition(book, pending, progress, onStale));
+    saving = completed(saveReadingPosition(book, pending, progress, onStale, navigated ? "navigation" : "layout"));
     pending = undefined;
   }
 
   function positionChanged(locator: Locator, source: "navigation" | "layout" = "navigation") {
     if (closing) return false;
+    // A layout report must never displace a deliberate turn, even one still
+    // waiting for the debounce on a new book with no initial locator.
+    if (source === "navigation") navigated = true;
+    else if (navigated) return false;
     // A remount can report several new page boundaries before any input.
     // Only an exact echo can repair an older chapter-start percentage.
     if (source === "layout" && (book.lastLocator || book.restoreRevision)) {

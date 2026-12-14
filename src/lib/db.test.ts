@@ -276,6 +276,45 @@ describe("reader save timing", () => {
     expect(await db.sessions.toArray()).toMatchObject([{ startProgress: restored.progress, endProgress: progress }]);
   });
 
+  it("ignores passive reports after a turn from a fresh import, then allows going backwards", async () => {
+    const fresh = { ...opened, lastLocator: undefined, progress: 0 };
+    await db.books.put(fresh);
+    const first = startReadingSession(fresh);
+    first.positionChanged(location(3 / 36));
+    expect(first.positionChanged(location(3 / 43), "layout")).toBe(false);
+    await first.persist();
+    const saved = (await db.books.get(opened.id))!;
+    expect(saved.lastLocator).toEqual(location(3 / 36).serialize());
+
+    const second = startReadingSession(saved);
+    second.positionChanged(location(7 / 36));
+    await second.finish();
+    const newer = await db.books.get(opened.id);
+    vi.advanceTimersByTime(6_000);
+    expect(first.positionChanged(location(3 / 43), "layout")).toBe(false);
+    await first.persist();
+    expect(await db.books.get(opened.id)).toEqual(newer);
+    expect(await db.sessions.toArray()).toMatchObject([{ endProgress: saved.progress }]);
+
+    first.positionChanged(location(2 / 43));
+    await first.finish();
+    expect(await db.books.get(opened.id)).toMatchObject({ lastLocator: location(2 / 43).serialize() });
+  });
+
+  it("does not let a delayed initial layout repair replace another reader's new position", async () => {
+    const legacy = { ...opened, progress: 0.5 };
+    await db.books.put(legacy);
+    const first = startReadingSession(legacy);
+    expect(first.positionChanged(location(0.02), "layout")).toBe(true);
+    const second = startReadingSession(legacy);
+    second.positionChanged(latest);
+    await second.finish();
+    const saved = await db.books.get(opened.id);
+    vi.advanceTimersByTime(100);
+    await first.finish();
+    expect(await db.books.get(opened.id)).toEqual(saved);
+  });
+
   it("repairs a legacy chapter-start total on an exact layout echo only", async () => {
     const restored = { ...opened, restoreRevision: "legacy", progress: 0.5 };
     await db.books.put(restored);
