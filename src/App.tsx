@@ -30,7 +30,7 @@ import {
 } from "./lib/annotations";
 import { createLibraryBackup, restoreLibraryBackup } from "./lib/backup";
 import { extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
-import { pageTurnForKey, pageTurnForSwipe, type PageTurn } from "./lib/navigation";
+import { pageTurnForKey, pageTurnForSwipe, readingProgress, type PageTurn } from "./lib/navigation";
 import { adjacentResourceLocator, loadSpeechSegments, type SpeechSegment } from "./lib/read-aloud";
 import { findResourceMatches, type BookSearchResult } from "./lib/search";
 import type {
@@ -620,8 +620,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
             setCurrentLocator(locator);
             window.clearTimeout(saveTimer);
             saveTimer = window.setTimeout(() => {
-              const progress = locator.locations.totalProgression
-                ?? Math.max(0, (locator.locations.position ?? 1) - 1) / Math.max(positions.length, 1);
+              const progress = readingProgress(locator.locations, book.manifest.readingOrder.length);
               progressRef.current = Math.min(1, Math.max(0, progress));
               void saveReadingPosition(book, locator, progressRef.current);
             }, 250);
@@ -1020,8 +1019,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
     navigateToLocator(locator);
   };
 
-  const progress = currentLocator?.locations.totalProgression
-    ?? Math.max(0, (currentLocator?.locations.position ?? 1) - 1) / Math.max(book.manifest.readingOrder.length, 1);
+  const progress = readingProgress(currentLocator?.locations, book.manifest.readingOrder.length);
   const rightToLeft = book.manifest.metadata.readingProgression === "rtl";
   const remainingMinutes = wordCount > 0 ? Math.max(1, Math.ceil((wordCount * (1 - progress)) / 225)) : 0;
   const seekToProgress = (nextProgress: number) => {

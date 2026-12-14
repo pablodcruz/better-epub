@@ -89,11 +89,17 @@ def locator_flow(browser, base):
     for _ in range(2):
         nxt.click()
         moved=wait_move(reader, moved['lastLocator']['locations']['progression'])
-    assert moved['progress'] == 0.5, moved
+    def assert_progress(book):
+        expected = (1 + book['lastLocator']['locations']['progression']) / 2
+        assert abs(book['progress'] - expected) < 1e-8, book
+        expect(reader.locator('.footer-progress output')).to_have_text(f'{int(100 * expected + 0.5)}%')
+        print('Progress matches navigator, IndexedDB and display', expected)
+    assert_progress(moved)
     exact=moved['lastLocator']
     part=exact['locations']['progression']
     stamp=1234567890000
-    restore(sender, 'Restored Copy', moved['progress'], exact, stamp)
+    # Older exports recorded the chapter start alongside an exact in-chapter locator.
+    restore(sender, 'Restored Copy', 0.5, exact, stamp)
     expect(reader.locator('.reader-title strong')).to_have_text('Restored Copy', timeout=15000)
     expect(nxt).to_be_visible(timeout=15000)
     reader.wait_for_timeout(900)
@@ -114,9 +120,11 @@ def locator_flow(browser, base):
     reader.wait_for_timeout(900)
     final=sender.evaluate(READ_JS)
     print('AFTER NEXT + REOPEN', json.dumps({k:final[k] for k in ('lastLocator','progress','lastOpenedAt')},sort_keys=True))
+    assert_progress(final)
     ctx.close()
     assert passive['lastLocator']==reopened['lastLocator']==exact, 'Exact in-chapter locator changed on remount/reopen'
-    assert passive['progress']==reopened['progress']==advanced['progress']==final['progress']==0.5
+    assert passive['progress'] == reopened['progress'] == moved['progress']
+    assert advanced['progress'] == final['progress'] > moved['progress']
     assert advanced['lastLocator']==final['lastLocator'], 'Next-page locator failed to survive reopen'
     assert passive['lastOpenedAt']==stamp, 'Restore-triggered remount rewrote restored timestamp without input'
     print('PASS exact restored locator, passive timestamp, and next-page persistence')

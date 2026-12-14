@@ -275,6 +275,27 @@ describe("library backup", () => {
     }
   });
 
+  it("corrects legacy chapter-start progress without changing the restored opening time", async () => {
+    const { archive } = await pair();
+    await restoreLibraryBackup(archive());
+    const locator = Locator.deserialize({
+      href: "OPS/two.xhtml",
+      type: "application/xhtml+xml",
+      locations: { position: 2, progression: 0.25, totalProgression: 0.5 },
+    })!;
+    const book = {
+      ...(await db.books.get("first"))!,
+      lastOpenedAt: 1234567890000,
+      lastLocator: locator.serialize(),
+      progress: 0.5,
+    };
+    await db.books.put(book);
+
+    expect(await saveReadingPosition(book, locator, 0.625)).toBe(true);
+    expect(await db.books.get("first")).toEqual({ ...book, progress: 0.625 });
+    expect(await saveReadingPosition(book, locator, 0.625)).toBe(false);
+  });
+
   it("stays silent if the enclosing transaction rolls back after restore", async () => {
     const { archive, expectLocalIntact } = await pair();
     using changed = vi.spyOn(storage, "notifyLibraryChange");
