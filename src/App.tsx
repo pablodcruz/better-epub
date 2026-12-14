@@ -41,7 +41,13 @@ import type {
   ReadingSessionRecord,
 } from "./lib/types";
 
-type AppRoute = { screen: "library" } | { screen: "reader"; bookId: string };
+interface LibraryState {
+  books: BookRecord[];
+  selection?: { bookId: string; opening: boolean };
+  message: string;
+}
+
+const REMOVED_BOOK = "This book was removed from your library in another tab.";
 type StorageStatus = Awaited<ReturnType<typeof getStorageStatus>>;
 type InstallPromptEvent = Event & {
   prompt: () => Promise<void>;
@@ -70,23 +76,34 @@ const FREE_BOOKS: CatalogBook[] = [
 ];
 
 export default function App() {
-  const [route, setRoute] = useState<AppRoute>({ screen: "library" });
-  const [books, setBooks] = useState<BookRecord[]>([]);
+  const [{ books, selection, message }, setLibrary] = useState<LibraryState>({ books: [], message: "" });
+  const refreshId = useRef(0);
+  const setMessage = useCallback((message: string) => setLibrary((state) => ({ ...state, message })), []);
   const [sessions, setSessions] = useState<ReadingSessionRecord[]>([]);
   const [importing, setImporting] = useState(false);
-  const [message, setMessage] = useState("");
   const [managingLibrary, setManagingLibrary] = useState(false);
   const [restoreReview, setRestoreReview] = useState<RestoreReview | null>(null);
   const [storageStatus, setStorageStatus] = useState<StorageStatus>({ persisted: false, usage: 0, quota: 0 });
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
 
   const refresh = useCallback(async () => {
+    const id = ++refreshId.current;
     const [nextBooks, nextStorage, nextSessions] = await Promise.all([
       db.books.orderBy("lastOpenedAt").reverse().toArray(),
       getStorageStatus(),
       db.sessions.orderBy("startedAt").reverse().limit(500).toArray(),
     ]);
-    setBooks(nextBooks);
+    // A slower, older snapshot must not undo a newer removal or restore.
+    if (id !== refreshId.current) return;
+    setLibrary((state) => {
+      const selected = state.selection;
+      if (selected && !nextBooks.some((book) => book.id === selected.bookId)) {
+        // Clear the selection together with the book. Restoring the same ID
+        // later should leave the reader on the shelf until they choose it.
+        return { books: nextBooks, message: REMOVED_BOOK };
+      }
+      return { ...state, books: nextBooks };
+    });
     setStorageStatus(nextStorage);
     setSessions(nextSessions);
   }, []);
@@ -95,7 +112,7 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
-  useEffect(() => subscribeLibraryChanges(() => void refresh()), [refresh]);
+  useEffect(() => subscribeLibraryChanges(refresh), [refresh]);
 
   useEffect(() => {
     const handleInstallPrompt = (event: Event) => {
@@ -191,9 +208,24 @@ export default function App() {
   };
 
   const openBook = useCallback(async (bookId: string) => {
-    await updateBook(bookId, { lastOpenedAt: Date.now() });
-    setRoute({ screen: "reader", bookId });
-  }, []);
+    const request = { bookId, opening: true };
+    setLibrary((state) => ({ ...state, selection: request, message: "" }));
+    try {
+      const found = await updateBook(bookId, { lastOpenedAt: Date.now() });
+      setLibrary((state) => {
+        // A refresh may already have cancelled this open.
+        if (state.selection !== request) return state;
+        if (!found) return { books: state.books, message: REMOVED_BOOK };
+        return { ...state, selection: { bookId, opening: false } };
+      });
+      // The stale shelf may not have received a change notification yet.
+      if (!found) await refresh();
+    } catch {
+      setLibrary((state) => state.selection === request
+        ? { books: state.books, message: "This book could not be opened. Try again." }
+        : state);
+    }
+  }, [refresh]);
 
   const handleDelete = useCallback(async (book: BookRecord) => {
     if (!window.confirm(`Remove “${book.title}” and its local notes?`)) return;
@@ -201,16 +233,15 @@ export default function App() {
     await refresh();
   }, [refresh]);
 
-  if (route.screen === "reader") {
-    const book = books.find((candidate) => candidate.id === route.bookId);
-    if (!book) {
-      return <LoadingScreen label="Opening book…" />;
-    }
+  if (selection?.opening) return <LoadingScreen label="Opening book…" />;
+
+  const book = books.find((candidate) => candidate.id === selection?.bookId);
+  if (book) {
     return (
       <ReaderView
         book={book}
         onBack={() => {
-          setRoute({ screen: "library" });
+          setLibrary((state) => ({ ...state, selection: undefined }));
           void refresh();
         }}
       />

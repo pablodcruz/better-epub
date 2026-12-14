@@ -89,6 +89,7 @@ export async function removeBook(bookId: string) {
 export async function updateBook(bookId: string, patch: Partial<Omit<BookRecord, "manifest">>) {
   const updated = await db.books.where("id").equals(bookId).modify((current) => { Object.assign(current, patch); });
   if (updated) notifyLibraryChange(bookId);
+  return updated > 0;
 }
 
 // The reader can finish an edit after a restore. Compare revisions under the
