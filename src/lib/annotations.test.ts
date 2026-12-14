@@ -72,3 +72,49 @@ describe("annotation exports", () => {
       .rejects.toThrow("different EPUB");
   });
 });
+
+describe("notebook publication checks", () => {
+  const exports = [
+    createAnnotationExport(book, annotations, "json"),
+    createAnnotationArchive(book, annotations),
+  ];
+
+  for (const exported of exports) {
+    const file = new File([exported.content], exported.name, { type: exported.type });
+
+    it(`rejects a different title in ${file.name} even with the same identifier`, async () => {
+      await expect(importAnnotations(file, { ...book, title: "A Different Book" }))
+        .rejects.toThrow(/different EPUB/);
+    });
+
+    it(`rejects a different known author in ${file.name}`, async () => {
+      await expect(importAnnotations(file, { ...book, author: "Someone Else" }))
+        .rejects.toThrow(/different EPUB/);
+    });
+
+    it(`accepts ${file.name} for a renamed copy with minor metadata formatting changes`, async () => {
+      const renamed = { ...book, id: "other-file", title: "  A   better\nBook ", author: "ADA  reader" };
+      const rows = await importAnnotations(file, renamed);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ bookId: renamed.id, note: annotations[0].note });
+      expect(rows[0].id).not.toBe(annotations[0].id);
+    });
+  }
+
+  it("accepts older JSON without book metadata or a known author", async () => {
+    for (const metadata of [undefined, { title: book.title, author: "Unknown author" }]) {
+      const file = new File([JSON.stringify({ book: metadata, annotations })], "old.json");
+      await expect(importAnnotations(file, book)).resolves.toHaveLength(1);
+    }
+  });
+
+  it("accepts other tools' creator conventions, but rejects a contradictory publication identifier", async () => {
+    const set = (identifier: string) => new File([JSON.stringify({
+      type: "AnnotationSet",
+      about: { "dc:title": book.title, "dc:creator": ["Reader, Ada"], "dc:identifier": identifier },
+      items: [{ target: { source: "chapter.xhtml" } }],
+    })], "other.json");
+    await expect(importAnnotations(set("urn:isbn:123"), book)).resolves.toHaveLength(1);
+    await expect(importAnnotations(set("urn:isbn:456"), book)).rejects.toThrow(/different EPUB/);
+  });
+});

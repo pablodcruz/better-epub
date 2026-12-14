@@ -2,6 +2,8 @@ import type { AnnotationRecord, BookRecord } from "./types";
 import { Locator } from "@readium/shared";
 import { unzipSync, zipSync } from "fflate";
 
+const GENERATOR = "https://better-epub.rweb.site/";
+
 export type AnnotationExportFormat = "markdown" | "json";
 
 export function createAnnotationExport(
@@ -70,7 +72,7 @@ export function createAnnotationArchive(book: BookRecord, annotations: Annotatio
     "@context": "https://www.w3.org/ns/epub-anno.jsonld",
     id: `urn:uuid:${crypto.randomUUID()}`,
     type: "AnnotationSet",
-    generator: "https://better-epub.rweb.site/",
+    generator: GENERATOR,
     generated: new Date().toISOString(),
     about: {
       "dc:identifier": book.manifest.metadata.identifier ? [book.manifest.metadata.identifier] : [],
@@ -110,8 +112,31 @@ export async function importAnnotations(file: File, book: BookRecord): Promise<A
   if (!parsed || typeof parsed !== "object") throw new Error("The annotation file is invalid.");
   const value = parsed as Record<string, unknown>;
   if (value.type === "AnnotationSet") return importW3cSet(value, book);
-  if (Array.isArray(value.annotations)) return importBetterEpubJson(value.annotations, book.id);
+  if (Array.isArray(value.annotations)) {
+    const source = value.book as Record<string, unknown> | undefined;
+    checkPublication(book, source?.title, source?.author);
+    return importBetterEpubJson(value.annotations, book.id);
+  }
   throw new Error("This annotation format is not supported.");
+}
+
+function normalized(value: unknown) {
+  return typeof value === "string" ? value.normalize().trim().replace(/\s+/g, " ").toLowerCase() : "";
+}
+
+// Check the whole file before assigning any notes to this copy. Local book
+// IDs include the filename, and older exports can lack publication metadata.
+function checkPublication(book: BookRecord, title: unknown, author: unknown) {
+  const sourceTitle = normalized(title);
+  const sourceAuthor = normalized(author);
+  const localAuthor = normalized(book.author);
+  if (sourceTitle && sourceTitle !== normalized(book.title)) {
+    throw new Error("These annotations belong to a different EPUB. Open the book with the matching title and try again.");
+  }
+  if (sourceAuthor && localAuthor && sourceAuthor !== "unknown author" && localAuthor !== "unknown author"
+    && sourceAuthor !== localAuthor) {
+    throw new Error("These annotations belong to a different EPUB. Check the author and try again.");
+  }
 }
 
 function importBetterEpubJson(items: unknown[], bookId: string) {
@@ -138,11 +163,17 @@ function importBetterEpubJson(items: unknown[], bookId: string) {
 
 function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
   const about = value.about && typeof value.about === "object" ? value.about as Record<string, unknown> : {};
-  const identifiers = Array.isArray(about["dc:identifier"]) ? about["dc:identifier"] : [];
+  const identifier = about["dc:identifier"];
+  const identifiers = Array.isArray(identifier) ? identifier : typeof identifier === "string" && identifier.trim() ? [identifier] : [];
   const bookIdentifier = book.manifest.metadata.identifier;
   if (bookIdentifier && identifiers.length && !identifiers.includes(bookIdentifier)) {
     throw new Error("This annotation set belongs to a different EPUB.");
   }
+  // Other generators may reverse names or list several contributors.
+  const creators = about["dc:creator"];
+  const author = value.generator === GENERATOR && Array.isArray(creators) && creators.length === 1
+    ? creators[0] : undefined;
+  checkPublication(book, about["dc:title"], author);
   const items = Array.isArray(value.items) ? value.items : [];
   return items.flatMap((item): AnnotationRecord[] => {
     if (!item || typeof item !== "object") return [];
