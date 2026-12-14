@@ -1,6 +1,7 @@
-import { unzipSync } from "fflate";
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { createAnnotationArchive, createAnnotationDownloads, createAnnotationExport, importAnnotations } from "./annotations";
+import { db, saveImportedAnnotations } from "./db";
 import type { AnnotationRecord, BookRecord } from "./types";
 
 const annotations: AnnotationRecord[] = [{
@@ -72,6 +73,63 @@ describe("annotation exports", () => {
     const exported = createAnnotationArchive(book, annotations);
     await expect(importAnnotations(new File([exported.content], exported.name, { type: exported.type }), otherBook))
       .rejects.toThrow("different EPUB");
+  });
+});
+
+describe("annotation archive integrity", () => {
+  const json = JSON.stringify({
+    type: "AnnotationSet",
+    items: [{ id: "entry", motivation: "commenting", target: { source: "chapter.xhtml" }, body: { value: "Private gold" } }],
+  });
+  const files = { "annotations.json": new Uint8Array(strToU8(json)) };
+  const file = (bytes: Uint8Array) => new File([new Uint8Array(bytes)], "notes.annotations");
+  const damage = /damaged.*nothing was imported.*try/i;
+
+  it("keeps local notes and lets a clean retry add the original text after a one-bit DEFLATE error", async ({ onTestFinished }) => {
+    onTestFinished(() => db.delete());
+    await db.books.put(book);
+    await db.annotations.bulkPut(annotations);
+    const load = async (bytes: Uint8Array) => saveImportedAnnotations(book, await importAnnotations(file(bytes), book));
+    const clean = zipSync(files, { level: 6 });
+    const broken = Buffer.from(clean);
+    const directory = broken.readUInt32LE(broken.length - 6);
+    // This bit in the compressed fixture changes one letter but leaves valid JSON and the same entry ID.
+    broken[directory - 7] ^= 64;
+    expect(strFromU8(unzipSync(broken)["annotations.json"])).toBe(json.replace("gold", "geld"));
+    const result = load(broken);
+    await expect(result).rejects.toThrow(damage);
+    await expect(result).rejects.not.toThrow("Private");
+    expect(await db.annotations.toArray()).toEqual(annotations);
+    await expect(load(clean)).resolves.toMatchObject({ added: 1, skipped: 0 });
+    await expect(load(clean)).resolves.toMatchObject({ added: 0, skipped: 1 });
+    expect(await db.annotations.toArray()).toContainEqual(expect.objectContaining({ sourceId: "entry", note: "Private gold" }));
+  });
+
+  it.each([0, 6] as const)("checks the target's central CRC and size in a level %i archive with other files and comments", async level => {
+    const zip = Buffer.from(zipSync({ "cover.txt": new Uint8Array(strToU8("cover")), ...files }, {
+      level, comment: "entry comment", extra: { 42: strToU8("extra") },
+    }));
+    const target = zip.lastIndexOf("annotations.json") - 46;
+    const comment = Buffer.from("PK\x05\x06 inside an archive comment");
+    zip.writeUInt16LE(comment.length, zip.length - 2);
+    const archive = () => file(Buffer.concat([zip, comment]));
+    await expect(importAnnotations(archive(), book)).resolves.toMatchObject([{ note: "Private gold" }]);
+    for (const field of [16, 20, 24]) { // CRC, compressed size, expanded size
+      const value = zip.readUInt32LE(target + field);
+      zip.writeUInt32LE(value + 1, target + field);
+      await expect(importAnnotations(archive(), book)).rejects.toThrow(damage);
+      zip.writeUInt32LE(value, target + field);
+    }
+  });
+
+  it("rejects duplicate targets, truncated archives and invalid compressed data before reading notes", async () => {
+    const duplicate = Buffer.from(zipSync({ ...files, "annotations.jso2": files["annotations.json"] }));
+    duplicate.write("annotations.json", duplicate.lastIndexOf("annotations.jso2"));
+    await expect(importAnnotations(file(duplicate), book)).rejects.toThrow(/duplicate.*nothing was imported.*try/i);
+    const zip = zipSync(files);
+    await expect(importAnnotations(file(zip.subarray(0, -1)), book)).rejects.toThrow(damage);
+    zip[30 + "annotations.json".length] |= 6; // Reserved DEFLATE block type.
+    await expect(importAnnotations(file(zip), book)).rejects.toThrow(damage);
   });
 });
 

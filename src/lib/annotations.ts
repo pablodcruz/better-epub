@@ -1,7 +1,8 @@
 import type { AnnotationRecord, BookRecord } from "./types";
 import { Locator } from "@readium/shared";
-import { unzipSync, zipSync } from "fflate";
+import { zipSync } from "fflate";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
+import { unzipChecked } from "./zip-integrity";
 
 const GENERATOR = "https://better-epub.rweb.site/";
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
@@ -149,17 +150,23 @@ export function createAnnotationDownloads(
 
 export async function importAnnotations(file: File, book: BookRecord): Promise<AnnotationRecord[]> {
   if (file.size > MAX_ANNOTATION_BYTES) throw new Error("Annotation imports are limited to 10 MB.");
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  const bytes = await file.arrayBuffer();
   let parsed: unknown;
   if (file.name.toLowerCase().endsWith(".annotations") || file.type.includes("zip")) {
-    const archive = unzipSync(bytes, {
+    let found = false;
+    const archiveError = (reason: string) => new Error(`${reason} Nothing was imported. Try another copy of the archive.`);
+    const archive = unzipChecked(bytes, {
+      damaged: () => archiveError("This annotation archive is damaged."),
       filter: (entry) => {
         if (entry.originalSize > MAX_ANNOTATION_BYTES) throw new Error("The annotation set is too large.");
-        return entry.name === "annotations.json";
+        if (entry.name !== "annotations.json") return false;
+        if (found) throw archiveError("This archive contains duplicate annotations.json entries.");
+        found = true;
+        return true;
       },
     });
     const content = archive["annotations.json"];
-    if (!content) throw new Error("The annotation archive is missing annotations.json.");
+    if (!content) throw archiveError("The annotation archive is missing annotations.json.");
     parsed = parseJson(new TextDecoder().decode(content));
   } else {
     parsed = parseJson(new TextDecoder().decode(bytes));

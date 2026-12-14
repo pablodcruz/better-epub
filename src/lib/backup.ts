@@ -1,4 +1,4 @@
-import { strFromU8, unzipSync, ZipPassThrough, zipSync } from "fflate";
+import { strFromU8, zipSync } from "fflate";
 import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
@@ -6,6 +6,7 @@ import { db, DEFAULT_PREFERENCES, notifyLibraryChange } from "./db";
 import { importEpub } from "./epub";
 import { legacyPageProgress } from "./navigation";
 import type { AnnotationRecord, BookRecord, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
+import { unzipChecked } from "./zip-integrity";
 
 const BACKUP_FORMAT = "better-epub-backup";
 const BACKUP_VERSION = 1;
@@ -120,67 +121,20 @@ function damagedBackup() {
   return new Error("This backup is damaged. Nothing was restored. Try another copy of the backup.");
 }
 
-// unzipSync visits the central directory in order, but its filter omits the CRC.
-// Read that field alongside the filter. Local headers can omit it for streamed ZIPs.
-function backupDirectory(buffer: ArrayBuffer) {
-  const view = new DataView(buffer);
-  // A 22-byte end record can be followed by up to 65,535 bytes of ZIP comment.
-  const last = buffer.byteLength - 22;
-  const first = Math.max(0, last - 0xffff);
-  let end = last;
-  while (end >= first) {
-    if (view.getUint32(end, true) === 0x06054b50 && view.getUint16(end + 20, true) === last - end) break;
-    end--;
-  }
-  if (end < first) throw damagedBackup();
-  let offset = view.getUint32(end + 16, true);
-  const limit = offset + view.getUint32(end + 12, true);
-  if (limit > end) throw damagedBackup();
-  return {
-    // Keep signature-like bytes in the comment out of fflate's footer search.
-    bytes: new Uint8Array(buffer, 0, end + 22),
-    nextCrc() {
-      if (offset + 46 > limit || view.getUint32(offset, true) !== 0x02014b50) throw damagedBackup();
-      const crc = view.getUint32(offset + 16, true);
-      const name = view.getUint16(offset + 28, true);
-      const extra = view.getUint16(offset + 30, true);
-      const comment = view.getUint16(offset + 32, true);
-      offset += 46 + name + extra + comment;
-      if (offset > limit) throw damagedBackup();
-      return crc;
-    },
-  };
-}
-
 async function readBackup(file: File, metadataOnly: boolean) {
   checkArchiveSize(file.size);
-  const directory = backupDirectory(await file.arrayBuffer());
   let expandedBytes = 0;
-  const entries = new Map<string, { crc: number; size: number }>();
-  let archive;
-  try {
-    archive = unzipSync(directory.bytes, {
-      filter: (entry) => {
-        if (entries.has(entry.name)) throw new Error("The backup contains a duplicate ZIP entry.");
-        if (entries.size >= MAX_BOOKS + 1) throw new Error("This backup contains too many files.");
-        expandedBytes = addEntry(expandedBytes, entry.name, entry.originalSize);
-        if (entry.compression === 0 && entry.size !== entry.originalSize) throw damagedBackup();
-        entries.set(entry.name, { crc: directory.nextCrc(), size: entry.originalSize });
-        return !metadataOnly || entry.name === "backup.json";
-      },
-    });
-  } catch (error) {
-    if (error instanceof Error && "code" in error) throw damagedBackup();
-    throw error;
-  }
-  for (const [name, data] of Object.entries(archive)) {
-    // ZipPassThrough computes CRC-32 without copying or recompressing the entry.
-    const check = new ZipPassThrough(name);
-    check.ondata = () => {};
-    check.push(data, true);
-    const expected = entries.get(name);
-    if (data.length !== expected?.size || (check.crc >>> 0) !== expected.crc) throw damagedBackup();
-  }
+  const entries = new Set<string>();
+  const archive = unzipChecked(await file.arrayBuffer(), {
+    damaged: damagedBackup,
+    filter: (entry) => {
+      if (entries.has(entry.name)) throw new Error("The backup contains a duplicate ZIP entry.");
+      if (entries.size >= MAX_BOOKS + 1) throw new Error("This backup contains too many files.");
+      expandedBytes = addEntry(expandedBytes, entry.name, entry.originalSize);
+      entries.add(entry.name);
+      return !metadataOnly || entry.name === "backup.json";
+    },
+  });
   const manifestBytes = archive["backup.json"];
   if (!manifestBytes) throw new Error("This is not a Better ePub library backup.");
   const text = strFromU8(manifestBytes);
