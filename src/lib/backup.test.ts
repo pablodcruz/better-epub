@@ -7,6 +7,7 @@ import { Locator } from "@readium/shared";
 import * as storage from "./db";
 import { db, saveImportedBook, saveReaderChange, saveReadingPosition, updateBook } from "./db";
 import { importEpub } from "./epub";
+import { getWeeklyReadingMinutes } from "./reading-session";
 import { createAnnotationDownloads, importAnnotations } from "./annotations";
 import type { BookRecord } from "./types";
 
@@ -63,6 +64,12 @@ describe("library backup", () => {
       id: "session-1", bookId: imported.book.id, startedAt: 100, endedAt: 1_920_100,
       activeMs: 120_000, activeSpans, startProgress: 0.1, endProgress: 0.42,
     });
+    const otherWindow = {
+      id: "session-2", bookId: imported.book.id, startedAt: 10_100, endedAt: 50_100,
+      activeMs: 40_000, activeSpans: [[10_100, 50_100]] as [number, number][], startProgress: 0, endProgress: 0.1,
+    };
+    await db.sessions.put(otherWindow);
+    expect(await getWeeklyReadingMinutes(1_920_100)).toBe(2);
 
     const backup = await createLibraryBackup();
     expect(backup.bookCount).toBe(1);
@@ -84,6 +91,8 @@ describe("library backup", () => {
     expect(await db.annotations.count()).toBe(1);
     expect(await db.preferences.get(imported.book.id)).toMatchObject({ theme: "night", fontSize: 130 });
     expect(await db.sessions.get("session-1")).toMatchObject({ bookId: imported.book.id, activeMs: 120_000, activeSpans, endProgress: 0.42 });
+    expect(await db.sessions.get("session-2")).toEqual(otherWindow);
+    expect(await getWeeklyReadingMinutes(1_920_100)).toBe(2);
     expect(await db.resources.get([imported.book.id, "__source__.epub"])).toBeDefined();
   });
 

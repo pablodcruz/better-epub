@@ -27,7 +27,7 @@ import {
   withScreenReaderLayout,
 } from "./lib/db";
 import { importEpub } from "./lib/epub";
-import { startReadingSession } from "./lib/reading-session";
+import { getWeeklyReadingMinutes, startReadingSession } from "./lib/reading-session";
 import { createPositions, createPublication, flattenToc } from "./lib/readium";
 import { virtualResourceUrl } from "./lib/paths";
 import {
@@ -45,7 +45,6 @@ import type {
   BookRecord,
   ManifestLinkJson,
   ReaderPreferencesRecord,
-  ReadingSessionRecord,
 } from "./lib/types";
 
 interface LibraryState {
@@ -95,7 +94,7 @@ export default function App() {
   const [interrupted, setInterrupted] = useState<InterruptedDraft[]>([]);
   const refreshId = useRef(0);
   const setMessage = useCallback((message: string) => setLibrary((state) => ({ ...state, message })), []);
-  const [sessions, setSessions] = useState<ReadingSessionRecord[]>([]);
+  const [readingMinutes, setReadingMinutes] = useState(0);
   const [importing, setImporting] = useState(false);
   const [managingLibrary, setManagingLibrary] = useState(false);
   const [restoreReview, setRestoreReview] = useState<RestoreReview | null>(null);
@@ -103,12 +102,14 @@ export default function App() {
   const protectionRequest = useRef(0);
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (reader?: BookRecord) => {
     const id = ++refreshId.current;
-    const [nextBooks, nextSessions] = await Promise.all([
-      db.books.orderBy("lastOpenedAt").reverse().toArray(),
-      db.sessions.orderBy("startedAt").reverse().limit(500).toArray(),
-    ]);
+    const nextBooks = await db.books.orderBy("lastOpenedAt").reverse().toArray();
+    if (id !== refreshId.current) return;
+    // Page turns also notify the library. Defer the history scan until we
+    // return to the shelf, unless the open copy was removed or replaced.
+    const stillReading = reader && nextBooks.some(book => book.id === reader.id && bookCopyKey(book) === bookCopyKey(reader));
+    const nextMinutes = stillReading ? undefined : await getWeeklyReadingMinutes();
     // A slower, older snapshot must not undo a newer removal or restore.
     if (id !== refreshId.current) return;
     setLibrary((state) => {
@@ -126,14 +127,27 @@ export default function App() {
       }
       return { ...state, books: nextBooks };
     });
-    setSessions(nextSessions);
+    if (nextMinutes !== undefined) setReadingMinutes(nextMinutes);
   }, []);
 
   useEffect(() => {
     void refresh();
+    // A pending book read must not start a history scan after unmount.
+    return () => { ++refreshId.current; };
   }, [refresh]);
 
-  useEffect(() => subscribeLibraryChanges(refresh), [refresh]);
+  const book = books.find(candidate => candidate.id === selection?.bookId);
+  const refreshOnChange = useEffectEvent(() => refresh(book));
+  useEffect(() => subscribeLibraryChanges(refreshOnChange), []);
+
+  useEffect(() => {
+    if (selection) return;
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [refresh, selection]);
 
   // Neither optional browser query should delay the library or the other query.
   useEffect(() => {
@@ -325,7 +339,6 @@ export default function App() {
 
   if (selection?.opening) return <LoadingScreen label="Opening book…" />;
 
-  const book = books.find((candidate) => candidate.id === selection?.bookId);
   // A restore keeps this selection. A fresh open (even of the same ID) gets
   // a new one. The library can always review drafts from previous readers.
   const drafts = book ? interrupted.filter(entry => entry.selection === selection) : interrupted;
@@ -353,7 +366,7 @@ export default function App() {
     <LibraryView
       books={books}
       draftReview={draftReview}
-      sessions={sessions}
+      readingMinutes={readingMinutes}
       importing={importing}
       message={message}
       storageStatus={storageStatus}
@@ -478,7 +491,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
 function LibraryView({
   books: storedBooks,
   draftReview,
-  sessions,
+  readingMinutes,
   importing,
   message,
   storageStatus,
@@ -498,7 +511,7 @@ function LibraryView({
 }: {
   books: BookRecord[];
   draftReview: React.ReactNode;
-  sessions: ReadingSessionRecord[];
+  readingMinutes: number;
   importing: boolean;
   message: string;
   storageStatus: StorageStatus;
@@ -547,16 +560,6 @@ function LibraryView({
       return right.lastOpenedAt - left.lastOpenedAt;
     });
   }, [books, libraryFilter, libraryQuery, librarySort]);
-  const now = Date.now();
-  const weekStart = now - 7 * 24 * 60 * 60 * 1_000;
-  const readingMinutes = Math.round(sessions.reduce((total, session) => {
-    if (session.endedAt < weekStart) return total;
-    // Older rows only have a total or elapsed time, so keep their end-date rule.
-    const duration = session.activeSpans?.reduce((sum, [start, end]) =>
-      sum + Math.max(0, Math.min(end, now) - Math.max(start, weekStart)), 0)
-      ?? session.activeMs ?? (session.endedAt - session.startedAt);
-    return total + Math.min(6 * 60 * 60 * 1_000, Math.max(0, duration));
-  }, 0) / 60_000);
   const inProgress = books.filter((book) => readingStatus(book) === "reading").length;
   const finished = books.filter((book) => readingStatus(book) === "finished").length;
 

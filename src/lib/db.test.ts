@@ -3,7 +3,7 @@ import { Locator } from "@readium/shared";
 import { Blob as NodeBlob } from "node:buffer";
 import { strFromU8, unzipSync } from "fflate";
 import { createLibraryBackup } from "./backup";
-import { startReadingSession } from "./reading-session";
+import { getWeeklyReadingMinutes, startReadingSession } from "./reading-session";
 import { changeAnnotation, db, getAnnotationExportSnapshot, removeBook } from "./db";
 import * as storage from "./db";
 import type { AnnotationRecord, BookRecord } from "./types";
@@ -303,6 +303,69 @@ describe("annotation changes from open readers", () => {
     expect(await changeAnnotation(book, original, null)).toBe(false);
     expect(await getAnnotationExportSnapshot(book)).toBeUndefined();
     expect(await db.annotations.get(original.id)).toEqual(original);
+  });
+});
+
+describe("weekly reading time", () => {
+  const week = 7 * 24 * 60;
+  const at = (minute: number) => Date.UTC(2026, 0, 1) + minute * 60_000;
+  const now = at(week);
+  function session(id: string, ...spans: [number, number][]) {
+    return {
+      id, bookId: book.id, startProgress: 0, endProgress: 0.5,
+      startedAt: at(spans[0][0]), endedAt: at(spans.at(-1)![1]),
+      activeMs: spans.reduce((ms, [start, end]) => ms + (at(end) - at(start)), 0),
+      activeSpans: spans.map(([start, end]): [number, number] => [at(start), at(end)]),
+    };
+  }
+
+  beforeEach(async () => {
+    await db.delete();
+    await db.open();
+  });
+
+  it("merges nested and bridging spans, leaving gaps and clipping both week boundaries", async () => {
+    await db.sessions.bulkPut([
+      session("long", [-20, 4], [10, 15], [25, 30], [week - 2, week + 10]),
+      session("bridge", [1, 3], [3, 12], [14, 16], [28, 29]),
+      session("nested", [1, 3]),
+      session("tail", [15, 18]),
+    ]);
+    // [0, 18), [25, 30), and the last two minutes.
+    expect(await getWeeklyReadingMinutes(now)).toBe(25);
+  });
+
+  it("caps each session after clipping and before removing overlaps", async () => {
+    await db.sessions.bulkPut([
+      session("long", [-480, 120], [180, 480]),
+      session("other", [60, 90], [370, 460], [480, 600]),
+    ]);
+    // The first session runs out at minute 420. The second adds 40 + 120.
+    expect(await getWeeklyReadingMinutes(now)).toBe(520);
+  });
+
+  it("rounds once after combining sub-minute intervals", async () => {
+    await db.sessions.bulkPut([session("a", [0, 0.2], [0.8, 0.9]), session("b", [0.1, 0.4])]);
+    expect(await getWeeklyReadingMinutes(now)).toBe(1);
+  });
+
+  it("keeps the end-date rule for older rows without guessing their overlap", async () => {
+    const legacy = { bookId: book.id, startedAt: at(-20), startProgress: 0, endProgress: 0.5 };
+    await db.sessions.bulkPut([
+      session("visible", [0, 10]),
+      { ...legacy, id: "expired", endedAt: at(-1) },
+      { ...legacy, id: "boundary", endedAt: at(0), activeMs: 120_000 },
+      { ...legacy, id: "elapsed", endedAt: at(10) },
+    ]);
+    expect(await getWeeklyReadingMinutes(now)).toBe(42);
+  });
+
+  it("includes an earlier resumed session beyond 500 recent starts", async () => {
+    await db.sessions.bulkPut([
+      session("earlier", [-100, -90], [0, 600]),
+      ...Array.from({ length: 500 }, (_, i) => session(String(i), [600 + i, 601 + i])),
+    ]);
+    expect(await getWeeklyReadingMinutes(now)).toBe(860);
   });
 });
 

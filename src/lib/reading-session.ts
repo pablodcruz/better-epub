@@ -3,6 +3,59 @@ import { db, saveReaderChange, saveReadingPosition } from "./db";
 import { legacyPageProgress, readingProgress } from "./navigation";
 import type { BookRecord } from "./types";
 
+export async function getWeeklyReadingMinutes(now = Date.now()) {
+  const weekStart = now - 7 * 24 * 60 * 60_000;
+  const sessionLimit = 6 * 60 * 60_000;
+  let total = 0;
+  const pending: [number, number][] = [];
+
+  // No later session can overlap intervals that ended before its start.
+  function countThrough(time: number) {
+    let count = 0;
+    for (const [start, end] of pending) {
+      if (end > time) break;
+      total += end - start;
+      count++;
+    }
+    if (count) pending.splice(0, count);
+  }
+
+  // Even a much older window can resume this week. Walk the start index
+  // without loading the entire history or dropping sessions after a row limit.
+  await db.sessions.orderBy("startedAt").each(({ startedAt, endedAt, activeMs, activeSpans }) => {
+    if (endedAt < weekStart) return;
+    if (!activeSpans) {
+      // Older rows have no visible intervals. Preserve their end-date rule.
+      total += Math.min(sessionLimit, Math.max(0, activeMs ?? (endedAt - startedAt)));
+      return;
+    }
+
+    countThrough(startedAt);
+    let remaining = sessionLimit;
+    let index = 0;
+    for (const [start, end] of activeSpans) {
+      let from = Math.max(start, weekStart);
+      let to = Math.min(end, now, from + remaining);
+      if (to <= from) continue;
+      // Spend this session's allowance before merging with other windows.
+      remaining -= to - from;
+
+      // Spans are chronological within a session, but can interleave across books.
+      while (index < pending.length && pending[index][1] < from) index++;
+      let next = index;
+      while (next < pending.length && pending[next][0] <= to) {
+        from = Math.min(from, pending[next][0]);
+        to = Math.max(to, pending[next][1]);
+        next++;
+      }
+      pending.splice(index, next - index, [from, to]);
+      if (!remaining) break;
+    }
+  });
+  countThrough(now);
+  return Math.round(total / 60_000);
+}
+
 // A guarded no-op (unchanged, restored or removed) is safe. Only a rejected
 // transaction should show a storage warning when returning to the library.
 function completed(write: Promise<boolean>) {

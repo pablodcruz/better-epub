@@ -149,6 +149,52 @@ it.each([
   await check(back + 7 * day + last * minute, 0);
 });
 
+it.each([book, other])("counts overlapping windows once when the second window reads $title", async secondBook => {
+  const start = Date.now();
+  const minute = 60_000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  const first = reading.startReadingSession(book);
+  clock.mockReturnValue(start + 5 * minute);
+  const second = reading.startReadingSession(secondBook);
+  clock.mockReturnValue(start + 10 * minute);
+  await first.finish();
+  clock.mockReturnValue(start + 15 * minute);
+  await second.finish();
+  const history = await storage.db.sessions.toArray();
+  expect(history).toHaveLength(2);
+  await act(refresh);
+  expect(document.querySelector(".reading-overview")).toHaveTextContent("In progress15Minutes this week");
+  expect(await storage.db.sessions.toArray()).toEqual(history);
+});
+
+it("rechecks the cutoff on returning to a hidden shelf without scanning on reader updates", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  await storage.db.sessions.add({
+    id: "visible", bookId: book.id, startedAt: now - 60_000, endedAt: now,
+    activeMs: 60_000, activeSpans: [[now - 60_000, now]], startProgress: 0, endProgress: 0.1,
+  });
+  await act(refresh);
+  const overview = document.querySelector(".reading-overview");
+  expect(overview).toHaveTextContent("In progress1Minutes this week");
+  visibility.mockReturnValue("hidden");
+  document.dispatchEvent(new Event("visibilitychange"));
+  clock.mockReturnValue(now + 7 * 24 * 60 * 60_000);
+  visibility.mockReturnValue("visible");
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    await storage.db.transaction("rw", storage.db.books, () => {});
+    await storage.db.transaction("rw", storage.db.sessions, () => {});
+  });
+  expect(overview).toHaveTextContent("In progress0Minutes this week");
+
+  await openFirst();
+  const history = vi.spyOn(reading, "getWeeklyReadingMinutes");
+  await act(refresh);
+  expect(history).not.toHaveBeenCalled();
+});
+
 it("caps weekly reading per open and keeps older history without visible spans", async () => {
   const now = Date.now();
   vi.spyOn(Date, "now").mockReturnValue(now);
@@ -654,16 +700,30 @@ it("handles a stale shelf before the removal notification arrives", async () => 
   await vi.waitFor(() => expect(button("Open First")).toBeNull());
 });
 
-it("discards a delayed missing-book read after a newer restore was already loaded", async () => {
-  await openFirst();
+function delayNextBookRead() {
   let release!: () => void;
-  const held = new Promise<void>((resolve) => { release = resolve; });
-  await storage.removeBook(book);
-  // Delay the books read itself. Storage estimates no longer gate this refresh.
+  const held = new Promise<void>(resolve => { release = resolve; });
   const query = storage.db.books.orderBy("lastOpenedAt");
   const delayed = query.toArray().then(rows => held.then(() => rows));
   vi.spyOn(query, "toArray").mockReturnValueOnce(delayed);
   vi.spyOn(storage.db.books, "orderBy").mockReturnValueOnce(query);
+  return release;
+}
+
+it("does not start a history scan if the library unmounts during a book read", async () => {
+  const release = delayNextBookRead();
+  const history = vi.spyOn(reading, "getWeeklyReadingMinutes");
+  const pending = refresh();
+  await act(async () => root.render(null));
+  release();
+  await pending;
+  expect(history).not.toHaveBeenCalled();
+});
+
+it("discards a delayed missing-book read after a newer restore was already loaded", async () => {
+  await openFirst();
+  await storage.removeBook(book);
+  const release = delayNextBookRead();
   const oldRead = refresh();
   await storage.db.books.put(replacement);
   await act(refresh);
