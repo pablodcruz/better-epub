@@ -183,7 +183,50 @@ function describeCopy(book: BookRecord, annotations: AnnotationRecord[], session
   };
 }
 
-async function inspectBook(state: BackupBookState) {
+function locatorKey(locator: AnnotationRecord["locator"]) {
+  // A JSON round trip can reorder properties at any depth in a locator.
+  return JSON.stringify(locator, (_, value) => !value || typeof value !== "object" || Array.isArray(value)
+    ? value
+    : Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])));
+}
+
+function sameEntry(a: AnnotationRecord, b: AnnotationRecord) {
+  return a.type === b.type && (a.note ?? "") === (b.note ?? "") && (a.quote ?? "") === (b.quote ?? "")
+    && a.color === b.color && JSON.stringify(a.tags ?? []) === JSON.stringify(b.tags ?? [])
+    && locatorKey(a.locator) === locatorKey(b.locator);
+}
+
+function notebookChanges(local: AnnotationRecord[], incoming: AnnotationRecord[]) {
+  let changed = 0;
+  let removed = 0;
+  // Match exact database IDs first. The same notebook imported on another
+  // device can have different local keys but retain the original source ID.
+  const byId = new Map(incoming.map(row => [row.id, row]));
+  const unmatched = [];
+  for (const row of local) {
+    const match = byId.get(row.id);
+    if (!match) unmatched.push(row);
+    else {
+      byId.delete(row.id);
+      if (!sameEntry(row, match)) changed++;
+    }
+  }
+  const bySource = new Map<string, AnnotationRecord[]>();
+  for (const row of byId.values()) {
+    const key = row.sourceId ?? row.id;
+    const entries = bySource.get(key);
+    if (entries) entries.push(row);
+    else bySource.set(key, [row]);
+  }
+  for (const row of unmatched) {
+    const match = bySource.get(row.sourceId ?? row.id)?.pop();
+    if (!match) removed++;
+    else if (!sameEntry(row, match)) changed++;
+  }
+  return changed || removed ? { changed, removed } : undefined;
+}
+
+async function inspectBook(state: BackupBookState, phase: "review" | "confirm") {
   const id = state.book.id;
   // Annotation and session IDs are global primary keys. A restore may only
   // replace them on the same book, even if another affected book owns them.
@@ -205,12 +248,14 @@ async function inspectBook(state: BackupBookState) {
   // local copy, not an extra library of note bodies and reading history.
   const bytes = new TextEncoder().encode(JSON.stringify([book, annotations, sessions, preferences]));
   const digest = await Dexie.waitFor(crypto.subtle.digest("SHA-256", bytes));
+  const changes = phase === "review" && annotations.length > 0 && notebookChanges(annotations, state.annotations);
   return {
     fingerprint: new Uint8Array(digest).join(","),
     summary: {
       id,
       local: book ? describeCopy(book, annotations, sessions) : undefined,
       incoming: describeCopy(state.book, state.annotations, state.sessions ?? []),
+      ...(changes && { notebookChanges: changes }),
     },
   };
 }
@@ -230,7 +275,7 @@ export async function reviewLibraryBackup(file: File) {
   const { manifest, text } = await readBackup(file, true);
   const copies = await db.transaction("r", [db.books, db.annotations, db.preferences, db.sessions], async () => {
     const result = [];
-    for (const state of manifest.books) result.push(await inspectBook(state));
+    for (const state of manifest.books) result.push(await inspectBook(state, "review"));
     return result;
   });
   const fingerprints = copies.map(copy => copy.fingerprint);
@@ -264,7 +309,7 @@ export async function restoreLibraryBackup(file: File, review?: ReviewedBackup) 
     // Edits to books we are keeping do not invalidate the selection.
     for (const [index, { state, action }] of plan.entries()) {
       if (action === "keep") continue;
-      const { fingerprint } = await inspectBook(state);
+      const { fingerprint } = await inspectBook(state, "confirm");
       if (review && fingerprint !== review.fingerprints[index]) {
         throw new Error("Your library changed during review. Nothing was restored. Select the backup again to review.");
       }

@@ -558,6 +558,49 @@ describe("library backup", () => {
     await expectLocalIntact();
   });
 
+  it("warns about edits made before review despite identical totals, without disclosing either note", async () => {
+    const { archive, states, note, expectLocalIntact } = await pair();
+    const saved = { ...note, note: "Private earlier text" };
+    const review = await reviewLibraryBackup(archive(false, [{ ...states[0], annotations: [saved] }]));
+    const [copy] = review.books;
+    expect(copy.local?.notes).toBe(copy.incoming.notes);
+    expect(copy.notebookChanges).toEqual({ changed: 1, removed: 0 });
+    expect(JSON.stringify(copy)).not.toContain(note.note);
+    expect(JSON.stringify(copy)).not.toContain(saved.note);
+    await expectLocalIntact();
+    await db.annotations.update(note.id, { note: "Edit during review" });
+    await expect(review.confirm()).rejects.toThrow(/library changed/i);
+    expect((await db.annotations.get(note.id))?.note).toBe("Edit during review");
+  });
+
+  it("counts changed highlights and removed bookmarks separately from incoming additions", async () => {
+    const { archive, states, note } = await pair();
+    const highlight = { ...note, id: "highlight", type: "highlight" as const, color: "green" as const };
+    const bookmark = { ...note, id: "bookmark", type: "bookmark" as const, note: undefined };
+    await db.annotations.bulkAdd([highlight, bookmark]);
+    const annotations = [{ ...bookmark, id: "other" }, { ...highlight, color: "pink" }, { ...note, tags: ["study"] }];
+    const review = await reviewLibraryBackup(archive(false, [{ ...states[0], annotations }]));
+    expect(review.books[0].notebookChanges).toEqual({ changed: 2, removed: 1 });
+    expect(await review.confirm()).toBe(1);
+    expect(await db.annotations.get(bookmark.id)).toBeUndefined();
+    expect(await db.annotations.get(highlight.id)).toMatchObject({ color: "pink" });
+    expect(await db.annotations.get(note.id)).toMatchObject({ tags: ["study"] });
+  });
+
+  it("recognizes portable entries after reimport, but detects a different position", async () => {
+    const { archive, states, note } = await pair();
+    await db.annotations.update(note.id, { sourceId: "origin" });
+    const { href, type, locations } = note.locator;
+    const incoming = {
+      ...note, sourceId: "origin", id: "other-device", tags: [], createdAt: 30, updatedAt: 50,
+      locator: { locations, type, href },
+    };
+    const preview = () => reviewLibraryBackup(archive(false, [{ ...states[0], annotations: [incoming] }]));
+    expect((await preview()).books[0].notebookChanges).toBeUndefined();
+    incoming.locator.locations = { progression: 0.5 };
+    expect((await preview()).books[0].notebookChanges).toEqual({ changed: 1, removed: 0 });
+  });
+
   it("reviews additions and replacements without writing, then restores only those books", async () => {
     const { archive, states, note, expectLocalIntact } = await pair();
     const unrelated = { ...states[0].book, id: "another", title: "Unrelated Book" };
@@ -570,6 +613,7 @@ describe("library backup", () => {
       {
         id: "first",
         local: { title: "Backup Book", progress: 0.73, annotations: 1, notes: 1, sessions: 1 },
+        notebookChanges: { changed: 0, removed: 1 },
         incoming: { title: "Backup Book", progress: 0.11, annotations: 0, notes: 0, sessions: 0 },
       },
       {

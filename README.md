@@ -37,6 +37,8 @@ The source EPUB, extracted resources, preferences, annotations, and reading-sess
 
 To move just one title with its saved reading data, choose **Back up book** on its shelf card. This also lets you save books separately when their combined metadata, notes, and history exceed the 10 MiB limit. The same limits apply to each backup. Use **Restore** to review either kind of `.betterepub-backup` file. The original EPUB download contains only the book itself.
 
+Before replacing books, check the restore review for local notebook entries that would change or disappear. Even identical totals can hide edits. Cancel to back up the current copy first. If the backup also contains missing titles, **Keep existing books** adds only those titles.
+
 The optional discovery shelf is the only feature that fetches from another origin. A selected public-domain EPUB is downloaded directly from Standard Ebooks into the browser and then follows the same local import path as a file selected from disk. Better ePub does not send the local library or reading activity to that provider.
 
 ## Development

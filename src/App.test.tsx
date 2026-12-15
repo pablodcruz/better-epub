@@ -235,6 +235,28 @@ async function confirmBackup(confirm: () => Promise<number>) {
   await withBackup({ books: [missingBook], confirm }, clickConfirm);
 }
 
+it.each([
+  { changed: 1, removed: 0, warning: "Restoring will change 1 local notebook entry." },
+  { changed: 0, removed: 2, warning: "Restoring will remove 2 local notebook entries." },
+  { changed: 2, removed: 1, warning: "Restoring will change 2 local notebook entries and remove 1 other." },
+])("warns only on affected books and only during replacement ($warning)", async ({ changed, removed, warning }) => {
+  const confirm = vi.fn(async () => 1);
+  const affected = { ...matchingBook, notebookChanges: { changed, removed } };
+  await withBackup({ books: [affected, missingBook], confirm }, async dialog => {
+    const keep = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const [replace, add] = dialog.querySelectorAll("li");
+    expect(dialog).toHaveAccessibleDescription(/notebook warnings/);
+    expect(replace).toHaveTextContent(warning);
+    expect(add).not.toHaveTextContent(/Restoring will/);
+    await act(async () => keep.click());
+    expect(dialog).not.toHaveTextContent(/notebook warnings|Restoring will/);
+    await act(async () => keep.click());
+    expect(replace).toHaveTextContent(warning);
+    await act(async () => dialog.querySelector<HTMLButtonElement>(".secondary-button")!.click());
+  });
+  expect(confirm).not.toHaveBeenCalled();
+});
+
 it("offers a reversible keep choice on mixed backups and reports only the books added", async () => {
   const confirm = vi.fn(async () => 1);
   await withBackup({ books: [matchingBook, missingBook], confirm }, async dialog => {
@@ -266,6 +288,7 @@ it.each([missingBook, matchingBook])("keeps the single restore action for an unm
   const confirm = vi.fn(async () => 1);
   await withBackup({ books: [copy], confirm }, async dialog => {
     expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(dialog).not.toHaveTextContent(/notebook warnings|Restoring will/);
     expect(dialog.querySelector(".primary-button")).toHaveAccessibleName("Restore library");
     await clickConfirm(dialog);
   });

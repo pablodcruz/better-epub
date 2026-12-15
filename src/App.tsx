@@ -372,6 +372,13 @@ function CopyDetails({ copy }: { copy: RestoreReview["books"][number]["incoming"
   );
 }
 
+function NotebookWarning({ changed, removed }: { changed: number; removed: number }) {
+  const entries = (count: number) => `${count} local notebook ${count === 1 ? "entry" : "entries"}`;
+  const action = changed ? `change ${entries(changed)}` : `remove ${entries(removed)}`;
+  const extra = changed && removed ? ` and remove ${removed} ${removed === 1 ? "other" : "others"}` : "";
+  return <strong className="restore-warning">Restoring will {action}{extra}.</strong>;
+}
+
 function RestoreDialog({ review, busy, onConfirm, onCancel }: {
   review: RestoreReview;
   busy: boolean;
@@ -383,6 +390,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
   const [keepExisting, setKeepExisting] = useState(false);
   const matches = review.books.filter(book => book.local).length;
   const additions = review.books.length - matches;
+  const warn = !keepExisting && review.books.some(book => book.notebookChanges);
   useLayoutEffect(() => {
     const node = dialog.current!;
     node.showModal();
@@ -416,11 +424,13 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
             ? "For matching books, the backup will replace your local progress, finish status, reading history, preferences, notes, highlights and bookmarks."
             : "New books will include their saved progress, reading history, preferences and annotations."}
           {!keepExisting && " Other books stay unchanged."}
+          {warn && <strong> Check the notebook warnings below before restoring.</strong>}
         </p>
         <ul>
-          {review.books.map(({ id, local, incoming }) => (
+          {review.books.map(({ id, local, incoming, notebookChanges }) => (
             <li key={id}>
               <strong>{local ? keepExisting ? "Keep" : "Replace" : "Add"} “<bdi>{local?.title ?? incoming.title}</bdi>”</strong>
+              {!keepExisting && notebookChanges && <NotebookWarning {...notebookChanges} />}
               {local && <div>On this device · <CopyDetails copy={local} /></div>}
               <div>Backup{local && local.title !== incoming.title && <> “<bdi>{incoming.title}</bdi>”</>} · <CopyDetails copy={incoming} /></div>
             </li>
