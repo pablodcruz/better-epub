@@ -1475,21 +1475,111 @@ it("still tracks native keyboard scrolling in the book frame", async () => {
   expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.9, lastLocator: next.serialize() });
 });
 
-function mockSpeech() {
-  const voice = {
-    getVoices: () => [], addEventListener() {}, removeEventListener() {}, cancel: vi.fn(),
+function systemVoice(name: string, isDefault = false): SpeechSynthesisVoice {
+  return { name, voiceURI: `voice:${name}`, default: isDefault, lang: "en", localService: true };
+}
+
+function mockSpeech(voices: SpeechSynthesisVoice[] = []) {
+  const voice = Object.assign(new EventTarget(), {
+    getVoices: () => voices, cancel: vi.fn(),
     speak: vi.fn<(utterance: SpeechSynthesisUtterance) => void>(), pause: vi.fn(), resume: vi.fn(),
-  };
+  });
   vi.stubGlobal("speechSynthesis", voice);
   vi.stubGlobal("SpeechSynthesisUtterance", class { constructor(readonly text: string) {} });
   const utterance = (index: number) => voice.speak.mock.calls[index][0];
   return {
     ...voice,
+    utterance,
+    refresh(next: SpeechSynthesisVoice[]) {
+      voices = next;
+      voice.dispatchEvent(new Event("voiceschanged"));
+    },
     start: (index = 0) => utterance(index).onstart!(new Event("start") as SpeechSynthesisEvent),
     end: (index = 0) => utterance(index).onend!(new Event("end") as SpeechSynthesisEvent),
     fail: (error: SpeechSynthesisErrorCode, index = 0) => utterance(index).onerror!({ error } as SpeechSynthesisErrorEvent),
   };
 }
+
+function chooseSpeechSettings(rate: string, voice: SpeechSynthesisVoice) {
+  const [speed, picker] = document.querySelectorAll<HTMLSelectElement>(".read-aloud-bar select");
+  speed.value = rate;
+  speed.dispatchEvent(new Event("change", { bubbles: true }));
+  picker.value = voice.voiceURI;
+  picker.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+it.each(["playing", "paused"])("uses changes made while %s on the next sentence without restarting", async status => {
+  const first = systemVoice("First", true);
+  const second = systemVoice("Second");
+  const voice = mockSpeech([first, second]);
+  const { initial } = await openReaderSurface("stage");
+  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([
+    { id: "1", text: "Hello.", locator: initial! },
+    { id: "2", text: "Goodbye.", locator: initial! },
+  ]);
+  await act(async () => button("Listen")!.click());
+  await act(async () => voice.start());
+  voice.cancel.mockClear();
+  const play = document.querySelector<HTMLButtonElement>(".read-aloud-play")!;
+  if (status === "paused") await act(async () => play.click());
+  await act(async () => chooseSpeechSettings("1.5", second));
+  if (status === "paused") {
+    expect(play).toHaveTextContent("Resume");
+    await act(async () => play.click());
+    expect(voice.resume).toHaveBeenCalledOnce();
+  }
+  expect(voice.cancel).not.toHaveBeenCalled();
+  expect(voice.speak).toHaveBeenCalledOnce();
+  expect(voice.utterance(0)).toMatchObject({ text: "Hello.", rate: 1, voice: first });
+  await act(async () => voice.end());
+  expect(voice.utterance(1)).toMatchObject({ text: "Goodbye.", rate: 1.5, voice: second });
+});
+
+it("uses settings changed while the next chapter is loading", async () => {
+  const second = systemVoice("Second");
+  const voice = mockSpeech([systemVoice("First"), second]);
+  const { initial } = await openRestoredReader(0.25);
+  let finish!: () => void;
+  const held = new Promise<speech.SpeechSegment[]>(resolve => {
+    finish = () => resolve([{ id: "2", text: "New chapter.", locator: initial! }]);
+  });
+  vi.spyOn(speech, "loadSpeechSegments")
+    .mockResolvedValueOnce([{ id: "1", text: "Hello.", locator: initial! }])
+    .mockReturnValueOnce(held);
+  await act(async () => button("Listen")!.click());
+  await act(async () => voice.end());
+  expect(document.querySelector(".read-aloud-play")).toBeDisabled();
+  await act(async () => chooseSpeechSettings("0.75", second));
+  await act(async () => finish());
+  expect(voice.utterance(1)).toMatchObject({ text: "New chapter.", rate: 0.75, voice: second });
+});
+
+it("matches the voice picker after voices refresh or disappear during playback", async () => {
+  const first = systemVoice("First");
+  const selected = systemVoice("Selected");
+  const fallback = systemVoice("Default", true);
+  const voice = mockSpeech([first, selected]);
+  const { initial } = await openReaderSurface("stage");
+  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue(
+    ["One.", "Two.", "Three.", "Four."].map(text => ({ id: text, text, locator: initial! })),
+  );
+  await act(async () => button("Listen")!.click());
+  await act(async () => chooseSpeechSettings("1.25", selected));
+  const picker = document.querySelectorAll<HTMLSelectElement>(".read-aloud-bar select")[1];
+  const refreshed = { ...selected };
+  await act(async () => voice.refresh([first, fallback, refreshed]));
+  expect(picker).toHaveValue(selected.voiceURI);
+  await act(async () => voice.end());
+  expect(voice.utterance(1).voice).toBe(refreshed);
+  await act(async () => voice.refresh([first, fallback]));
+  expect(picker).toHaveValue(fallback.voiceURI);
+  await act(async () => voice.end(1));
+  expect(voice.utterance(2).voice).toBe(fallback);
+  await act(async () => voice.refresh([]));
+  expect(picker.value).toBe("");
+  await act(async () => voice.end(2));
+  expect(voice.utterance(3)).toMatchObject({ rate: 1.25, voice: null });
+});
 
 it.each(["frame", "stage"])("bookmarks and toggles read aloud once per keypress in the %s", async surface => {
   const voice = mockSpeech();

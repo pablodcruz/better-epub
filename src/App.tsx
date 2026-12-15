@@ -73,6 +73,11 @@ type InstallPromptEvent = Event & {
 };
 const VOICE_ERROR = "Read aloud stopped because the system voice could not continue.";
 type ReadAloudStatus = "idle" | "loading" | "playing" | "paused";
+interface SpeechSettings {
+  rate: number;
+  voices: SpeechSynthesisVoice[];
+  voice: SpeechSynthesisVoice | null;
+}
 type LibraryFilter = "all" | "unread" | "reading" | "finished";
 const LIBRARY_HEADINGS = { all: "All books", unread: "Unread books", reading: "Continue reading", finished: "Finished books" };
 type LibrarySort = "recent" | "title" | "author" | "progress";
@@ -970,9 +975,13 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   const [readAloudStatus, setReadAloudStatus] = useState<ReadAloudStatus>("idle");
   const [speechError, setSpeechError] = useState("");
   const [speechSegment, setSpeechSegment] = useState<SpeechSegment | null>(null);
-  const [speechRate, setSpeechRate] = useState(1);
-  const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [speechVoiceUri, setSpeechVoiceUri] = useState("");
+  const [speechSettings, setSpeechSettings] = useState<SpeechSettings>({ rate: 1, voices: [], voice: null });
+  // Sentence callbacks and chapter loads can outlive the render that started them.
+  const speechSettingsRef = useRef(speechSettings);
+  const updateSpeechSettings = useCallback((patch: Partial<SpeechSettings>) => {
+    speechSettingsRef.current = { ...speechSettingsRef.current, ...patch };
+    setSpeechSettings(speechSettingsRef.current);
+  }, []);
 
   // A copy change unmounts this session, even with Notes closed or filtered.
   // Read the last committed input once, without keeping a second live editor.
@@ -1055,13 +1064,15 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         // The default voice can still work when the voice list is unavailable.
         voices = [];
       }
-      setSpeechVoices(voices);
-      setSpeechVoiceUri((current) => current || voices.find((voice) => voice.default)?.voiceURI || voices[0]?.voiceURI || "");
+      const selected = speechSettingsRef.current.voice?.voiceURI;
+      const voice = voices.find(candidate => candidate.voiceURI === selected)
+        ?? voices.find(candidate => candidate.default) ?? voices[0] ?? null;
+      updateSpeechSettings({ voices, voice });
     };
     refreshVoices();
     synthesis.addEventListener("voiceschanged", refreshVoices);
     return () => synthesis.removeEventListener("voiceschanged", refreshVoices);
-  }, []);
+  }, [updateSpeechSettings]);
 
   useEffect(() => () => {
     speechSessionRef.current += 1;
@@ -1544,9 +1555,10 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     setReadAloudStatus("playing");
     try {
       const utterance = new SpeechSynthesisUtterance(segment.text);
-      utterance.rate = speechRate;
+      const { rate, voice } = speechSettingsRef.current;
+      utterance.rate = rate;
       utterance.lang = segment.language || book.language || "";
-      utterance.voice = speechVoices.find((voice) => voice.voiceURI === speechVoiceUri) ?? null;
+      utterance.voice = voice;
       utterance.onstart = () => {
         // Queuing a sentence can fail before speech starts. Keep the saved page until then.
         if (session !== speechSessionRef.current) return;
@@ -1797,8 +1809,13 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
           </button>
           <button className="icon-button" type="button" onClick={() => skipSpeech(1)} aria-label="Next sentence"><Icon name="next" /></button>
           <span className="speech-preview">{speechSegment?.text}</span>
-          <label>Speed<select value={speechRate} onChange={(event) => setSpeechRate(Number(event.target.value))}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
-          <label>Voice<select value={speechVoiceUri} onChange={(event) => setSpeechVoiceUri(event.target.value)}>{speechVoices.map((voice) => <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name}</option>)}</select></label>
+          <label>Speed<select value={speechSettings.rate} onChange={(event) => updateSpeechSettings({ rate: Number(event.target.value) })}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+          <label>Voice<select value={speechSettings.voice?.voiceURI ?? ""} onChange={(event) => {
+            const voice = speechSettingsRef.current.voices.find(candidate => candidate.voiceURI === event.target.value);
+            if (voice) updateSpeechSettings({ voice });
+          }}>
+            {speechSettings.voices.map((voice) => <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name}</option>)}
+          </select></label>
           <button className="icon-button" type="button" onClick={() => stopReadAloud()} aria-label="Stop read aloud"><Icon name="stop" /></button>
         </div>
       )}
