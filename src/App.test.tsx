@@ -2573,7 +2573,7 @@ it.each([
     expect(JSON.parse(await file.text()).annotations).toEqual([edited, added]);
   } else if (format === "Markdown") {
     const text = await file.text();
-    expect(text).toMatch(/Edited.*Added/s);
+    expect(text).toMatch(/Edited.*Tags: `new`.*Added.*Tags: `initial`/s);
     expect(text).not.toMatch(/Original|Deleted|Draft|Unrelated/);
   } else {
     const archive = unzipSync(new Uint8Array(await file.arrayBuffer()));

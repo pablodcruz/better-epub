@@ -50,6 +50,29 @@ describe("annotation exports", () => {
     expect(exported.content).toContain("# A Better Book\n\nAda Reader");
     expect(exported.content).toContain("> A useful passage");
     expect(exported.content).toContain("Remember this idea.");
+    expect(exported.content).toContain("Tags: `research`, `chapter-one`");
+  });
+
+  it("keeps imported tags separate and literal on a single Markdown line", async () => {
+    const tags = [
+      "Washington, D.C.", "café  中文 🌿", "[read](https://example.org) **bold** <img> &amp;",
+      "`edge`", "two``inside", "before\r\n\n## Heading", "```",
+    ];
+    const file = new File([JSON.stringify({ annotations: [{ ...annotations[0], tags }] })], "annotations.json");
+    const imported = await importAnnotations(file, book);
+    const { content } = createAnnotationExport(book, imported, "markdown");
+    expect(content.split("\n\n")).toContain(
+      "Tags: `Washington, D.C.`, `café  中文 🌿`, `[read](https://example.org) **bold** <img> &amp;`, "
+      + "`` `edge` ``, ```two``inside```, `before  ## Heading`, ```` ``` ````",
+    );
+    expect(imported[0].tags).toEqual(tags);
+  });
+
+  it("omits the Markdown tag paragraph when there are no visible tags", () => {
+    const [entry] = annotations;
+    const markdown = (tags?: string[]) => createAnnotationExport(book, [{ ...entry, tags }], "markdown").content;
+    expect(markdown([])).toBe(markdown());
+    expect(markdown(["", "  "])).toBe(markdown());
   });
 
   it("round-trips interoperable EPUB annotation archives", async () => {
@@ -107,10 +130,11 @@ describe("Markdown bookmark destinations", () => {
   it("distinguishes same-chapter bookmarks with a stale total and keeps other notebook text intact", async () => {
     const manifest = { ...book.manifest, readingOrder, toc: [{ ...chapter, title: "Earlier title" }] };
     const locator = { ...chapter, title: "The crossing", locations: { position: 1, progression: 0, totalProgression: 0 } };
-    const entries = [
+    const entries: AnnotationRecord[] = [
       { ...bookmark, locator },
       { ...bookmark, id: "later", locator: { ...locator, locations: { ...locator.locations, progression: 0.25 } },
-        quote: "First line\nSecond line", note: "Come back" },
+        quote: "First line\nSecond line", note: "Come back", tags: ["river"] },
+      { ...bookmark, id: "passage", type: "highlight", quote: "The view", tags: ["scenery", "chapter-one"] },
       annotations[0],
     ];
     const before = structuredClone(entries);
@@ -118,8 +142,10 @@ describe("Markdown bookmark destinations", () => {
     const date = new Date(bookmark.createdAt).toLocaleString();
     expect(await download.text()).toBe([
       `# A Better Book\n\nAda Reader\n\n## Bookmark\n\nThe crossing · 0%\n\n_${date}_`,
-      `## Bookmark\n\nThe crossing · 12.5%\n\n> First line\n> Second line\n\nCome back\n\n_${date}_`,
-      `## Note\n\n> A useful passage\n\nRemember this idea.\n\n_${new Date(annotations[0].createdAt).toLocaleString()}_`,
+      `## Bookmark\n\nThe crossing · 12.5%\n\n> First line\n> Second line\n\nCome back\n\nTags: \`river\`\n\n_${date}_`,
+      `## Highlight\n\n> The view\n\nTags: \`scenery\`, \`chapter-one\`\n\n_${date}_`,
+      "## Note\n\n> A useful passage\n\nRemember this idea.\n\nTags: `research`, `chapter-one`"
+        + `\n\n_${new Date(annotations[0].createdAt).toLocaleString()}_`,
     ].join("\n\n---\n\n"));
     expect(entries).toEqual(before);
   });

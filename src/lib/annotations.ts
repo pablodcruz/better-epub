@@ -28,6 +28,17 @@ function markdownBookmarkLocation(manifest: BookRecord["manifest"] | undefined, 
   return percentage ? `${label} · ${percentage}` : label;
 }
 
+function markdownTag(tag: string) {
+  // Imported tags can contain commas and Markdown. Give each one a literal
+  // code span, padding its edges so backticks never merge with the delimiter.
+  const text = tag.replace(/\r\n|[\r\n\u2028\u2029]/g, " ");
+  let width = 1;
+  for (const [run] of text.matchAll(/`+/g)) width = Math.max(width, run.length + 1);
+  const delimiter = "`".repeat(width);
+  const pad = /^[ `]|[ `]$/.test(text) ? " " : "";
+  return `${delimiter}${pad}${text}${pad}${delimiter}`;
+}
+
 export function createAnnotationExport(
   book: Pick<BookRecord, "title" | "author"> & { manifest?: BookRecord["manifest"] },
   annotations: AnnotationRecord[],
@@ -50,7 +61,9 @@ export function createAnnotationExport(
     const location = annotation.type === "bookmark" ? `\n\n${markdownBookmarkLocation(book.manifest, annotation)}` : "";
     const quote = annotation.quote ? `\n\n> ${annotation.quote.replaceAll("\n", "\n> ")}` : "";
     const note = annotation.note ? `\n\n${annotation.note}` : "";
-    return `${heading}${location}${quote}${note}\n\n_${new Date(annotation.createdAt).toLocaleString()}_`;
+    const labels = annotation.tags?.filter(tag => tag.trim()).map(markdownTag).join(", ");
+    const tags = labels ? `\n\nTags: ${labels}` : "";
+    return `${heading}${location}${quote}${note}${tags}\n\n_${new Date(annotation.createdAt).toLocaleString()}_`;
   }).join("\n\n---\n\n");
   return {
     name: `${safeName}-annotations.md`,
