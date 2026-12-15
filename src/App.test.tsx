@@ -2126,6 +2126,72 @@ it("does not invent a location for a restored percentage with no chapters", asyn
   expect(initial).toBeUndefined();
 });
 
+function selectInFrame(href: string, content: string) {
+  const frame = document.querySelector(".readium-container")!.appendChild(document.createElement("iframe"));
+  const page = frame.contentDocument!;
+  page.head.appendChild(page.createElement("base")).href = virtualResourceUrl(book.id, href);
+  page.body.innerHTML = content;
+  const range = page.createRange();
+  range.setStart(page.querySelector("em")!.firstChild!, 0);
+  range.setEnd(page.querySelector("strong")!.firstChild!, 4);
+  page.getSelection()!.addRange(range);
+  return frame;
+}
+
+it.each(["note", "highlight"])("anchors a %s to the selected repeat across inline markup before focus moves", async type => {
+  const chapter = "OPS/river bank.xhtml";
+  const { listeners, navigator, readingOrder } = await openRestoredReader(0, undefined, ["one.xhtml", chapter]);
+  const decorations = vi.spyOn(navigator, "applyDecorations");
+  const space = type === "note" ? "" : "\n  ";
+  const quote = type === "note" ? "Riverside" : "River side";
+  const highlight = `River${space}side`;
+  // Each 64-unit window would cut an emoji in half.
+  const before = "Passage 111: ".padStart(63, "a");
+  const after = " by the bridge.".padEnd(63, "b");
+  const other = selectInFrame("one.xhtml", `Elsewhere <em>River</em>${space}<strong>side</strong>`);
+  const frame = selectInFrame(chapter, `<p>Passage 3: ${highlight}</p>
+    <p>📖${before}<em>River</em>${space}<strong>side</strong>${after}📖</p>`);
+  navigator.pool = { currentFrames: [{ iframe: other }, { iframe: frame }] };
+  const page = frame.contentDocument!;
+  const original = { ...readingOrder[1], title: "River", locations: { fragments: ["bank"] }, text: { highlight: quote } };
+  await act(async () => listeners.textSelected({
+    locator: Locator.deserialize(original), text: quote, targetFrameSrc: page.URL, x: 0, y: 0, width: 10, height: 10,
+  }));
+  page.getSelection()!.removeAllRanges();
+  expect(document.querySelector(".selection-bar blockquote")!.textContent).toBe(quote);
+  await act(async () => {
+    if (type === "note") enterDraft("Annotation note", "A second crossing");
+    const action = type === "note" ? ".primary-button" : ".secondary-button";
+    document.querySelector<HTMLButtonElement>(`.selection-bar ${action}`)!.click();
+    await settleReader();
+  });
+  const locator = { ...original, text: { before, highlight, after } };
+  expect(await storage.db.annotations.toArray()).toMatchObject([{ type, quote, locator }]);
+  const destination = Locator.deserialize(locator);
+  expect(decorations).toHaveBeenCalledWith([expect.objectContaining({ locator: destination })], "annotations");
+  await act(async () => document.querySelector<HTMLButtonElement>(".annotation-open")!.click());
+  expect(navigator.go).toHaveBeenCalledWith(destination, expect.any(Boolean), expect.any(Function));
+});
+
+it.each(["wrong chapter", "stale frame", "changed selection", "no range"])("keeps the original locator with %s", async reason => {
+  const { listeners, navigator } = await openRestoredReader(0);
+  const href = reason === "wrong chapter" ? "two.xhtml" : "one.xhtml";
+  const frame = selectInFrame(href, "First Riverside. Then <em>River</em><strong>side</strong> again.");
+  navigator.pool = { currentFrames: [{ iframe: frame }] };
+  const page = frame.contentDocument!;
+  if (reason === "no range") page.getSelection()!.removeAllRanges();
+  const text = reason === "changed selection" ? "First" : "Riverside";
+  const locator = Locator.deserialize({ ...note.locator, text: { highlight: text } })!;
+  await act(async () => listeners.textSelected({
+    locator, text, targetFrameSrc: reason === "stale frame" ? "blob:previous" : page.URL, x: 0, y: 0, width: 10, height: 10,
+  }));
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>(".selection-bar .secondary-button")!.click();
+    await settleReader();
+  });
+  expect((await storage.db.annotations.toArray())[0].locator).toEqual(locator.serialize());
+});
+
 async function selectPassage() {
   const { listeners } = await openRestoredReader(0);
   const selection = {

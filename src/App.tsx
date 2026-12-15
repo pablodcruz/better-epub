@@ -30,7 +30,7 @@ import {
 import { importEpub } from "./lib/epub";
 import { isEpubCandidate } from "./lib/epub-file";
 import { getWeeklyReadingMinutes, startReadingSession } from "./lib/reading-session";
-import { bookmarkLocation, createPositions, createPublication, flattenToc } from "./lib/readium";
+import { bookmarkLocation, createPositions, createPublication, flattenToc, selectionWithContext } from "./lib/readium";
 import { virtualBookBase, virtualResourceUrl } from "./lib/paths";
 import {
   createAnnotationDownloads,
@@ -1218,7 +1218,8 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
           textSelected: (nextSelection) => {
             if (disposed || selectionLocked.current) return;
             setSelectionSave("idle");
-            setSelection(nextSelection.text.trim() ? nextSelection : null);
+            const page = nextSelection.locator && readerPage(nextSelection.locator);
+            setSelection(nextSelection.text.trim() ? selectionWithContext(nextSelection, page) : null);
             setNoteDraft("");
             setSelectionTags("");
             setSelectionColor("yellow");
@@ -1529,7 +1530,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     }
   };
 
-  const speechPage = (locator: Locator) => {
+  const readerPage = (locator: Locator) => {
     const base = virtualBookBase(book.id);
     for (const frame of navigatorRef.current?.pool?.currentFrames ?? []) {
       const page = frame?.iframe.contentDocument;
@@ -1543,7 +1544,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     setReadAloudStatus("loading");
     let queue: SpeechSegment[];
     try {
-      queue = await loadSpeechSegments(publication, book, locator, true, fromPage ? speechPage(locator) : undefined);
+      queue = await loadSpeechSegments(publication, book, locator, true, fromPage ? readerPage(locator) : undefined);
     } catch (reason) {
       if (session === speechSessionRef.current) stopReadAloud(reason instanceof SpeechPositionError
         ? "Read aloud could not find text on this page. Try another page."
@@ -1580,7 +1581,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         if (session !== speechSessionRef.current) return;
         // A page start is already in view. For later sentences on this page
         // move only when the matching text is actually outside the viewport.
-        const page = speechPage(segment.locator);
+        const page = readerPage(segment.locator);
         if (!fromPage && (!page || speechInView(page, segment) === false)) navigateToLocator(segment.locator, "speech");
         navigatorRef.current?.applyDecorations([{
           id: segment.id,
