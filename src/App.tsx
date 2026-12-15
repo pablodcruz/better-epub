@@ -518,10 +518,14 @@ function LibraryView({
       return right.lastOpenedAt - left.lastOpenedAt;
     });
   }, [books, libraryFilter, libraryQuery, librarySort]);
-  const weekStart = Date.now() - 7 * 24 * 60 * 60 * 1_000;
+  const now = Date.now();
+  const weekStart = now - 7 * 24 * 60 * 60 * 1_000;
   const readingMinutes = Math.round(sessions.reduce((total, session) => {
     if (session.endedAt < weekStart) return total;
-    const duration = session.activeMs ?? (session.endedAt - session.startedAt);
+    // Older rows only have a total or elapsed time, so keep their end-date rule.
+    const duration = session.activeSpans?.reduce((sum, [start, end]) =>
+      sum + Math.max(0, Math.min(end, now) - Math.max(start, weekStart)), 0)
+      ?? session.activeMs ?? (session.endedAt - session.startedAt);
     return total + Math.min(6 * 60 * 60 * 1_000, Math.max(0, duration));
   }, 0) / 60_000);
   const inProgress = books.filter((book) => readingStatus(book) === "reading").length;

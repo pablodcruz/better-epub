@@ -58,7 +58,11 @@ describe("library backup", () => {
       updatedAt: 10,
     });
     await db.preferences.update(imported.book.id, { theme: "night", fontSize: 130 });
-    await db.sessions.put({ id: "session-1", bookId: imported.book.id, startedAt: 100, endedAt: 1_920_100, activeMs: 120_000, startProgress: 0.1, endProgress: 0.42 });
+    const activeSpans: [number, number][] = [[100, 60_100], [1_860_100, 1_920_100]];
+    await db.sessions.put({
+      id: "session-1", bookId: imported.book.id, startedAt: 100, endedAt: 1_920_100,
+      activeMs: 120_000, activeSpans, startProgress: 0.1, endProgress: 0.42,
+    });
 
     const backup = await createLibraryBackup();
     expect(backup.bookCount).toBe(1);
@@ -79,7 +83,7 @@ describe("library backup", () => {
       .toMatchObject({ added: 0, skipped: 1 });
     expect(await db.annotations.count()).toBe(1);
     expect(await db.preferences.get(imported.book.id)).toMatchObject({ theme: "night", fontSize: 130 });
-    expect(await db.sessions.get("session-1")).toMatchObject({ bookId: imported.book.id, activeMs: 120_000, endProgress: 0.42 });
+    expect(await db.sessions.get("session-1")).toMatchObject({ bookId: imported.book.id, activeMs: 120_000, activeSpans, endProgress: 0.42 });
     expect(await db.resources.get([imported.book.id, "__source__.epub"])).toBeDefined();
   });
 
@@ -446,6 +450,20 @@ describe("library backup", () => {
     expect(review.books[0].incoming).toMatchObject({ annotations: 1, sessions: 0 });
     expect(await review.confirm()).toBe(1);
     expect(await db.annotations.get("saved")).toMatchObject({ bookId: "second", note: note.note });
+  });
+
+  it("rejects invalid weekly reading spans before replacing local history", async () => {
+    const { archive, states, expectLocalIntact } = await pair();
+    const session = { id: "saved", bookId: "first", startedAt: 10, endedAt: 30, activeMs: 10 };
+    for (const activeSpans of [
+      null, [], [null], [[10]], [["10", 20]], [[9, 19]], [[21, 31]], [[20, 10]],
+      [[10, 16], [14, 18]], [[20, 25], [10, 15]], [[10, 19]],
+    ]) {
+      const file = archive(false, [{ ...states[0], sessions: [{ ...session, activeSpans }] }]);
+      await expect(reviewLibraryBackup(file)).rejects.toThrow(/reading session 1.*invalid.*span/i);
+      await expect(restoreLibraryBackup(file)).rejects.toThrow(/reading session 1.*invalid.*span/i);
+    }
+    await expectLocalIntact();
   });
 
   it("bounds restored active time and keeps zero distinct from legacy elapsed time", async () => {

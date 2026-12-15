@@ -113,6 +113,55 @@ it("counts two visible minutes across a half-hour in the background", async () =
   }]);
 });
 
+it.each([
+  { first: 20, away: 8, last: 1, expected: 1 },
+  { first: 12, away: 4, last: 3, expected: 15 },
+])("recomputes weekly reading after $away days hidden as the cutoff moves", async ({ first, away, last, expected }) => {
+  const minute = 60_000;
+  const day = 24 * 60 * minute;
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  const session = reading.startReadingSession(book);
+  clock.mockReturnValue(start + first * minute);
+  await session.pause();
+  const back = start + first * minute + away * day;
+  clock.mockReturnValue(back);
+  session.resume();
+  clock.mockReturnValue(back + last * minute);
+  await session.finish();
+  expect(await storage.db.sessions.toArray()).toMatchObject([{ activeMs: (first + last) * minute }]);
+
+  const check = async (now: number, minutes: number) => {
+    clock.mockReturnValue(now);
+    await act(refresh);
+    expect(document.querySelector(".reading-overview")).toHaveTextContent(`In progress${minutes}Minutes this week`);
+  };
+  await check(Date.now(), expected);
+  if (away === 4) {
+    await check(start + 7 * day + 6 * minute, 9);
+    await check(back + last * minute + 4 * day, 3);
+  }
+  await check(back + 7 * day + last * minute, 0);
+});
+
+it("caps weekly reading per open and keeps older history without visible spans", async () => {
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const hour = 60 * 60_000;
+  const common = { bookId: book.id, endedAt: now, startProgress: 0, endProgress: 0.5 };
+  await storage.db.sessions.bulkPut([
+    {
+      ...common, id: "new", startedAt: now - 8 * hour, activeMs: 7 * hour,
+      activeSpans: [[now - 8 * hour, now - 5 * hour], [now - 4 * hour, now]],
+    },
+    { ...common, id: "total", startedAt: now - 8 * 24 * hour, activeMs: 120_000 },
+    { ...common, id: "zero", startedAt: now - hour, activeMs: 0 },
+    { ...common, id: "legacy", startedAt: now - 60_000 },
+  ]);
+  await act(refresh);
+  expect(document.querySelector(".reading-overview")).toHaveTextContent("In progress363Minutes this week");
+});
+
 it("never waits for an estimate or lets it replace a more recent one", async () => {
   let finish!: (value: StorageEstimate) => void;
   const held = new Promise<StorageEstimate>(resolve => { finish = resolve; });

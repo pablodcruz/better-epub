@@ -392,6 +392,21 @@ async function restoreBook(
   if (sessions.length) await db.sessions.bulkAdd(sessions);
 }
 
+function validActiveSpans({ activeSpans, startedAt, endedAt, activeMs }: ReadingSessionRecord) {
+  if (!Array.isArray(activeSpans) || !activeSpans.length) return false;
+  let previousEnd = startedAt;
+  let duration = 0;
+  for (const span of activeSpans) {
+    if (!Array.isArray(span) || span.length !== 2) return false;
+    const [start, end] = span;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+      || start < previousEnd || end <= start || end > endedAt) return false;
+    duration += end - start;
+    previousEnd = end;
+  }
+  return duration === activeMs;
+}
+
 function normalizeSessions(sessions: ReadingSessionRecord[], book: BookRecord): ReadingSessionRecord[] {
   return sessions.map((session, index) => {
     const startedAt = finiteNumber(session.startedAt, 0);
@@ -399,11 +414,15 @@ function normalizeSessions(sessions: ReadingSessionRecord[], book: BookRecord): 
     if (startedAt <= 0 || endedAt < startedAt) {
       throw new Error(`Reading session ${index + 1} for “${book.title}” has invalid start or end times. Nothing was restored.`);
     }
+    if (session.activeSpans !== undefined && !validActiveSpans(session)) {
+      throw new Error(`Reading session ${index + 1} for “${book.title}” has invalid visible spans. Nothing was restored.`);
+    }
     return {
       id: session.id,
       bookId: book.id,
       startedAt,
       endedAt,
+      ...(session.activeSpans !== undefined && { activeSpans: session.activeSpans }),
       ...(session.activeMs !== undefined && {
         activeMs: clamp(finiteNumber(session.activeMs, 0), 0, endedAt - startedAt),
       }),

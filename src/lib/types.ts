@@ -82,6 +82,8 @@ export interface ReadingSessionRecord {
   endedAt: number;
   // Older sessions only stored wall-clock timestamps.
   activeMs?: number;
+  // Visible [start, end) timestamps let the weekly cutoff move through a session.
+  activeSpans?: [number, number][];
   startProgress: number;
   endProgress: number;
 }

@@ -14,6 +14,7 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
   const startedAt = Date.now();
   let visibleSince = document.visibilityState === "hidden" ? undefined : startedAt;
   let activeMs = 0;
+  const activeSpans: [number, number][] = [];
   const startProgress = legacyPageProgress(book) ?? book.progress;
   let progress = startProgress;
   let savedProgress = startProgress;
@@ -68,12 +69,16 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
     // A visibilitychange and pagehide can describe the same transition.
     // Close each span synchronously, even if its save is still in flight.
     if (visibleSince !== undefined) {
-      const endedAt = Date.now();
-      const elapsed = Math.max(0, endedAt - visibleSince);
+      const endedAt = Math.max(visibleSince, Date.now());
+      const elapsed = endedAt - visibleSince;
+      if (elapsed > 0) activeSpans.push([visibleSince, endedAt]);
       activeMs += elapsed;
       visibleSince = pausing ? undefined : endedAt;
       if (activeMs >= 5_000 && (elapsed > 0 || progress !== savedProgress)) {
-        const snapshot = { id, bookId: book.id, startedAt, endedAt, activeMs, startProgress, endProgress: progress };
+        const snapshot = {
+          id, bookId: book.id, startedAt, endedAt, activeMs, activeSpans: activeSpans.slice(),
+          startProgress, endProgress: progress,
+        };
         history = completed(saveReaderChange(book, "sessions", () => db.sessions.put(snapshot), onStale));
         savedProgress = progress;
       }
@@ -88,7 +93,8 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
   }
 
   function resume() {
-    if (!closing) visibleSince ??= Date.now();
+    // A clock correction must not make a new span overlap a saved one.
+    if (!closing) visibleSince ??= Math.max(Date.now(), activeSpans.at(-1)?.[1] ?? startedAt);
   }
 
   function finish() {
