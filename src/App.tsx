@@ -31,14 +31,14 @@ import { importEpub } from "./lib/epub";
 import { isEpubCandidate } from "./lib/epub-file";
 import { getWeeklyReadingMinutes, startReadingSession } from "./lib/reading-session";
 import { createPositions, createPublication, flattenToc } from "./lib/readium";
-import { virtualResourceUrl } from "./lib/paths";
+import { virtualBookBase, virtualResourceUrl } from "./lib/paths";
 import {
   createAnnotationDownloads,
   importAnnotations,
   type AnnotationExportFormat,
 } from "./lib/annotations";
 import { createLibraryBackup, reviewLibraryBackup, type RestoreMode, type RestoreReview } from "./lib/backup";
-import { extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
+import { documentFootnote, extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
 import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, readingStatus, type PageTurn } from "./lib/navigation";
 import { adjacentResourceLocator, loadSpeechSegments, type SpeechSegment } from "./lib/read-aloud";
 import { findResourceMatches, type BookSearchResult } from "./lib/search";
@@ -900,12 +900,10 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     keyDown: (event: KeyboardEvent) => void;
     pointerDown: (event: SwipePointer) => void;
     pointerUp: (event: SwipePointer) => void;
-    linkClick: (anchor: HTMLAnchorElement, currentPath: string) => boolean;
   }>({
     keyDown: () => undefined,
     pointerDown: () => undefined,
     pointerUp: () => undefined,
-    linkClick: () => false,
   });
   const speechSessionRef = useRef(0);
   const speechQueueRef = useRef<SpeechSegment[]>([]);
@@ -938,7 +936,11 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     setStale(true);
     setImmersive(false);
   };
-  const [footnote, setFootnote] = useState<{ title: string; text: string } | null>(null);
+  const [footnote, setFootnote] = useState<{ title: string; text: string; anchor: HTMLAnchorElement } | null>(null);
+  const closeFootnote = () => {
+    setFootnote(null);
+    footnote?.anchor.focus({ preventScroll: true });
+  };
   const [rulerY, setRulerY] = useState(0);
   const [readAloudStatus, setReadAloudStatus] = useState<ReadAloudStatus>("idle");
   const [speechSegment, setSpeechSegment] = useState<SpeechSegment | null>(null);
@@ -1052,6 +1054,23 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
           ?? (book.restoreRevision && book.progress > 0 ? locatorAtProgress(book, book.progress) : undefined)
           ?? positions[0];
         const wiredDocuments = new WeakSet<Document>();
+        const bookBase = virtualBookBase(book.id);
+        const resources = new Set([...book.manifest.readingOrder, ...book.manifest.resources].map(item => item.href));
+        const openFootnote = async (anchor: HTMLAnchorElement, target: FootnoteTarget) => {
+          let note;
+          try {
+            const resource = await db.resources.get([book.id, target.path]);
+            if (!resource) return;
+            note = await extractFootnote(resource.blob, resource.mediaType, target.fragment);
+          } catch {
+            return;
+          }
+          if (disposed || !anchor.isConnected || !anchor.ownerDocument.defaultView?.frameElement) return;
+          if (note) setFootnote({ ...note, anchor });
+          else if (book.manifest.readingOrder.some(item => item.href === target.path)) {
+            goToHref(`${target.path}#${target.fragment}`);
+          }
+        };
         const labelFrames = () => {
           navigatorContainer.current?.querySelectorAll("iframe").forEach((frame, index) => {
             frame.title = `${book.title} — reading frame ${index + 1}`;
@@ -1070,18 +1089,30 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
             }, true);
             document.addEventListener("pointerdown", (event) => readerInputHandlers.current.pointerDown(event), true);
             document.addEventListener("pointercancel", cancelSwipe, true);
-            document.addEventListener("pointerup", (event) => {
-              if ((event.target as Element).closest?.("a[href]")) markNavigation();
-              readerInputHandlers.current.pointerUp(event);
-            }, true);
-            document.addEventListener("click", (event) => {
-              const target = event.target instanceof Element ? event.target.closest("a") : null;
-              if (!target || target.tagName.toLowerCase() !== "a") return;
-              const currentPath = framePublicationPath(frame.src, book.id);
-              if (!currentPath || !readerInputHandlers.current.linkClick(target as HTMLAnchorElement, currentPath)) return;
+            // Readium follows links on pointerup, before the browser's click.
+            // Reserve both events, but open only on click so Enter works too.
+            const handleLink = (event: MouseEvent) => {
+              const anchor = (event.target as Element | null)?.closest?.<HTMLAnchorElement>("a[href]");
+              if (!anchor) return;
+              const currentPath = framePublicationPath(document.baseURI, bookBase);
+              const target = currentPath ? footnoteTarget(anchor, currentPath) : undefined;
+              const local = target && target.path === currentPath;
+              const note = local ? documentFootnote(document, target.fragment) : undefined;
+              if (!target || (local ? !note : !resources.has(target.path))) {
+                if (event.type === "pointerup") markNavigation();
+                return;
+              }
               event.preventDefault();
               event.stopImmediatePropagation();
+              if (event.type !== "click") return;
+              if (note) setFootnote({ ...note, anchor });
+              else void openFootnote(anchor, target);
+            };
+            document.addEventListener("pointerup", (event) => {
+              readerInputHandlers.current.pointerUp(event);
+              handleLink(event);
             }, true);
+            document.addEventListener("click", handleLink, true);
           });
         };
         // Readium routes a centre click/tap to miscPointer (toggle controls)
@@ -1219,6 +1250,10 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (footnote) {
+        if (event.key === "Escape") closeFootnote();
+        return;
+      }
       const target = event.target as HTMLElement | null;
       if (target?.matches("input, textarea, select, button, [contenteditable='true']")) return;
       const pageTurn = pageTurnForKey(event.key, book.manifest.metadata.readingProgression === "rtl");
@@ -1237,7 +1272,6 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         void startReadAloud();
       } else if (event.key === "Escape") {
         setImmersive(false);
-        setFootnote(null);
         setSelection(null);
       }
     };
@@ -1379,20 +1413,6 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
       if (request !== importRequest.current) return;
       setNotice(reason instanceof Error ? reason.message : "The annotations could not be imported.");
     }
-  };
-
-  const openFootnote = async (target: FootnoteTarget) => {
-    const resource = await db.resources.get([book.id, target.path]);
-    if (!resource) return;
-    const extracted = await extractFootnote(resource.blob, resource.mediaType, target.fragment);
-    if (extracted) setFootnote(extracted);
-  };
-
-  readerInputHandlers.current.linkClick = (anchor, currentPath) => {
-    const target = footnoteTarget(anchor, currentPath);
-    if (!target) return false;
-    void openFootnote(target);
-    return true;
   };
 
   const clearSpeechHighlight = () => navigatorRef.current?.applyDecorations([], "read-aloud");
@@ -1689,9 +1709,13 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         </div>
       )}
       {footnote && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setFootnote(null); }}>
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          event.preventDefault();
+          closeFootnote();
+        }}>
           <section className="footnote-dialog" role="dialog" aria-modal="true" aria-labelledby="footnote-title">
-            <div className="panel-heading"><h2 id="footnote-title">{footnote.title}</h2><button autoFocus className="icon-button" type="button" onClick={() => setFootnote(null)} aria-label="Close footnote"><Icon name="close" /></button></div>
+            <div className="panel-heading"><h2 id="footnote-title">{footnote.title}</h2><button autoFocus className="icon-button" type="button" onClick={closeFootnote} aria-label="Close footnote"><Icon name="close" /></button></div>
             <p>{footnote.text}</p>
           </section>
         </div>
@@ -2200,13 +2224,10 @@ function parseTags(value: string) {
   return tags.length ? tags : undefined;
 }
 
-function framePublicationPath(source: string, bookId: string) {
+function framePublicationPath(source: string, bookBase: string) {
+  if (!source.startsWith(bookBase)) return undefined;
   try {
-    const marker = `/__books/${encodeURIComponent(bookId)}/`;
-    const path = new URL(source).pathname;
-    const index = path.indexOf(marker);
-    if (index < 0) return undefined;
-    return decodeURIComponent(path.slice(index + marker.length));
+    return decodeURIComponent(source.slice(bookBase.length).split(/[?#]/, 1)[0]);
   } catch {
     return undefined;
   }

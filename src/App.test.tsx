@@ -8,6 +8,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import App from "./App";
 import * as storage from "./lib/db";
+import { virtualResourceUrl } from "./lib/paths";
 import * as reading from "./lib/reading-session";
 import * as notebooks from "./lib/annotations";
 import * as epub from "./lib/epub";
@@ -1260,7 +1261,7 @@ it("keeps a pending save once when a restore wins the write lock", async () => {
 function mockReaderNavigator() {
   vi.stubGlobal("navigator", { serviceWorker: { ready: Promise.resolve(), controller: {} } });
   return vi.spyOn(readium, "EpubNavigator").mockImplementation(function () {
-    return { load: async () => {}, applyDecorations: () => {}, goForward: vi.fn(), goBackward: vi.fn(), destroy: () => {} } as unknown as readium.EpubNavigator;
+    return { load: async () => {}, applyDecorations: () => {}, go: vi.fn(), goForward: vi.fn(), goBackward: vi.fn(), destroy: () => {} } as unknown as readium.EpubNavigator;
   });
 }
 
@@ -1274,6 +1275,72 @@ async function openRestoredReader(progress: number, lastLocator?: BookRecord["la
   const [, , listeners, , initial] = navigator.mock.calls[0];
   return { listeners, initial, readingOrder, navigator: navigator.mock.results[0].value };
 }
+
+it("opens footnotes in the reading frame before Readium follows links and returns focus without navigating", async () => {
+  const chapter = "OPS/text/one.xhtml";
+  const notes = "OPS/other notes.xhtml";
+  const { listeners, navigator, initial } = await openRestoredReader(0.25, undefined, [chapter, notes]);
+  const saved = await storage.db.books.get(book.id);
+  await storage.db.resources.put({
+    bookId: book.id, path: notes, mediaType: "application/xhtml+xml",
+    blob: new NodeBlob([`<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+      <body><aside id="n2">Other chapter.<a epub:type="backlink">Return</a></aside></body></html>`]) as unknown as Blob,
+  });
+
+  // Readium loads a blob into a frame without src and supplies a publication base.
+  const frame = document.querySelector(".readium-container")!.appendChild(document.createElement("iframe"));
+  const doc = frame.contentDocument!;
+  doc.head.innerHTML = `<base href="${virtualResourceUrl(book.id, chapter)}">`;
+  doc.body.innerHTML = `
+    <a role="doc-noteref" href="#n1"><sup>1</sup></a>
+    <aside id="n1">Local note.<a role="doc-backlink">Back</a></aside>
+    <a epub:type="noteref" href="../other%20notes.xhtml#n%32">2</a>
+    <a href="../other%20notes.xhtml#n2">Chapter</a>
+    <a role="doc-noteref" href="#missing">Missing</a>`;
+  const [local, remote, ordinary, missing] = doc.links;
+  const follow = vi.fn((event: Event) => event.preventDefault());
+  doc.addEventListener("pointerup", follow);
+  doc.addEventListener("click", follow);
+  listeners.frameLoaded(frame.contentWindow!);
+
+  const mark = doc.querySelector("sup")!;
+  await act(async () => {
+    mark.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, isPrimary: true }));
+    mark.click();
+  });
+  expect(document.querySelector(".footnote-dialog p")).toHaveTextContent(/^Local note\.$/);
+  expect(button("Close footnote")).toHaveFocus();
+  await act(async () => {
+    button("Close footnote")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  expect(button("Close footnote")).toBeNull();
+  expect(doc.activeElement).toBe(local);
+
+  // Enter generates a click without a preceding pointerup.
+  await act(async () => {
+    remote.click();
+    await storage.db.resources.count();
+  });
+  expect(document.querySelector(".footnote-dialog p")).toHaveTextContent(/^Other chapter\.$/);
+  await act(async () => button("Close footnote")!.click());
+  expect(doc.activeElement).toBe(remote);
+  expect(follow).not.toHaveBeenCalled();
+  expect(navigator.go).not.toHaveBeenCalled();
+  // A passive reflow after opening a note must not count as navigation.
+  await act(async () => listeners.positionChanged(initial!.copyWithLocations({ progression: 0.8 })));
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent("25%");
+
+  ordinary.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true }));
+  ordinary.click();
+  missing.click();
+  doc.querySelector("base")!.href = virtualResourceUrl(other.id, chapter);
+  local.click();
+  expect(follow).toHaveBeenCalledTimes(4);
+  expect(button("Close footnote")).toBeNull();
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toEqual(saved);
+});
 
 it.each(["frame", "stage"])("only turns pages for a single uninterrupted swipe in the %s", async surface => {
   const { listeners, navigator } = await openRestoredReader(0.75);
