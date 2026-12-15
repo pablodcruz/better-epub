@@ -306,6 +306,44 @@ it.each([
   expect(confirm).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["different", "Restoring will replace your local EPUB with a different file."],
+  ["unknown", "The EPUB files could not be compared. Restoring will replace your local EPUB."],
+] as const)("warns about %s local EPUB files only while replacing that book", async (sourceWarning, message) => {
+  const confirm = vi.fn(async () => 1);
+  const affected = { ...matchingBook, sourceWarning };
+  const identical = { ...matchingBook, id: "identical" };
+  await withBackup({ books: [affected, identical, missingBook], confirm }, async dialog => {
+    const [replace, same, add] = dialog.querySelectorAll("li");
+    const keep = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(dialog).toHaveAccessibleDescription(/Check the EPUB warnings/);
+    expect(dialog).not.toHaveTextContent(/notebook warnings/);
+    expect(replace).toHaveTextContent(message);
+    expect(same).not.toHaveTextContent(/EPUB/);
+    expect(add).not.toHaveTextContent(/EPUB/);
+    await act(async () => keep.click());
+    expect(dialog).not.toHaveTextContent(/EPUB/);
+    expect(dialog).not.toHaveAccessibleDescription(/EPUB/);
+    await act(async () => keep.click());
+    expect(replace).toHaveTextContent(message);
+    await act(async () => dialog.querySelector<HTMLButtonElement>(".secondary-button")!.click());
+  });
+  expect(confirm).not.toHaveBeenCalled();
+});
+
+it("describes local EPUB and notebook warnings together and shows them separately", async () => {
+  const affected = { ...matchingBook, sourceWarning: "different" as const, notebookChanges: { changed: 1, removed: 0 } };
+  const confirm = vi.fn(async () => 1);
+  await withBackup({ books: [affected], confirm }, async dialog => {
+    expect(dialog).toHaveAccessibleDescription(/Check the EPUB and notebook warnings/);
+    const [source, notebook] = dialog.querySelectorAll(".restore-warning");
+    expect(source).toHaveTextContent(/different file/);
+    expect(notebook).toHaveTextContent(/change 1 local notebook entry/);
+    await act(async () => dialog.querySelector<HTMLButtonElement>(".secondary-button")!.click());
+  });
+  expect(confirm).not.toHaveBeenCalled();
+});
+
 it("offers a reversible keep choice on mixed backups and reports only the books added", async () => {
   const confirm = vi.fn(async () => 1);
   await withBackup({ books: [matchingBook, missingBook], confirm }, async dialog => {

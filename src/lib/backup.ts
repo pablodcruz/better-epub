@@ -2,7 +2,7 @@ import { zipSync } from "fflate";
 import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
-import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, withScreenReaderLayout } from "./db";
+import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, sameSource, withScreenReaderLayout } from "./db";
 import { importEpub } from "./epub";
 import { decodeUtf8 } from "./import-text";
 import { legacyPageProgress } from "./navigation";
@@ -142,8 +142,10 @@ async function readBackup(file: File, metadataOnly: boolean) {
   checkArchiveSize(file.size);
   let expandedBytes = 0;
   const entries = new Set<string>();
+  const stored = new Map<string, Uint8Array>();
   const archive = unzipChecked(await file.arrayBuffer(), {
     damaged: damagedBackup,
+    onSkippedStored: (name, bytes) => stored.set(name, bytes),
     filter: (entry) => {
       if (entries.has(entry.name)) throw new Error("The backup contains a duplicate ZIP entry.");
       if (entries.size >= MAX_BOOKS + 1) throw new Error("This backup contains too many files.");
@@ -159,14 +161,14 @@ async function readBackup(file: File, metadataOnly: boolean) {
   for (const state of manifest.books) {
     if (!entries.has(state.source)) throw new Error("An EPUB is missing from the backup.");
   }
-  return { archive, manifest, text };
+  return { archive, manifest, text, stored };
 }
 
 function copyProgress({ book, reviewedProgress }: Pick<BackupBookState, "book" | "reviewedProgress">, imported?: BookRecord) {
   const corrected = legacyPageProgress(book);
   if (corrected === undefined) return clamp(finiteNumber(book.progress, 0), 0, 1);
 
-  // Review reads metadata only. Confirm the reviewed reading order against
+  // Review does not parse EPUBs. Confirm the reviewed reading order against
   // the embedded EPUB before replacing any local progress.
   const order = book.manifest.readingOrder;
   const actual = imported?.manifest.readingOrder;
@@ -272,26 +274,51 @@ export type RestoreMode = "all" | "missing";
 interface ReviewedBackup {
   text: string;
   fingerprints: string[];
+  identicalIds: ReadonlySet<string>;
   missingIds?: ReadonlySet<string>;
 }
 
-export async function reviewLibraryBackup(file: File) {
-  // Only inflate the bounded manifest while waiting for a decision. The File
-  // is an immutable snapshot. Reopen it and check the manifest on confirmation.
-  const { manifest, text } = await readBackup(file, true);
-  const copies = await db.transaction("r", [db.books, db.annotations, db.preferences, db.sessions], async () => {
+async function sourceWarning(local?: Blob, incoming?: Uint8Array): Promise<"unknown" | "different" | undefined> {
+  if (!local || !incoming) return "unknown";
+  const same = await sameSource(local, incoming).catch(() => undefined);
+  if (same === undefined) return "unknown";
+  return same ? undefined : "different";
+}
+
+async function inspectBackup(file: File) {
+  // Only inflate the bounded manifest. App exports store EPUBs uncompressed,
+  // so we can compare directly against views of the ZIP during inspection.
+  const { manifest, text, stored } = await readBackup(file, true);
+  const copies = await db.transaction("r", [db.books, db.resources, db.annotations, db.preferences, db.sessions], async () => {
     const result = [];
-    for (const state of manifest.books) result.push(await inspectBook(state, "review"));
+    for (const state of manifest.books) {
+      const copy = await inspectBook(state, "review");
+      const incoming = copy.summary.local && stored.get(state.source);
+      const local = incoming && await db.resources.get([state.book.id, "__source__.epub"]);
+      result.push({ ...copy, incoming, local: local?.blob });
+    }
     return result;
   });
-  const fingerprints = copies.map(copy => copy.fingerprint);
+  // Read the immutable Blob snapshots outside the transaction. Keep the
+  // ZIP views and local files out of the dialog and its confirmation closure.
+  const books = [];
+  for (const { summary, local, incoming } of copies) {
+    const warning = summary.local && await sourceWarning(local, incoming);
+    books.push({ ...summary, ...(warning && { sourceWarning: warning }) });
+  }
+  return { text, books, fingerprints: copies.map(copy => copy.fingerprint) };
+}
+
+export async function reviewLibraryBackup(file: File) {
+  const { text, books, fingerprints } = await inspectBackup(file);
   // Freeze the selection at review. Removing a local book while the dialog
   // is open must never turn a Keep into an Add.
-  const missingIds = new Set(copies.filter(copy => !copy.summary.local).map(copy => copy.summary.id));
+  const missingIds = new Set(books.filter(book => !book.local).map(book => book.id));
+  const identicalIds = new Set(books.filter(book => book.local && !book.sourceWarning).map(book => book.id));
   return {
-    books: copies.map(copy => copy.summary),
+    books,
     confirm: (mode: RestoreMode = "all") => restoreLibraryBackup(file, {
-      text, fingerprints, missingIds: mode === "missing" ? missingIds : undefined,
+      text, fingerprints, identicalIds, missingIds: mode === "missing" ? missingIds : undefined,
     }),
   };
 }
@@ -316,7 +343,12 @@ export async function restoreLibraryBackup(file: File, review?: ReviewedBackup) 
     for (const [index, { state, action }] of plan.entries()) {
       if (action === "keep") continue;
       const { fingerprint } = await inspectBook(state, "confirm");
-      if (review && fingerprint !== review.fingerprints[index]) {
+      // Never overwrite a different or unreadable source without a warning,
+      // even if only the resource changed while the dialog was open.
+      const verify = review?.identicalIds.has(state.book.id);
+      const original = verify ? await db.resources.get([state.book.id, "__source__.epub"]) : undefined;
+      const changed = verify && await Dexie.waitFor(sourceWarning(original?.blob, archive[state.source]));
+      if (review && (changed || fingerprint !== review.fingerprints[index])) {
         throw new Error("Your library changed during review. Nothing was restored. Select the backup again to review.");
       }
       if (action === "add" && await db.resources.where("bookId").equals(state.book.id).count()) {

@@ -728,6 +728,7 @@ describe("library backup", () => {
       {
         id: "first",
         local: { title: "Backup Book", progress: 0.73, annotations: 1, notes: 1, sessions: 1 },
+        sourceWarning: "unknown",
         notebookChanges: { changed: 0, removed: 1 },
         incoming: { title: "Backup Book", progress: 0.11, annotations: 0, notes: 0, sessions: 0 },
       },
@@ -745,6 +746,26 @@ describe("library backup", () => {
     expect(await db.annotations.get("incoming")).toMatchObject({ bookId: "second", note: note.note });
     await expect(review.confirm()).rejects.toThrow(/library changed/i);
     expect(changed).toHaveBeenCalledOnce();
+  });
+
+  it("warns about compressed EPUB files without comparing them and keeps a different local EPUB on request", async () => {
+    const { archive, expectLocalIntact } = await pair();
+    const key: [string, string] = ["first", "__source__.epub"];
+    const file = archive();
+    const files = unzipSync(new Uint8Array(await file.arrayBuffer()));
+    const original = await makeEpub("backup-book", "Backup Book", true).arrayBuffer();
+    await db.resources.update(key, { blob: new NodeBlob([original]) as unknown as Blob });
+    const compressed = await reviewLibraryBackup(file);
+    expect(compressed.books[0].sourceWarning).toBe("unknown");
+    expect(compressed.books[1].sourceWarning).toBeUndefined();
+    const stored = zipSync(files, { level: 0, extra: { 42: strToU8("extra") } });
+    const review = await reviewLibraryBackup(new File([new Uint8Array(stored)], "pair.zip"));
+    expect(review.books[0].sourceWarning).toBe("different");
+    expect(review.books[1].sourceWarning).toBeUndefined();
+    await expectLocalIntact();
+    expect(await review.confirm("missing")).toBe(1);
+    expect(await (await db.resources.get(key))?.blob.arrayBuffer()).toEqual(original);
+    expect(await db.books.get("second")).toBeDefined();
   });
 
   it("adds the missing book and its reading data without changing a matching copy edited after review", async () => {

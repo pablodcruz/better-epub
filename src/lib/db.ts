@@ -48,15 +48,20 @@ class BetterEpubDatabase extends Dexie {
 
 export const db = new BetterEpubDatabase();
 
-async function sameSource(original: Blob, incoming: Blob) {
-  if (!original.size || original.size !== incoming.size) return false;
-  // Avoid loading two more complete archives into memory during import.
+// Restore can compare against an existing view of the backup. Read only one
+// chunk of each Blob at a time. A missing or short read is inconclusive.
+export async function sameSource(original: Blob, incoming: Blob | Uint8Array) {
+  const size = "size" in incoming ? incoming.size : incoming.byteLength;
+  if (!original.size || !size) return undefined;
+  if (original.size !== size) return false;
   const chunk = 1024 * 1024;
   for (let start = 0; start < original.size; start += chunk) {
     const end = Math.min(original.size, start + chunk);
     const a = new Uint8Array(await original.slice(start, end).arrayBuffer());
-    const b = new Uint8Array(await incoming.slice(start, end).arrayBuffer());
-    if (a.length !== end - start || b.length !== a.length) return false;
+    const b = "size" in incoming
+      ? new Uint8Array(await incoming.slice(start, end).arrayBuffer())
+      : incoming.subarray(start, end);
+    if (a.length !== end - start || b.length !== a.length) return undefined;
     for (let i = 0; i < a.length; i++) {
       if (a[i] !== b[i]) return false;
     }

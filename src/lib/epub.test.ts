@@ -2,7 +2,7 @@ import { Blob as NodeBlob } from "node:buffer";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Locator } from "@readium/shared";
 import { strFromU8, unzipSync, zipSync } from "fflate";
-import { createLibraryBackup } from "./backup";
+import { createLibraryBackup, reviewLibraryBackup } from "./backup";
 import { createAnnotationArchive, createAnnotationDownloads, importAnnotations } from "./annotations";
 import { db, getAnnotationExportSnapshot, removeBook, saveImportedAnnotations, saveImportedBook, saveReaderChange, updateBook } from "./db";
 import { assertSecureImportSupport, importEpub } from "./epub";
@@ -248,6 +248,69 @@ describe("EPUB import", () => {
     expect((await db.annotations.get("citation"))?.note).toBe("River");
     const stored = await db.resources.get([id, "__source__.epub"]);
     expect(await stored!.blob.arrayBuffer()).toEqual(await a.arrayBuffer());
+  });
+
+  it("compares same-size EPUB files beyond the first chunk without exposing either chapter", async () => {
+    const chunk = 1024 * 1024;
+    const chapter = "OPS/text/chapter.xhtml";
+    const edition = (text: string) => importForStorage(makeEpub({
+      "OPS/nav.xhtml": `<html xmlns="http://www.w3.org/1999/xhtml"><body><!--${"x".repeat(chunk)}--></body></html>`,
+      [chapter]: `<html><body>${text}</body></html>`,
+    }));
+    const river = await edition("River");
+    const ocean = await edition("Ocean");
+    const { id, title, size } = river.book;
+    expect(ocean.book).toMatchObject({ id, title, size });
+    expect(size).toBeGreaterThan(chunk);
+    const prefix = async (copy: typeof river) => Buffer.from(await copy.resources.find(
+      row => row.path === "__source__.epub",
+    )!.blob.slice(0, chunk).arrayBuffer());
+    expect((await prefix(river)).equals(await prefix(ocean))).toBe(true);
+    await saveImportedBook(river.book, river.resources);
+    const backup = await createLibraryBackup(river.book);
+    const file = new File([backup.bytes], backup.name);
+    const identical = await reviewLibraryBackup(file);
+    expect(identical.books[0].sourceWarning).toBeUndefined();
+
+    await removeBook(river.book);
+    await saveImportedBook(ocean.book, ocean.resources);
+    const review = await reviewLibraryBackup(file);
+    expect(review.books[0]).toEqual({ ...identical.books[0], sourceWarning: "different" });
+    expect(JSON.stringify(review.books)).not.toMatch(/River|Ocean|chapter.xhtml/);
+    expect(await db.books.get(id)).toEqual(ocean.book);
+    expect(await review.confirm()).toBe(1);
+    expect(await db.books.get(id)).toMatchObject({ id, title, size, restoreRevision: expect.any(String) });
+  });
+
+  it("rejects a stale comparison if only the local EPUB changed", async () => {
+    const { book, resources } = await importForStorage(makeEpub());
+    await saveImportedBook(book, resources);
+    const backup = await createLibraryBackup();
+    const review = await reviewLibraryBackup(new File([backup.bytes], backup.name));
+    expect(review.books[0].sourceWarning).toBeUndefined();
+    const key: [string, string] = [book.id, "__source__.epub"];
+    await db.resources.update(key, { blob: new NodeBlob(["A later copy"]) as unknown as Blob });
+    await expect(review.confirm()).rejects.toThrow(/library changed/i);
+    expect(await (await db.resources.get(key))?.blob.text()).toBe("A later copy");
+  });
+
+  it("warns when the local EPUB cannot be read and still allows recovery", async () => {
+    const { book, resources } = await importForStorage(makeEpub());
+    await saveImportedBook(book, resources);
+    const backup = await createLibraryBackup();
+    const file = new File([backup.bytes], backup.name);
+    {
+      using read = vi.spyOn(NodeBlob.prototype, "slice").mockImplementation(() => { throw new Error("private error"); });
+      const review = await reviewLibraryBackup(file);
+      expect(read).toHaveBeenCalled();
+      expect(review.books[0].sourceWarning).toBe("unknown");
+      expect(JSON.stringify(review.books)).not.toContain("private error");
+    }
+    await db.resources.delete([book.id, "__source__.epub"]);
+    const review = await reviewLibraryBackup(file);
+    expect(review.books[0].sourceWarning).toBe("unknown");
+    expect(await review.confirm()).toBe(1);
+    expect(await db.resources.get([book.id, "__source__.epub"])).toBeDefined();
   });
 
   it.each(["Ocean", "River"])("protects a same-millisecond reimport of %s from an old River reader", async text => {

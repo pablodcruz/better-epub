@@ -20,13 +20,14 @@ function zipDirectory(buffer: ArrayBuffer, damaged: () => Error) {
   return {
     // Keep signature-like bytes in the comment out of fflate's footer search.
     bytes: new Uint8Array(buffer, 0, end + 22),
-    nextCrc(compressedSize?: number) {
+    nextEntry(compressedSize?: number) {
       if (offset + 46 > limit || view.getUint32(offset, true) !== 0x02014b50) throw damaged();
+      let data: number | undefined;
       // DEFLATE can finish successfully even if its declared input overlaps the directory.
       if (compressedSize !== undefined) {
         const local = view.getUint32(offset + 42, true);
         if (local + 30 > start) throw damaged();
-        const data = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+        data = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
         if (data + compressedSize > start) throw damaged();
       }
       const crc = view.getUint32(offset + 16, true);
@@ -35,16 +36,18 @@ function zipDirectory(buffer: ArrayBuffer, damaged: () => Error) {
       const comment = view.getUint16(offset + 32, true);
       offset += 46 + name + extra + comment;
       if (offset > limit) throw damaged();
-      return crc;
+      return { crc, data };
     },
   };
 }
 
 // The caller checks limits and duplicates before inflation, including any
 // files it skips. Verify only the selected contents (e.g. backup.json on review).
-export function unzipChecked(buffer: ArrayBuffer, { damaged, filter }: {
+export function unzipChecked(buffer: ArrayBuffer, { damaged, filter, onSkippedStored }: {
   damaged: () => Error;
   filter: UnzipFileFilter;
+  // A bounded view for comparison only. Skipped entries have not passed CRC validation.
+  onSkippedStored?: (name: string, bytes: Uint8Array) => void;
 }) {
   const directory = zipDirectory(buffer, damaged);
   const entries = new Map<string, { crc: number; size: number }>();
@@ -54,8 +57,10 @@ export function unzipChecked(buffer: ArrayBuffer, { damaged, filter }: {
       filter: (entry) => {
         const selected = filter(entry);
         if (entry.compression === 0 && entry.size !== entry.originalSize) throw damaged();
-        const crc = directory.nextCrc(selected ? entry.size : undefined);
+        const preview = !selected && entry.compression === 0 && onSkippedStored;
+        const { crc, data } = directory.nextEntry(selected || preview ? entry.size : undefined);
         if (selected) entries.set(entry.name, { crc, size: entry.originalSize });
+        if (preview && data !== undefined) preview(entry.name, new Uint8Array(buffer, data, entry.size));
         return selected;
       },
     });
