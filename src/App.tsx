@@ -647,6 +647,9 @@ function LibraryView({
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [librarySort, setLibrarySort] = useState<LibrarySort>("recent");
   const discovery = useRef<HTMLDialogElement>(null);
+  const discoverButton = useRef<HTMLButtonElement>(null);
+  const discoveryOpener = useRef<HTMLButtonElement>(null);
+  const closeDiscoveryButton = useRef<HTMLButtonElement>(null);
   const [failedDownload, setFailedDownload] = useState<CatalogBook>();
   const [catalogImporting, setCatalogImporting] = useState("");
   const [catalogMessage, setCatalogMessage] = useState("");
@@ -685,7 +688,18 @@ function LibraryView({
   );
   const featured = latest("reading") ?? latest("unread") ?? latest("finished");
   const readingAction = inProgress ? "Resume reading" : finished === books.length ? "Reopen book" : "Start reading";
-  const showDiscover = (id?: string) => {
+
+  useLayoutEffect(() => {
+    const dialog = discovery.current;
+    if (!dialog?.open || catalogImporting || !catalogMessage) return;
+    // Disabling the import button can drop focus. Leave a reader who moved to Details there.
+    if (document.activeElement === document.body || document.activeElement === dialog) {
+      closeDiscoveryButton.current?.focus();
+    }
+  }, [catalogImporting, catalogMessage]);
+
+  const showDiscover = (opener: HTMLButtonElement, id?: string) => {
+    discoveryOpener.current = opener;
     setCatalogMessage("");
     setFailedDownload(undefined);
     const dialog = discovery.current!;
@@ -725,7 +739,7 @@ function LibraryView({
       <header className="library-header">
         <Brand />
         <div className="library-actions">
-          <button className="secondary-button" type="button" onClick={() => showDiscover()}>
+          <button ref={discoverButton} className="secondary-button" type="button" onClick={event => showDiscover(event.currentTarget)}>
             <Icon name="compass" /> Discover
           </button>
           {canInstall && (
@@ -817,11 +831,11 @@ function LibraryView({
           <section aria-label="Starter shelf">
             <div className="shelf-heading">
               <h2>Discover a classic</h2>
-              <button className="text-button" type="button" onClick={() => showDiscover()}>Browse all <Icon name="arrow" /></button>
+              <button className="text-button" type="button" onClick={event => showDiscover(event.currentTarget)}>Browse all <Icon name="arrow" /></button>
             </div>
             <div className="classic-shelf">
               {FREE_BOOKS.map((item, index) => (
-                <button type="button" key={item.id} onClick={() => showDiscover(item.id)} aria-label={`Discover ${item.title}`}>
+                <button type="button" key={item.id} onClick={event => showDiscover(event.currentTarget, item.id)} aria-label={`Discover ${item.title}`}>
                   <ClassicArt index={index} />
                   <strong title={item.title}>{item.title}</strong><span>{item.author}</span>
                 </button>
@@ -868,6 +882,13 @@ function LibraryView({
       </main>
       <dialog className="discovery-dialog" ref={discovery} aria-labelledby="discovery-title"
         onCancel={event => { if (catalogImporting) event.preventDefault(); }}
+        onClose={event => {
+          // Native focus restoration runs before this queued event. The first import removes the starter shelf.
+          const dialog = event.currentTarget;
+          if (dialog.open || (document.activeElement !== document.body && !dialog.contains(document.activeElement))) return;
+          const opener = discoveryOpener.current;
+          (opener?.isConnected ? opener : discoverButton.current)?.focus();
+        }}
         onClick={event => {
           if (event.target === event.currentTarget && !catalogImporting) discovery.current?.close();
         }}>
@@ -877,7 +898,7 @@ function LibraryView({
               <p className="eyebrow"><Icon name="compass" />Public domain</p>
               <h2 id="discovery-title">Discover a classic</h2>
             </div>
-            <button className="icon-button" type="button" disabled={!!catalogImporting} onClick={() => discovery.current?.close()} aria-label="Close discovery"><Icon name="close" /></button>
+            <button ref={closeDiscoveryButton} className="icon-button" type="button" disabled={!!catalogImporting} onClick={() => discovery.current?.close()} aria-label="Close discovery"><Icon name="close" /></button>
           </div>
           <div className="discovery-grid">
             {FREE_BOOKS.map((item, index) => (

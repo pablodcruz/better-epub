@@ -3293,6 +3293,85 @@ it("keeps the most recent unfinished read in the banner regardless of shelf filt
   expect(reader()).toHaveTextContent("First");
 });
 
+async function startDiscoveryImport(from: string) {
+  mockDialogs();
+  await storage.db.books.clear();
+  await act(refresh);
+  const header = document.querySelector<HTMLButtonElement>(".library-actions button")!;
+  const opener = from === "Discover" ? header : from === "Browse all"
+    ? document.querySelector<HTMLButtonElement>('[aria-label="Starter shelf"] .text-button')!
+    : button("Discover Dracula")!;
+  opener.focus();
+  await act(async () => opener.click());
+  const dialog = document.querySelector<HTMLDialogElement>(".discovery-dialog")!;
+  const action = button("Import free EPUB — Dracula")!;
+  if (from === "Discover Dracula") expect(action).toHaveFocus();
+  else action.focus();
+
+  let finish!: (ok: boolean) => void;
+  vi.stubGlobal("fetch", () => new Promise(resolve => {
+    finish = ok => resolve({ ok, blob: async () => new NodeBlob(["PK\x03\x04"]) });
+  }));
+  await act(async () => {
+    action.click();
+    action.blur(); // jsdom does not blur a button when it becomes disabled.
+  });
+  expect(action).toBeDisabled();
+  expect(document.body).toHaveFocus();
+  return { dialog, opener, header, finish, close: button("Close discovery")! };
+}
+
+it.each(["Discover Dracula", "Browse all"])("recovers focus after importing from %s removes the starter shelf", async from => {
+  const { dialog, opener, header, finish, close } = await startDiscoveryImport(from);
+  vi.spyOn(epub, "importEpub").mockResolvedValue({
+    book: { ...book, title: "Dracula" }, resources: [], generatedIdentifier: false,
+  });
+  const history = vi.spyOn(reading, "getWeeklyReadingMinutes");
+  await act(async () => {
+    finish(true);
+    await vi.waitFor(() => expect(history).toHaveBeenCalled());
+    await history.mock.results[0].value;
+  });
+  expect(dialog).toHaveTextContent("imported locally");
+  expect(opener).not.toBeInTheDocument();
+  expect(close).toHaveFocus();
+
+  // Simulate Escape's default action or a backdrop click, then the browser's queued close event.
+  if (from === "Discover Dracula") {
+    expect(dialog.dispatchEvent(new Event("cancel", { cancelable: true }))).toBe(true);
+    dialog.close();
+  } else dialog.click();
+  expect(dialog.open).toBe(false);
+  close.blur();
+  dialog.dispatchEvent(new Event("close"));
+  expect(header).toHaveFocus();
+});
+
+it.each(["Discover Dracula", "Discover"])("keeps a usable focus target after a failed download from %s", async from => {
+  const { dialog, opener, finish, close } = await startDiscoveryImport(from);
+  const details = dialog.querySelector<HTMLAnchorElement>('a[aria-label="Details for Dracula"]')!;
+  if (from === "Discover") details.focus();
+  await act(async () => finish(false));
+  expect(dialog.querySelector(".catalog-warning")).toBeVisible();
+  expect(from === "Discover" ? details : close).toHaveFocus();
+  close.click();
+  expect(dialog.open).toBe(false);
+  dialog.dispatchEvent(new Event("close"));
+  expect(opener).toHaveFocus();
+});
+
+it("ignores a queued close event after reopening Discover", async () => {
+  mockDialogs();
+  await storage.db.books.clear();
+  await act(refresh);
+  const dialog = document.querySelector<HTMLDialogElement>(".discovery-dialog")!;
+  await act(async () => button("Discover Dracula")!.click());
+  button("Close discovery")!.click();
+  await act(async () => button("Discover Frankenstein")!.click());
+  dialog.dispatchEvent(new Event("close"));
+  expect(button("Import free EPUB — Frankenstein")).toHaveFocus();
+});
+
 it("keeps a web response out of the EPUB importer and offers the correct book page", async () => {
   mockDialogs();
   const importer = vi.spyOn(epub, "importEpub");
