@@ -234,8 +234,27 @@ function notebookChanges(local: AnnotationRecord[], incoming: AnnotationRecord[]
   return changed || removed ? { changed, removed } : undefined;
 }
 
+function sessionChanges(localCount: number, incoming: ReadingSessionRecord[], owners: (ReadingSessionRecord | undefined)[]) {
+  let changed = 0;
+  let removed = localCount;
+  // bulkGet follows the incoming ID order. IDs are unique and ownership
+  // has been checked, so each match preserves one local session ID.
+  for (const [index, saved] of incoming.entries()) {
+    const local = owners[index];
+    if (!local) continue;
+    removed--;
+    if (local.startedAt !== saved.startedAt || local.endedAt !== saved.endedAt
+      || local.startProgress !== saved.startProgress || local.endProgress !== saved.endProgress
+      || local.activeMs !== saved.activeMs || JSON.stringify(local.activeSpans) !== JSON.stringify(saved.activeSpans)) {
+      changed++;
+    }
+  }
+  return changed || removed ? { changed, removed } : undefined;
+}
+
 async function inspectBook(state: BackupBookState, phase: "review" | "confirm") {
   const id = state.book.id;
+  const incomingSessions = state.sessions ?? [];
   // Annotation and session IDs are global primary keys. A restore may only
   // replace them on the same book, even if another affected book owns them.
   const [book, annotations, sessions, preferences, noteOwners, sessionOwners] = await Promise.all([
@@ -244,7 +263,7 @@ async function inspectBook(state: BackupBookState, phase: "review" | "confirm") 
     db.sessions.where("bookId").equals(id).toArray(),
     db.preferences.get(id),
     db.annotations.bulkGet(state.annotations.map(row => row.id)),
-    db.sessions.bulkGet((state.sessions ?? []).map(row => row.id)),
+    db.sessions.bulkGet(incomingSessions.map(row => row.id)),
   ]);
   if (noteOwners.some(row => row && row.bookId !== id) || sessionOwners.some(row => row && row.bookId !== id)) {
     throw new Error("A backup annotation or reading session belongs to another local book.");
@@ -257,6 +276,7 @@ async function inspectBook(state: BackupBookState, phase: "review" | "confirm") 
   const bytes = new TextEncoder().encode(JSON.stringify([book, annotations, sessions, preferences]));
   const digest = await Dexie.waitFor(crypto.subtle.digest("SHA-256", bytes));
   const changes = phase === "review" && annotations.length > 0 && notebookChanges(annotations, state.annotations);
+  const history = phase === "review" && sessions.length > 0 && sessionChanges(sessions.length, incomingSessions, sessionOwners);
   return {
     fingerprint: new Uint8Array(digest).join(","),
     summary: {
@@ -264,6 +284,7 @@ async function inspectBook(state: BackupBookState, phase: "review" | "confirm") 
       local: book ? describeCopy({ book, annotations, sessions }) : undefined,
       incoming: describeCopy(state),
       ...(changes && { notebookChanges: changes }),
+      ...(history && { sessionChanges: history }),
     },
   };
 }

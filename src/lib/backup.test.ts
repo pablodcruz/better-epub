@@ -725,6 +725,41 @@ describe("library backup", () => {
     expect((await preview()).books[0].notebookChanges).toEqual({ changed: 1, removed: 0 });
   });
 
+  it("warns when a backup rolls the same reading session back from 42 minutes to two", async () => {
+    const { archive, states } = await pair();
+    const minute = 60_000;
+    const snapshot = (minutes: number) => ({
+      id: "local-session", bookId: "first", startedAt: 1, endedAt: 1 + minutes * minute,
+      activeMs: minutes * minute, activeSpans: [[1, 1 + minutes * minute]] as [number, number][],
+      startProgress: 0.5, endProgress: 0.5,
+    });
+    await db.sessions.put(snapshot(42));
+    const review = await reviewLibraryBackup(archive(false, [{ ...states[0], sessions: [snapshot(2)] }]));
+    const [copy] = review.books;
+    expect(copy.local?.sessions).toBe(copy.incoming.sessions);
+    expect(copy.sessionChanges).toEqual({ changed: 1, removed: 0 });
+    expect(JSON.stringify(copy)).not.toContain("local-session");
+    expect(await db.sessions.get("local-session")).toEqual(snapshot(42));
+    await db.sessions.put(snapshot(43));
+    await expect(review.confirm()).rejects.toThrow(/library changed/i);
+    expect(await db.sessions.get("local-session")).toEqual(snapshot(43));
+  });
+
+  it("compares session spans and progress by ID, ignoring row order and additions", async () => {
+    const { archive, states } = await pair();
+    const legacy = (await db.sessions.get("local-session"))!;
+    const visible = { ...legacy, id: "visible", endedAt: 100, activeMs: 10, activeSpans: [[1, 11]] as [number, number][] };
+    const extra = { ...legacy, id: "new" };
+    await db.sessions.add(visible);
+    const preview = async (sessions: typeof legacy[]) =>
+      (await reviewLibraryBackup(archive(false, [{ ...states[0], sessions }]))).books[0].sessionChanges;
+    expect(await preview([visible, extra, legacy])).toBeUndefined();
+    expect(await preview([{ ...visible, activeSpans: [[2, 12]] }, extra])).toEqual({ changed: 1, removed: 1 });
+    expect(await preview([{ ...legacy, startProgress: 0.1 }, { ...visible, endProgress: 1 }]))
+      .toEqual({ changed: 2, removed: 0 });
+    expect(await preview([visible, { ...legacy, activeMs: 0 }])).toEqual({ changed: 1, removed: 0 });
+  });
+
   it("reviews additions and replacements without writing, then restores only those books", async () => {
     const { archive, states, note, expectLocalIntact } = await pair();
     const unrelated = { ...states[0].book, id: "another", title: "Unrelated Book" };
@@ -739,6 +774,7 @@ describe("library backup", () => {
         local: { title: "Backup Book", progress: 0.73, annotations: 1, notes: 1, sessions: 1 },
         sourceWarning: "unknown",
         notebookChanges: { changed: 0, removed: 1 },
+        sessionChanges: { changed: 0, removed: 1 },
         incoming: { title: "Backup Book", progress: 0.11, annotations: 0, notes: 0, sessions: 0 },
       },
       {

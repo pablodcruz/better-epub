@@ -398,6 +398,25 @@ it("describes local EPUB and notebook warnings together and shows them separatel
   expect(confirm).not.toHaveBeenCalled();
 });
 
+it("shows session losses alongside EPUB and notebook warnings only for books being replaced", async () => {
+  const affected = {
+    ...matchingBook, sourceWarning: "different" as const, notebookChanges: { changed: 1, removed: 0 },
+    sessionChanges: { changed: 1, removed: 2 },
+  };
+  const confirm = vi.fn(async () => 1);
+  await withBackup({ books: [affected, missingBook], confirm }, async dialog => {
+    const [replace, add] = dialog.querySelectorAll("li");
+    expect(dialog).toHaveAccessibleDescription(/Check the EPUB, notebook, and reading history warnings/);
+    expect(replace).toHaveTextContent("Restoring will change 1 local reading session and remove 2 others.");
+    expect(add).not.toHaveTextContent(/Restoring will/);
+    await act(async () => dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(dialog).not.toHaveAccessibleDescription(/warnings/);
+    expect(dialog.querySelectorAll(".restore-warning")).toHaveLength(0);
+    await clickConfirm(dialog);
+  });
+  expect(confirm).toHaveBeenCalledExactlyOnceWith("missing");
+});
+
 it("offers a reversible keep choice on mixed backups and reports only the books added", async () => {
   const confirm = vi.fn(async () => 1);
   await withBackup({ books: [matchingBook, missingBook], confirm }, async dialog => {

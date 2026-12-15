@@ -403,8 +403,10 @@ function CopyDetails({ copy }: { copy: RestoreReview["books"][number]["incoming"
   );
 }
 
-function NotebookWarning({ changed, removed }: { changed: number; removed: number }) {
-  const entries = (count: number) => `${count} local notebook ${count === 1 ? "entry" : "entries"}`;
+function RestoreWarning({ kind, changed, removed }: { kind: "notebook" | "history"; changed: number; removed: number }) {
+  const entries = (count: number) => kind === "notebook"
+    ? `${count} local notebook ${count === 1 ? "entry" : "entries"}`
+    : `${count} local reading ${count === 1 ? "session" : "sessions"}`;
   const action = changed ? `change ${entries(changed)}` : `remove ${entries(removed)}`;
   const extra = changed && removed ? ` and remove ${removed} ${removed === 1 ? "other" : "others"}` : "";
   return <strong className="restore-warning">Restoring will {action}{extra}.</strong>;
@@ -421,10 +423,11 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
   const [keepExisting, setKeepExisting] = useState(false);
   const matches = review.books.filter(book => book.local).length;
   const additions = review.books.length - matches;
-  const warnings = [
+  const warnings = new Intl.ListFormat("en").format([
     review.books.some(book => book.local && book.sourceWarning) && "EPUB",
     review.books.some(book => book.notebookChanges) && "notebook",
-  ].filter(Boolean).join(" and ");
+    review.books.some(book => book.sessionChanges) && "reading history",
+  ].filter(label => label !== false));
   useLayoutEffect(() => {
     const node = dialog.current!;
     node.showModal();
@@ -461,7 +464,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
           {!keepExisting && warnings && <strong> Check the {warnings} warnings below before restoring.</strong>}
         </p>
         <ul>
-          {review.books.map(({ id, local, incoming, sourceWarning, notebookChanges }) => (
+          {review.books.map(({ id, local, incoming, sourceWarning, notebookChanges, sessionChanges }) => (
             <li key={id}>
               <strong>{local ? keepExisting ? "Keep" : "Replace" : "Add"} “<bdi>{local?.title ?? incoming.title}</bdi>”</strong>
               {local && !keepExisting && sourceWarning && (
@@ -471,7 +474,8 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
                     : "The EPUB files could not be compared. Restoring will replace your local EPUB."}
                 </strong>
               )}
-              {!keepExisting && notebookChanges && <NotebookWarning {...notebookChanges} />}
+              {!keepExisting && notebookChanges && <RestoreWarning kind="notebook" {...notebookChanges} />}
+              {!keepExisting && sessionChanges && <RestoreWarning kind="history" {...sessionChanges} />}
               {local && <div>On this device · <CopyDetails copy={local} /></div>}
               <div>Backup{local && local.title !== incoming.title && <> “<bdi>{incoming.title}</bdi>”</>} · <CopyDetails copy={incoming} /></div>
             </li>
