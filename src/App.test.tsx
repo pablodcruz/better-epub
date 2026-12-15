@@ -1159,7 +1159,7 @@ it("keeps a pending save once when a restore wins the write lock", async () => {
 function mockReaderNavigator() {
   vi.stubGlobal("navigator", { serviceWorker: { ready: Promise.resolve(), controller: {} } });
   return vi.spyOn(readium, "EpubNavigator").mockImplementation(function () {
-    return { load: async () => {}, applyDecorations: () => {}, goForward: () => {}, destroy: () => {} } as unknown as readium.EpubNavigator;
+    return { load: async () => {}, applyDecorations: () => {}, goForward: vi.fn(), goBackward: vi.fn(), destroy: () => {} } as unknown as readium.EpubNavigator;
   });
 }
 
@@ -1171,8 +1171,46 @@ async function openRestoredReader(progress: number, lastLocator?: BookRecord["la
   await openFirst();
   await act(settleReader);
   const [, , listeners, , initial] = navigator.mock.calls[0];
-  return { listeners, initial, readingOrder };
+  return { listeners, initial, readingOrder, navigator: navigator.mock.results[0].value };
 }
+
+it.each(["frame", "stage"])("only turns pages for a single uninterrupted swipe in the %s", async surface => {
+  const { listeners, navigator } = await openRestoredReader(0.75);
+  let target: Element = document.querySelector(".reader-stage")!;
+  if (surface === "frame") {
+    const frame = document.querySelector(".readium-container")!.appendChild(document.createElement("iframe"));
+    listeners.frameLoaded(frame.contentWindow!);
+    target = frame.contentDocument!.body;
+  }
+  const send = (type: string, pointerId: number, clientX: number) => {
+    target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: "touch", pointerId, isPrimary: pointerId === 1, clientX }));
+  };
+  // Neither finger crossed the swipe threshold. Pairing the second start
+  // with the first release would incorrectly measure a 109 px swipe.
+  send("pointerdown", 1, 123);
+  send("pointerdown", 2, 267);
+  send("pointerup", 1, 158);
+  send("pointerup", 2, 212);
+  // Reverse the release order, even if one finger travelled a whole page.
+  send("pointerdown", 1, 123);
+  send("pointerdown", 2, 267);
+  send("pointerup", 2, 190);
+  send("pointerup", 1, 220);
+  send("pointerdown", 1, 123);
+  send("pointercancel", 1, 123);
+  send("pointerup", 1, 267);
+  send("pointerdown", 1, 123);
+  send("pointerup", 2, 267);
+  expect(navigator.goForward).not.toHaveBeenCalled();
+  expect(navigator.goBackward).not.toHaveBeenCalled();
+
+  send("pointerdown", 1, 267);
+  send("pointerup", 1, 123);
+  send("pointerdown", 1, 123);
+  send("pointerup", 1, 267);
+  expect(navigator.goForward).toHaveBeenCalledOnce();
+  expect(navigator.goBackward).toHaveBeenCalledOnce();
+});
 
 it.each([
   { progress: 0, chapter: 1, part: 0 },

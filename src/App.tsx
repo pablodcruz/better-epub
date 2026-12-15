@@ -828,6 +828,8 @@ function ReaderView(props: ReaderViewProps) {
   return <ReaderSession key={bookCopyKey(props.book)} {...props} panel={panel} setPanel={setPanel} />;
 }
 
+type SwipePointer = Pick<PointerEvent, "pointerId" | "isPrimary" | "clientX" | "clientY">;
+
 function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPanel }: ReaderViewProps & {
   panel: ReaderPanel;
   setPanel: (panel: ReaderPanel) => void;
@@ -842,11 +844,12 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     const stage = navigatorContainer.current?.parentElement;
     if (stage) navigationSize.current = { width: stage.clientWidth, height: stage.clientHeight };
   };
-  const pointerStart = useRef<{ x: number; y: number } | null>(null);
+  const pointerStart = useRef<{ id: number; x: number; y: number } | null>(null);
+  const cancelSwipe = () => { pointerStart.current = null; };
   const readerInputHandlers = useRef<{
     keyDown: (event: KeyboardEvent) => void;
-    pointerDown: (event: Pick<PointerEvent, "clientX" | "clientY">) => void;
-    pointerUp: (event: Pick<PointerEvent, "clientX" | "clientY">) => void;
+    pointerDown: (event: SwipePointer) => void;
+    pointerUp: (event: SwipePointer) => void;
     linkClick: (anchor: HTMLAnchorElement, currentPath: string) => boolean;
   }>({
     keyDown: () => undefined,
@@ -1004,12 +1007,15 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
             // Readium handles native scrolling, touch swipes and links inside the
             // frame without going through our page or chapter controls.
             document.addEventListener("wheel", markNavigation, { passive: true });
-            document.addEventListener("touchmove", markNavigation, { passive: true });
+            document.addEventListener("touchmove", (event) => {
+              if (event.touches.length === 1) markNavigation();
+            }, { passive: true });
             document.addEventListener("keydown", (event) => {
               if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) markNavigation();
               readerInputHandlers.current.keyDown(event);
             }, true);
             document.addEventListener("pointerdown", (event) => readerInputHandlers.current.pointerDown(event), true);
+            document.addEventListener("pointercancel", cancelSwipe, true);
             document.addEventListener("pointerup", (event) => {
               if ((event.target as Element).closest?.("a[href]")) markNavigation();
               readerInputHandlers.current.pointerUp(event);
@@ -1516,13 +1522,16 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     if (direction === "forward") navigatorRef.current.goForward(!preferences?.reduceMotion, () => undefined);
     else navigatorRef.current.goBackward(!preferences?.reduceMotion, () => undefined);
   };
-  const handlePointerDown = (event: Pick<PointerEvent, "clientX" | "clientY">) => {
-    pointerStart.current = { x: event.clientX, y: event.clientY };
-  };
-  const handlePointerUp = (event: Pick<PointerEvent, "clientX" | "clientY">) => {
+  const handlePointerDown = (event: SwipePointer) => {
+    // A second contact cancels the swipe, regardless of which finger lifts first.
     const start = pointerStart.current;
-    pointerStart.current = null;
-    if (!start) return;
+    if (!event.isPrimary || (start && start.id !== event.pointerId)) return cancelSwipe();
+    pointerStart.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+  };
+  const handlePointerUp = (event: SwipePointer) => {
+    const start = pointerStart.current;
+    cancelSwipe();
+    if (!start || start.id !== event.pointerId) return;
     const turn = pageTurnForSwipe(event.clientX - start.x, event.clientY - start.y, rightToLeft);
     if (turn) turnPage(turn);
   };
@@ -1565,6 +1574,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         <main
           className="reader-stage"
           onPointerDown={handlePointerDown}
+          onPointerCancel={cancelSwipe}
           onPointerUp={handlePointerUp}
           onPointerMove={(event) => preferences?.readingRuler && setRulerY(event.clientY - event.currentTarget.getBoundingClientRect().top)}
         >
