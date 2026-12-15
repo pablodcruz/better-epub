@@ -1151,16 +1151,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
         const publication = createPublication(book);
         publicationRef.current = publication;
         const positions = createPositions(book);
-        // A restored percentage is only a starting estimate. Keep it out
-        // of storage until the reader deliberately changes pages.
-        let saved = book.lastLocator && Locator.deserialize(book.lastLocator);
-        // Readium cannot open a saved chapter absent from the rebuilt EPUB.
-        if (book.restoreRevision && saved && publication.readingOrder.findIndexWithHref(saved.href) < 0) {
-          saved = undefined;
-        }
-        const initialPosition = saved
-          ?? (book.restoreRevision && book.progress > 0 ? locatorAtProgress(book, book.progress) : undefined)
-          ?? positions[0];
+        const initialPosition = openingLocator(book, publication) ?? positions[0];
         const wiredDocuments = new WeakSet<Document>();
         const bookBase = virtualBookBase(book.id);
         const resources = new Set([...book.manifest.readingOrder, ...book.manifest.resources].map(item => item.href));
@@ -2556,6 +2547,26 @@ async function ensureServiceWorkerControl() {
       resolve();
     }, { once: true });
   });
+}
+
+function openingLocator(book: BookRecord, publication: Publication) {
+  const saved = Locator.deserialize(book.lastLocator);
+  if (!book.restoreRevision) return saved;
+
+  // Readium cannot open a saved chapter absent from the rebuilt EPUB.
+  const index = saved ? publication.readingOrder.findIndexWithHref(saved.href) : -1;
+  if (!saved || index < 0) return book.progress > 0 ? locatorAtProgress(book, book.progress) : undefined;
+
+  // A chapter number alone cannot position Readium within a chapter.
+  // Only fill that gap when both totals and the rebuilt chapter agree.
+  const { position, progression, totalProgression, fragments, otherLocations } = saved.locations;
+  if (progression !== undefined || saved.text?.highlight || fragments.length || otherLocations?.size
+    || totalProgression !== book.progress || (position !== undefined && position !== index + 1)) return saved;
+
+  const estimate = locatorAtProgress(book, book.progress);
+  if (estimate?.locations.position !== index + 1) return saved;
+  // Keep the estimate out of storage until a deliberate page turn.
+  return saved.copyWithLocations({ position: index + 1, progression: estimate.locations.progression });
 }
 
 function locatorAtProgress(book: BookRecord, progress: number) {

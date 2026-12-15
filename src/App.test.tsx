@@ -2420,7 +2420,39 @@ it("prefers a restored chapter with a fragment over conflicting progress", async
   expect(initial?.locations.progression).toBe(0.25);
 });
 
-it.each([undefined, missingChapter])("saves the first deliberate turn after opening from a restored percentage with locator %j", async lastLocator => {
+const partialChapter = {
+  href: "two.xhtml", type: "application/xhtml+xml", title: "The crossing",
+  locations: { position: 2, totalProgression: 0.75 },
+};
+
+it("estimates the missing part of a restored chapter without saving the estimate on reflow or close", async () => {
+  const { listeners, initial } = await openRestoredReader(0.75, partialChapter);
+  expect(initial).toMatchObject({ ...partialChapter, locations: { ...partialChapter.locations, progression: 0.5 } });
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent("75%");
+
+  await act(async () => listeners.positionChanged(initial!.copyWithLocations({ progression: 0.48 })));
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  const saved = await storage.db.books.get(book.id);
+  expect(saved?.progress).toBe(0.75);
+  expect(saved?.lastLocator).toEqual(partialChapter);
+});
+
+it.each([
+  { ...partialChapter, locations: { ...partialChapter.locations, progression: 0 } },
+  { ...partialChapter, locations: { ...partialChapter.locations, progression: 0.2 } },
+  { ...partialChapter, href: "two.xhtml#heading" },
+  { ...partialChapter, text: { highlight: "The ferry arrived" } },
+  { ...partialChapter, locations: { ...partialChapter.locations, cssSelector: "#ferry" } },
+  { ...partialChapter, href: "one.xhtml", locations: { position: 1, totalProgression: 0.75 } },
+  { ...partialChapter, locations: { position: 1, totalProgression: 0.75 } },
+  { ...partialChapter, locations: { position: 2, totalProgression: 0.6 } },
+])("keeps the restored locator when a precise destination or conflicting totals rule out an estimate %j", async locator => {
+  const { initial } = await openRestoredReader(0.75, locator);
+  expect(initial).toEqual(Locator.deserialize(locator));
+});
+
+it.each([undefined, missingChapter, partialChapter])("saves the first deliberate turn after opening from a restored percentage with locator %j", async lastLocator => {
   const { listeners, initial } = await openRestoredReader(0.75, lastLocator);
   const next = initial!.copyWithLocations({ progression: 0.6 });
   await act(async () => {
