@@ -367,17 +367,22 @@ export default function App() {
   const openBook = useCallback(async (book: BookRecord) => {
     const bookId = book.id;
     const request = { bookId, opening: true };
+    // A shelf read started before opening can still be waiting on history.
+    ++refreshId.current;
     setLibrary((state) => ({ ...state, selection: request, message: "" }));
     try {
-      const found = await updateBook(book, { lastOpenedAt: Date.now() });
+      const opened = await updateBook(book, { lastOpenedAt: Date.now() });
       setLibrary((state) => {
         // A refresh may already have cancelled this open.
         if (state.selection !== request) return state;
-        if (!found) return { books: state.books, message: STALE_BOOK };
-        return { ...state, selection: { bookId, opening: false } };
+        if (!opened) return { books: state.books, message: STALE_BOOK };
+        // Resume from the copy checked under the write lock, even if the shelf
+        // missed a page turn. A restore that already replaced it still wins.
+        const books = state.books.map(row => row.id === bookId && bookCopyKey(row) === bookCopyKey(opened) ? opened : row);
+        return { ...state, books, selection: { bookId, opening: false } };
       });
       // The stale shelf may not have received a change notification yet.
-      if (!found) await refresh();
+      if (!opened) await refresh();
     } catch {
       setLibrary((state) => state.selection === request
         ? { books: state.books, message: "This book could not be opened. Try again." }
@@ -927,10 +932,13 @@ function cancelSpeech() {
   }
 }
 
-function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPanel }: ReaderViewProps & {
+function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel, setPanel }: ReaderViewProps & {
   panel: ReaderPanel;
   setPanel: (panel: ReaderPanel) => void;
 }) {
+  // The session starts before Readium loads preferences. Use the same page for
+  // both even if another window turns a page in between. Restores remount us.
+  const [book] = useState(opened);
   const navigatorContainer = useRef<HTMLDivElement>(null);
   const navigatorRef = useRef<EpubNavigator | null>(null);
   const publicationRef = useRef<Publication | null>(null);

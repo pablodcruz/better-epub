@@ -989,18 +989,33 @@ it("does not mark the replacement as opened from a stale card", async () => {
   expect(await storage.db.books.get(book.id)).toEqual(reimport);
 });
 
+async function holdOpen() {
+  let finish!: () => void;
+  vi.spyOn(storage, "updateBook").mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve(book);
+  }));
+  await act(async () => button("Open First")!.click());
+  return finish;
+}
+
+it("keeps a restore that arrives before the original open completes", async () => {
+  const finish = await holdOpen();
+  await storage.db.books.put(replacement);
+  await act(refresh);
+  await act(async () => finish());
+  expect(reader()).toHaveTextContent("Replacement");
+  expect(await storage.db.books.get(book.id)).toEqual(replacement);
+});
+
 it("cancels an in-flight open when the last book disappears", async () => {
   await storage.removeBook(other);
-  let finish!: (found: boolean) => void;
-  const opening = new Promise<boolean>((resolve) => { finish = resolve; });
-  vi.spyOn(storage, "updateBook").mockReturnValueOnce(opening);
-  await act(async () => button("Open First")!.click());
+  const finish = await holdOpen();
   await storage.removeBook(book);
   await act(refresh);
   expect(shelf()).toHaveTextContent("Bring your own books");
   await storage.db.books.put(replacement);
   await act(refresh);
-  await act(async () => finish(true));
+  await act(async () => finish());
   expect(button("Open Replacement")).toBeVisible();
 });
 
@@ -1325,6 +1340,78 @@ function mockReaderNavigator() {
     return { load: async () => {}, applyDecorations: () => {}, go: vi.fn(), goForward: vi.fn(), goBackward: vi.fn(), destroy: () => {} } as unknown as readium.EpubNavigator;
   });
 }
+
+it("opens a stale card at the page saved in another window and starts history there", async () => {
+  const navigator = mockReaderNavigator();
+  const readingOrder = ["one.xhtml", "two.xhtml"].map(href => ({ href, type: "application/xhtml+xml" }));
+  const unread = { ...book, manifest: { ...book.manifest, readingOrder }, progress: 0 };
+  await storage.db.books.put(unread);
+  await act(refresh);
+
+  // No notification reaches the shelf. The turn also predates a clock correction.
+  const page = Locator.deserialize({ ...readingOrder[1], locations: { position: 2, progression: 0.18, totalProgression: 0.5 } })!;
+  await storage.saveReadingPosition(unread, page, 0.59, undefined, "navigation", undefined, Number.MAX_SAFE_INTEGER);
+  const saved = await storage.db.books.get(book.id);
+  expect(button("Open First")).toHaveTextContent("Ready to read");
+
+  const now = Date.now() + 1_000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  await openFirst();
+  await act(settleReader);
+  const [, , listeners, , initial] = navigator.mock.calls[0];
+  expect(initial).toEqual(page);
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent("59%");
+  expect(await storage.db.books.get(book.id)).toEqual({ ...saved, lastOpenedAt: now });
+
+  clock.mockReturnValue(now + 6_000);
+  window.dispatchEvent(new Event("pagehide"));
+  await vi.waitFor(async () => {
+    expect(await storage.db.sessions.toArray()).toMatchObject([{ startProgress: 0.59, endProgress: 0.59 }]);
+  });
+  window.dispatchEvent(new Event("pageshow"));
+  const next = page.copyWithLocations({ progression: 0.4 });
+  await act(async () => {
+    button("Next page")!.click();
+    listeners.positionChanged(next);
+  });
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.sessions.toArray()).toMatchObject([{ startProgress: 0.59, endProgress: 0.7 }]);
+  expect(await storage.db.books.get(book.id)).toMatchObject({ lastLocator: next.serialize(), progress: 0.7 });
+});
+
+it("keeps the opening page through a delayed shelf read and another window's turn while Readium loads", async () => {
+  const navigator = mockReaderNavigator();
+  const chapter = { href: "one.xhtml", type: "application/xhtml+xml" };
+  const copy = { ...book, manifest: { ...book.manifest, readingOrder: [chapter] } };
+  await storage.db.books.put(copy);
+  await act(refresh);
+  const releaseRead = delayNextBookRead();
+  const history = vi.spyOn(reading, "getWeeklyReadingMinutes");
+  const pending = refresh();
+  const page = Locator.deserialize({ ...chapter, locations: { position: 1, progression: 0.3 } })!;
+  await storage.saveReadingPosition(copy, page, 0.3);
+
+  const preferences = await storage.getPreferences(book.id);
+  let releasePreferences!: () => void;
+  vi.spyOn(storage, "getPreferences").mockReturnValueOnce(new Promise(resolve => {
+    releasePreferences = () => resolve(preferences);
+  }));
+  await openFirst();
+  await act(async () => {
+    releaseRead();
+    await pending;
+    await storage.saveReadingPosition(copy, page.copyWithLocations({ progression: 0.8 }), 0.8);
+    await refresh();
+  });
+  expect(history).not.toHaveBeenCalled();
+  await act(async () => releasePreferences());
+  expect(navigator.mock.calls[0][4]).toEqual(page);
+  await act(refresh);
+  expect(navigator).toHaveBeenCalledOnce();
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent("30%");
+  expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.8 });
+});
 
 async function openRestoredReader(progress: number, lastLocator?: BookRecord["lastLocator"], chapters = ["one.xhtml", "two.xhtml"]) {
   const navigator = mockReaderNavigator();

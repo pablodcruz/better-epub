@@ -135,8 +135,14 @@ export async function removeBook(book: BookRecord) {
   return result;
 }
 
-export function updateBook(book: BookRecord, patch: Partial<Pick<BookRecord, "lastOpenedAt" | "lastLocator" | "progress">>) {
-  return saveReaderChange(book, "books", current => db.books.put({ ...current, ...patch }));
+export async function updateBook(book: BookRecord, patch: Partial<Pick<BookRecord, "lastOpenedAt" | "lastLocator" | "progress">>) {
+  const updated = await withCurrentBook(book, "books", async current => {
+    const next = { ...current, ...patch };
+    await db.books.put(next);
+    return next;
+  });
+  if (updated) notifyLibraryChange(book.id);
+  return updated;
 }
 
 export function toggleManualFinish(book: BookRecord) {
