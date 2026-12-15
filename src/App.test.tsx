@@ -2440,6 +2440,52 @@ it("reports a stale copy instead of a retryable bookmark failure", async () => {
   expect(await storage.db.annotations.count()).toBe(0);
 });
 
+it("owns a backward frame swipe once and saves the start of the chapter", async () => {
+  const { target, navigator, listeners, initial } = await openReaderSurface("frame");
+  const frame = target.ownerDocument;
+  expect(frame.documentElement.style.touchAction).toBe("pan-y pinch-zoom");
+  // The window snapper would retain the starting offset even after returning to zero.
+  const snap = vi.fn();
+  frame.defaultView!.addEventListener("touchstart", snap);
+  const pointer = { bubbles: true, pointerType: "touch", pointerId: 1, isPrimary: true };
+  target.dispatchEvent(new PointerEvent("pointerdown", { ...pointer, clientX: 65 }));
+  const touch = new Event("touchstart", { bubbles: true, cancelable: true });
+  target.dispatchEvent(touch);
+  expect(touch.defaultPrevented).toBe(false);
+  expect(snap).not.toHaveBeenCalled();
+  target.dispatchEvent(new PointerEvent("pointerup", { ...pointer, clientX: 320 }));
+  expect(navigator.goBackward).toHaveBeenCalledOnce();
+  expect(navigator.goForward).not.toHaveBeenCalled();
+
+  const start = initial!.copyWithLocations({ progression: 0 });
+  await act(async () => listeners.positionChanged(start));
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent("50%");
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.5, lastLocator: start.serialize() });
+});
+
+it("lets the same frame receive native scrolling after switching to Continuous", async () => {
+  const { target, navigator, listeners, initial } = await openReaderSurface("frame");
+  navigator.submitPreferences = vi.fn();
+  const touchStart = vi.fn();
+  target.ownerDocument.defaultView!.addEventListener("touchstart", touchStart);
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>(".reader-footer .flow-toggle")!.click();
+    await settleReader();
+  });
+  target.dispatchEvent(new Event("touchstart", { bubbles: true }));
+  expect(touchStart).toHaveBeenCalledOnce();
+  const move = Object.assign(new Event("touchmove", { bubbles: true, cancelable: true }), { touches: [{}] });
+  target.dispatchEvent(move);
+  expect(move.defaultPrevented).toBe(false);
+  const next = initial!.copyWithLocations({ progression: 0.6 });
+  await act(async () => listeners.positionChanged(next));
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.8, lastLocator: next.serialize() });
+});
+
 it.each(["frame", "stage"])("only turns pages for a single uninterrupted swipe in the %s", async surface => {
   const { target, navigator } = await openReaderSurface(surface);
   const send = (type: string, pointerId: number, clientX: number) => {

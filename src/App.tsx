@@ -1098,10 +1098,12 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   const pointerStart = useRef<{ id: number; x: number; y: number } | null>(null);
   const cancelSwipe = () => { pointerStart.current = null; };
   const readerInputHandlers = useRef<{
+    paginated: boolean;
     keyDown: (event: KeyboardEvent) => void;
     pointerDown: (event: SwipePointer) => void;
     pointerUp: (event: SwipePointer) => void;
   }>({
+    paginated: false,
     keyDown: () => undefined,
     pointerDown: () => undefined,
     pointerUp: () => undefined,
@@ -1316,11 +1318,17 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
               repairChapterImages(document, book.id, chapter, first,
                 () => !disposed && frame.isConnected && frame.contentDocument === document);
             }
-            // Readium handles native scrolling, touch swipes and links inside the
-            // frame without going through our page or chapter controls.
+            // Touch action doesn't cross an iframe boundary. Let our pointer
+            // handlers turn pages once, while keeping vertical scroll and zoom.
+            document.documentElement.style.touchAction = "pan-y pinch-zoom";
+            document.addEventListener("touchstart", (event) => {
+              // Readium's window snapper saves the starting offset and reuses
+              // it when scrollLeft reaches zero, reopening a page too far in.
+              if (readerInputHandlers.current.paginated) event.stopPropagation();
+            }, { passive: true });
             document.addEventListener("wheel", () => markNavigation("frame"), { passive: true });
             document.addEventListener("touchmove", (event) => {
-              if (event.touches.length === 1) markNavigation("frame");
+              if (!readerInputHandlers.current.paginated && event.touches.length === 1) markNavigation("frame");
             }, { passive: true });
             document.addEventListener("keydown", (event) => readerInputHandlers.current.keyDown(event), true);
             document.addEventListener("pointerdown", (event) => readerInputHandlers.current.pointerDown(event), true);
@@ -1910,6 +1918,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     const turn = pageTurnForSwipe(event.clientX - start.x, event.clientY - start.y, rightToLeft);
     if (turn) turnPage(turn);
   };
+  readerInputHandlers.current.paginated = preferences?.flow === "paginated";
   readerInputHandlers.current.pointerDown = handlePointerDown;
   readerInputHandlers.current.pointerUp = handlePointerUp;
 
