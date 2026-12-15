@@ -23,6 +23,7 @@ import {
   saveReaderChange,
   toggleManualFinish,
   updateBook,
+  withScreenReaderLayout,
 } from "./lib/db";
 import { importEpub } from "./lib/epub";
 import { startReadingSession } from "./lib/reading-session";
@@ -85,6 +86,8 @@ const FREE_BOOKS: CatalogBook[] = [
   { id: "sherlock", title: "The Adventures of Sherlock Holmes", author: "Arthur Conan Doyle", category: "Mystery", description: "Twelve cases showcase Holmes and Watson at their most observant and inventive.", fileName: "arthur-conan-doyle_the-adventures-of-sherlock-holmes.epub", downloadUrl: "https://standardebooks.org/ebooks/arthur-conan-doyle/the-adventures-of-sherlock-holmes/downloads/arthur-conan-doyle_the-adventures-of-sherlock-holmes.epub?source=download", pageUrl: "https://standardebooks.org/ebooks/arthur-conan-doyle/the-adventures-of-sherlock-holmes" },
   { id: "frankenstein", title: "Frankenstein", author: "Mary Shelley", category: "Science fiction", description: "An ambitious experiment gives life to a being its creator immediately rejects.", fileName: "mary-shelley_frankenstein.epub", downloadUrl: "https://standardebooks.org/ebooks/mary-shelley/frankenstein/downloads/mary-shelley_frankenstein.epub?source=download", pageUrl: "https://standardebooks.org/ebooks/mary-shelley/frankenstein" },
 ];
+
+const layoutHint = "Turn off Screen reader mode in Appearance to change columns or switch to pages.";
 
 export default function App() {
   const [{ books, selection, message }, setLibrary] = useState<LibraryState>({ books: [], message: "" });
@@ -1088,12 +1091,9 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
 
   const updatePreferences = async (patch: Partial<ReaderPreferencesRecord>) => {
     if (!preferences) return;
-    const changes = patch.screenReaderMode
-      ? { ...patch, flow: "scrolled" as const, columnCount: 1 as const }
-      : patch;
-    const next = { ...preferences, ...changes };
+    const next = withScreenReaderLayout({ ...preferences, ...patch });
     setPreferences(next);
-    const saved = await savePreferences(book, changes);
+    const saved = await savePreferences(book, patch);
     if (!saved) return reportStale();
     // Adopt other tabs’ settings without undoing newer input or reflowing twice.
     if (JSON.stringify(saved) !== JSON.stringify(next)) {
@@ -1479,7 +1479,9 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
         <div className="reader-footer-actions">
           {navigationHistory.length > 0 && <button type="button" className="flow-toggle" onClick={returnToPreviousLocation}><Icon name="return" /> Return</button>}
           {remainingMinutes > 0 && <span className="remaining-time">{remainingMinutes} min left</span>}
-          <button type="button" className="flow-toggle" onClick={() => preferences && void updatePreferences({ flow: preferences.flow === "paginated" ? "scrolled" : "paginated" })}>
+          <button type="button" className="flow-toggle" disabled={preferences?.screenReaderMode}
+            title={preferences?.screenReaderMode ? layoutHint : undefined}
+            onClick={() => preferences && void updatePreferences({ flow: preferences.flow === "paginated" ? "scrolled" : "paginated" })}>
             <Icon name={preferences?.flow === "scrolled" ? "scroll" : "pages"} /> {preferences?.flow === "scrolled" ? "Continuous" : "Pages"}
           </button>
         </div>
@@ -1713,7 +1715,7 @@ function AppearancePanel({ preferences, onChange }: { preferences: ReaderPrefere
   return (
     <form className="appearance-form" onSubmit={(event) => event.preventDefault()}>
       <fieldset><legend>Reading preset</legend><div className="preset-grid">
-        <button type="button" onClick={() => void onChange({ fontFamily: "Charter, 'Iowan Old Style', Georgia, serif", fontSize: 100, lineHeight: 1.5, letterSpacing: 0, wordSpacing: 0, pageGutter: 24, textAlign: "start", screenReaderMode: false })}><strong>Book</strong><span>Balanced defaults</span></button>
+        <button type="button" onClick={() => void onChange({ fontFamily: "Charter, 'Iowan Old Style', Georgia, serif", fontSize: 100, lineHeight: 1.5, letterSpacing: 0, wordSpacing: 0, pageGutter: 24, textAlign: "start" })}><strong>Book</strong><span>Balanced defaults</span></button>
         <button type="button" onClick={() => void onChange({ fontFamily: "Atkinson Hyperlegible, system-ui, sans-serif", fontSize: 125, lineHeight: 1.75, letterSpacing: 0.04, wordSpacing: 0.12, pageGutter: 32, textAlign: "left", columnCount: 1 })}><strong>Focus</strong><span>Roomier, clearer text</span></button>
       </div></fieldset>
       <fieldset><legend>Theme</legend><div className="segmented-control">
@@ -1730,10 +1732,16 @@ function AppearancePanel({ preferences, onChange }: { preferences: ReaderPrefere
       <RangeControl label="Margins" value={preferences.pageGutter} min={0} max={64} step={4} suffix=" px" onChange={(pageGutter) => void onChange({ pageGutter })} />
       <RangeControl label="Letter spacing" value={preferences.letterSpacing} min={0} max={0.2} step={0.01} suffix=" em" onChange={(letterSpacing) => void onChange({ letterSpacing })} />
       <RangeControl label="Word spacing" value={preferences.wordSpacing} min={0} max={0.5} step={0.05} suffix=" em" onChange={(wordSpacing) => void onChange({ wordSpacing })} />
-      <fieldset><legend>Columns</legend><div className="segmented-control"><button type="button" aria-pressed={preferences.columnCount === 1} onClick={() => void onChange({ columnCount: 1 })}>One</button><button type="button" aria-pressed={preferences.columnCount === 2} onClick={() => void onChange({ columnCount: 2 })}>Two</button></div></fieldset>
+      <fieldset><legend>Columns</legend>
+        <div className="segmented-control">
+          <button type="button" aria-pressed={preferences.columnCount === 1} onClick={() => void onChange({ columnCount: 1 })}>One</button>
+          <button type="button" aria-pressed={preferences.columnCount === 2} disabled={preferences.screenReaderMode}
+            title={preferences.screenReaderMode ? layoutHint : undefined} onClick={() => void onChange({ columnCount: 2 })}>Two</button>
+        </div>
+      </fieldset>
       <label>Alignment<select value={preferences.textAlign} onChange={(event) => void onChange({ textAlign: event.target.value as ReaderPreferencesRecord["textAlign"] })}><option value="start">Book default</option><option value="left">Left</option><option value="justify">Justified</option><option value="right">Right</option></select></label>
       <fieldset className="accessibility-options"><legend>Accessibility</legend>
-        <ToggleControl label="Screen reader mode" detail="One continuous column with predictable navigation" checked={preferences.screenReaderMode} onChange={(screenReaderMode) => void onChange({ screenReaderMode })} />
+        <ToggleControl label="Screen reader mode" detail={preferences.screenReaderMode ? layoutHint : "One continuous column with predictable navigation"} checked={preferences.screenReaderMode} onChange={(screenReaderMode) => void onChange({ screenReaderMode })} />
         <ToggleControl label="Reading ruler" detail="Track the current line with the pointer" checked={preferences.readingRuler} onChange={(readingRuler) => void onChange({ readingRuler })} />
         <ToggleControl label="Reduce motion" detail="Turn pages without animated transitions" checked={preferences.reduceMotion} onChange={(reduceMotion) => void onChange({ reduceMotion })} />
       </fieldset>

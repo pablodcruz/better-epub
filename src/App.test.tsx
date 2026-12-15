@@ -924,6 +924,57 @@ async function openAppearance() {
   await vi.waitFor(() => expect(document.querySelector(".appearance-form")).toBeVisible());
 }
 
+it("locks the screen reader layout until explicitly switched off", async () => {
+  await openAppearance();
+  const flow = document.querySelector<HTMLButtonElement>(".reader-footer .flow-toggle")!;
+  const click = (control: HTMLElement) => act(async () => {
+    control.click();
+    await settleReader();
+  });
+  await click(appearanceButton("night"));
+  await click(appearanceToggle("Screen reader mode"));
+  await click(appearanceButton("Two"));
+  await click(flow);
+  expect(await storage.db.preferences.get(book.id)).toMatchObject({
+    theme: "night", screenReaderMode: true, flow: "scrolled", columnCount: 1,
+  });
+  expect(appearanceButton("Two")).toBeDisabled();
+  expect(flow).toBeDisabled();
+  expect(flow).toHaveAccessibleDescription(/screen reader mode/i);
+  await click(appearanceButton("BookBalanced defaults"));
+  expect(appearanceToggle("Screen reader mode")).toBeChecked();
+  await click(appearanceToggle("Screen reader mode"));
+  await click(appearanceButton("Two"));
+  await click(flow);
+  expect(await storage.db.preferences.get(book.id)).toMatchObject({
+    theme: "night", screenReaderMode: false, flow: "paginated", columnCount: 2,
+  });
+});
+
+it("uses the screen reader layout for an inconsistent saved copy without rewriting it", async () => {
+  const stored = { ...await storage.getPreferences(book.id), screenReaderMode: true, columnCount: 2 as const };
+  await storage.db.preferences.put(stored);
+  await openAppearance();
+  expect(document.querySelector(".flow-toggle")).toHaveTextContent("Continuous");
+  expect(appearanceButton("One")).toHaveAttribute("aria-pressed", "true");
+  expect(await storage.db.preferences.get(book.id)).toEqual(stored);
+});
+
+it("keeps the screen reader layout when a stale tab requests two columns", async () => {
+  await openAppearance();
+  const latest = {
+    ...await storage.getPreferences(book.id), screenReaderMode: true, flow: "scrolled" as const, reduceMotion: true,
+  };
+  await storage.db.preferences.put(latest);
+  await act(async () => {
+    appearanceButton("Two").click();
+    await settleReader();
+  });
+  expect(await storage.db.preferences.get(book.id)).toEqual(latest);
+  expect(appearanceToggle("Screen reader mode")).toBeChecked();
+  expect(appearanceButton("One")).toHaveAttribute("aria-pressed", "true");
+});
+
 it("keeps another tab’s accessibility settings when changing only the theme", async () => {
   await openAppearance();
   const latest = {

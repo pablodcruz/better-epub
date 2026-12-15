@@ -333,6 +333,31 @@ describe("library backup", () => {
     return { archive, expectLocalIntact, states, note };
   }
 
+  it("restores the screen reader layout from an older conflicting backup", async () => {
+    const { archive, states } = await pair();
+    const settings = { screenReaderMode: true, theme: "night", reduceMotion: true, flow: "paginated", columnCount: 2 };
+    await restoreLibraryBackup(archive(false, [
+      { ...states[0], preferences: settings },
+      { ...states[1], preferences: { ...settings, screenReaderMode: false } },
+    ]));
+    expect(await db.preferences.get("first")).toMatchObject({ ...settings, flow: "scrolled", columnCount: 1 });
+    expect(await db.preferences.get("second")).toMatchObject({ ...settings, screenReaderMode: false });
+  });
+
+  it("exports the screen reader layout without changing an older local copy", async () => {
+    const { book, resources } = await importEpub(makeEpub());
+    await saveImportedBook(book, resources);
+    await db.resources.update([book.id, "__source__.epub"], {
+      blob: new NodeBlob([await makeEpub().arrayBuffer()]) as unknown as Blob,
+    });
+    await db.preferences.update(book.id, { screenReaderMode: true, columnCount: 2, theme: "night" });
+    const before = await db.preferences.get(book.id);
+    const backup = await createLibraryBackup(book);
+    const manifest = JSON.parse(strFromU8(unzipSync(new Uint8Array(backup.bytes))["backup.json"]));
+    expect(manifest.books[0].preferences).toEqual({ ...before, flow: "scrolled", columnCount: 1 });
+    expect(await db.preferences.get(book.id)).toEqual(before);
+  });
+
   it("rejects one-bit changes to readable notes and chapters before writing, then accepts a clean retry", async () => {
     const { archive, states, note, expectLocalIntact } = await pair();
     const incoming = { ...note, id: "saved", bookId: "second", note: "River citation" };

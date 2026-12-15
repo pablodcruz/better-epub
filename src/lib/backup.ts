@@ -2,7 +2,7 @@ import { strFromU8, zipSync } from "fflate";
 import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
-import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange } from "./db";
+import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, withScreenReaderLayout } from "./db";
 import { importEpub } from "./epub";
 import { legacyPageProgress } from "./navigation";
 import type { AnnotationRecord, BookRecord, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
@@ -89,7 +89,7 @@ export async function createLibraryBackup(selected?: BookRecord) {
           source: `books/${book.id}.epub`,
           book,
           annotations,
-          preferences: storedPreferences ?? { bookId: book.id, ...DEFAULT_PREFERENCES },
+          preferences: withScreenReaderLayout(storedPreferences ?? { bookId: book.id, ...DEFAULT_PREFERENCES }),
           sessions,
         },
         blob: source.blob,
@@ -510,7 +510,7 @@ function normalizeAnnotations(annotations: AnnotationRecord[], book: BookRecord)
 
 function normalizePreferences(value: Partial<ReaderPreferencesRecord> | undefined, bookId: string): ReaderPreferencesRecord {
   const preferences = value ?? {};
-  return {
+  return withScreenReaderLayout({
     bookId,
     flow: preferences.flow === "scrolled" ? "scrolled" : "paginated",
     theme: ["paper", "sepia", "night", "contrast"].includes(preferences.theme ?? "") ? preferences.theme! : DEFAULT_PREFERENCES.theme,
@@ -525,7 +525,7 @@ function normalizePreferences(value: Partial<ReaderPreferencesRecord> | undefine
     reduceMotion: preferences.reduceMotion === true,
     screenReaderMode: preferences.screenReaderMode === true,
     readingRuler: preferences.readingRuler === true,
-  };
+  });
 }
 
 function isSafeBookId(value: unknown): value is string {

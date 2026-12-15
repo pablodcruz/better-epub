@@ -255,15 +255,23 @@ export function notifyLibraryChange(bookId?: string) {
   channel.close();
 }
 
+// Older settings can contain a layout that conflicts with screen reader mode.
+// Apply the same rule to snapshots and edits without writing on read.
+export function withScreenReaderLayout(preferences: ReaderPreferencesRecord): ReaderPreferencesRecord {
+  return preferences.screenReaderMode
+    ? { ...preferences, flow: "scrolled", columnCount: 1 }
+    : preferences;
+}
+
 export async function getPreferences(bookId: string) {
   const stored = await db.preferences.get(bookId);
-  return { bookId, ...DEFAULT_PREFERENCES, ...stored };
+  return withScreenReaderLayout({ bookId, ...DEFAULT_PREFERENCES, ...stored });
 }
 
 export function savePreferences(book: BookRecord, changes: Partial<Omit<ReaderPreferencesRecord, "bookId">>) {
   return withCurrentBook(book, "preferences", async () => {
     // Another tab may have changed unrelated controls since this reader opened.
-    const next = { ...await getPreferences(book.id), ...changes, bookId: book.id };
+    const next = withScreenReaderLayout({ ...await getPreferences(book.id), ...changes, bookId: book.id });
     await db.preferences.put(next);
     return next;
   });
