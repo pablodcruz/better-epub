@@ -30,7 +30,7 @@ import {
 import { importEpub } from "./lib/epub";
 import { isEpubCandidate } from "./lib/epub-file";
 import { getWeeklyReadingMinutes, startReadingSession } from "./lib/reading-session";
-import { createPositions, createPublication, flattenToc } from "./lib/readium";
+import { bookmarkLocation, createPositions, createPublication, flattenToc } from "./lib/readium";
 import { virtualBookBase, virtualResourceUrl } from "./lib/paths";
 import {
   createAnnotationDownloads,
@@ -1986,7 +1986,8 @@ function AnnotationCard({ book, annotation, onNavigate, edit, onDraftChange, onC
   const setDraft = (value: AnnotationDraft | null) => onDraftChange(expected, value);
   const startEdit = () => setDraft(annotationDraft(annotation));
   const locator = Locator.deserialize(annotation.locator);
-  const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${book.title}`, book.author, locator?.title].filter(Boolean).join(", ");
+  const location = annotation.type === "bookmark" && locator && bookmarkLocation(book.manifest, locator);
+  const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${book.title}`, book.author, typeof locator?.title === "string" && locator.title].filter(Boolean).join(", ");
   if (draft) return <article className="annotation-card is-editing">
     <span className="annotation-type">Edit {annotation.type}</span>
     <textarea disabled={pending} value={draft.note} onChange={(event) => setDraft({ ...draft, note: event.target.value })} placeholder="Add a note" aria-label="Annotation note" />
@@ -2001,6 +2002,9 @@ function AnnotationCard({ book, annotation, onNavigate, edit, onDraftChange, onC
     <article className={`annotation-card color-${annotation.color ?? "yellow"}`}>
       <button className="annotation-open" type="button" onClick={() => onNavigate(annotation)}>
         <span className="annotation-type">{annotation.type}</span>
+        {location && <span className="bookmark-location">
+          <bdi>{location.title}</bdi> {location.progress !== undefined && <span>{Math.round(location.progress * 1000) / 10}%</span>}
+        </span>}
         {annotation.quote && <blockquote>{annotation.quote}</blockquote>}
         {annotation.note && <p>{annotation.note}</p>}
         {!!annotation.tags?.length && <span className="tag-list">{annotation.tags.map((tag) => <span key={tag}>{tag}</span>)}</span>}

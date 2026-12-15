@@ -321,6 +321,8 @@ button.storage-badge { cursor: pointer; }
 .annotation-open blockquote { border-left: 3px solid var(--annotation-color, #dbbe47); margin: 8px 0; padding-left: 8px; }
 .annotation-open p { color: var(--muted); margin-bottom: 8px; }
 .annotation-type { color: var(--accent); font-size: 0.66rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.bookmark-location { display: grid; font-size: .88rem; font-weight: 600; gap: 6px; grid-template-columns: minmax(0, 1fr) auto; margin: 4px 6px 4px 0; }
+.bookmark-location bdi { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .annotation-open small { color: var(--muted); }
 .annotation-actions { display: flex; flex-direction: column; gap: 4px; }
 .annotation-actions .icon-button { height: 30px; width: 30px; }

@@ -1282,6 +1282,61 @@ async function openRestoredReader(progress: number, lastLocator?: BookRecord["la
   return { listeners, initial, readingOrder, navigator: navigator.mock.results[0].value };
 }
 
+it("distinguishes same-day bookmarks by destination and page progress and opens the saved locator", async () => {
+  const bookmark = { ...note, type: "bookmark" as const, note: undefined, tags: undefined };
+  const first = { ...note.locator, title: "The crossing", locations: { position: 1, progression: 0, totalProgression: 0 } };
+  const later = { ...first, locations: { ...first.locations, progression: 0.25 } };
+  const second = { ...note.locator, href: "two.xhtml", locations: { position: 2, progression: 0, totalProgression: 0.5 } };
+  const entries = [
+    { ...bookmark, id: "first", locator: first },
+    { ...bookmark, id: "later", locator: later, createdAt: 2 },
+    { ...bookmark, id: "second", locator: second, createdAt: 3, note: "Come back", tags: ["river"] },
+  ];
+  await storage.db.annotations.bulkAdd(entries);
+  const { navigator } = await openRestoredReader(0.9);
+  await act(async () => button("Notes")!.click());
+  const cards = document.querySelectorAll<HTMLButtonElement>(".annotation-open");
+  const labels = [/Chapter 2.*50%.*Come back.*river/, /The crossing.*12\.5%/, /The crossing.*\b0%/];
+  expect(cards).toHaveLength(labels.length);
+  for (const [index, label] of labels.entries()) {
+    expect(cards[index]).toBeVisible();
+    expect(cards[index]).toHaveTextContent(label);
+    expect(cards[index]).toHaveAccessibleName(label);
+    expect(cards[index]).toHaveTextContent(new Date(note.createdAt).toLocaleDateString());
+  }
+  await act(async () => cards[1].click());
+  expect(navigator.go).toHaveBeenCalledWith(Locator.deserialize(later), expect.any(Boolean), expect.any(Function));
+  expect(await storage.db.annotations.bulkGet(entries.map(entry => entry.id))).toEqual(entries);
+});
+
+it("uses exact chapter and section matches for imported bookmarks without fabricating a percentage", async () => {
+  const readingOrder = ["one.xhtml", "one.xhtml2"].map(href => ({ ...note.locator, href }));
+  const toc = [{ href: "one.xhtml", title: "Similar name", children: [
+    { href: "one.xhtml2#first", title: "Section A" },
+    { href: "one.xhtml2#later", title: "Section B" },
+  ] }];
+  await storage.db.books.put({ ...book, manifest: { ...book.manifest, readingOrder, toc } });
+  await act(refresh);
+  const locators = [
+    { ...readingOrder[1], title: "  ", locations: { fragments: ["later"], totalProgression: 0.82 } },
+    { ...readingOrder[1], title: { toString: "invalid" } },
+    { ...readingOrder[1], href: "one.xhtml2#first", locations: { progression: 0.1 } },
+    { ...readingOrder[1], href: "one.xhtml3", locations: { position: 1, progression: 0, totalProgression: null } },
+  ];
+  await storage.db.annotations.bulkAdd(locators.map((locator, i) => ({
+    ...note, id: String(i), type: "bookmark" as const, locator, createdAt: i + 2,
+  })));
+  await openNotes();
+  const [unknown, first, chapter, later, original] = document.querySelectorAll(".annotation-open");
+  expect(unknown).toHaveAccessibleName(/Unknown chapter/);
+  expect(unknown).not.toHaveTextContent(/%|Similar name/);
+  expect(first).toHaveAccessibleName(/Section A.*55%/);
+  expect(chapter).toHaveAccessibleName(/Chapter 2/);
+  expect(chapter).not.toHaveTextContent(/%|Section|Similar name/);
+  expect(later).toHaveAccessibleName(/Section B.*82%/);
+  expect(original).not.toHaveTextContent(/%|Similar name/);
+});
+
 it("opens footnotes in the reading frame before Readium follows links and returns focus without navigating", async () => {
   const chapter = "OPS/text/one.xhtml";
   const notes = "OPS/other notes.xhtml";
