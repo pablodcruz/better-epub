@@ -861,6 +861,80 @@ it.each([
     .toEqual([edited, added, unrelated, undefined]);
 });
 
+const appearanceButton = (name: string) => Array.from(document.querySelectorAll<HTMLButtonElement>(".appearance-form button"))
+  .find(control => control.textContent === name)!;
+const appearanceToggle = (name: string) => Array.from(document.querySelectorAll(".appearance-form .toggle-control"))
+  .find(label => label.querySelector("strong")?.textContent === name)!.querySelector("input")!;
+
+async function openAppearance() {
+  await openFirst();
+  await act(async () => {
+    button("Appearance")!.click();
+    await settleReader();
+  });
+  await vi.waitFor(() => expect(document.querySelector(".appearance-form")).toBeVisible());
+}
+
+it("keeps another tab’s accessibility settings when changing only the theme", async () => {
+  await openAppearance();
+  const latest = {
+    ...await storage.getPreferences(book.id),
+    screenReaderMode: true, flow: "scrolled" as const, reduceMotion: true, fontSize: 130,
+  };
+  await storage.db.preferences.put(latest);
+  await act(async () => {
+    appearanceButton("night").click();
+    await settleReader();
+  });
+
+  expect(await storage.db.preferences.get(book.id)).toEqual({ ...latest, theme: "night" });
+  expect(appearanceToggle("Screen reader mode")).toBeChecked();
+  expect(appearanceToggle("Reduce motion")).toBeChecked();
+  expect(document.querySelector(".flow-toggle")).toHaveTextContent("Continuous");
+});
+
+it("keeps another tab’s theme while applying screen reader mode and rapid edits", async () => {
+  await openAppearance();
+  await storage.db.preferences.put({
+    ...await storage.getPreferences(book.id), theme: "night", columnCount: 2,
+  });
+  await act(async () => {
+    appearanceToggle("Screen reader mode").click();
+    appearanceToggle("Reduce motion").click();
+    await settleReader();
+  });
+
+  expect(await storage.db.preferences.get(book.id)).toMatchObject({
+    theme: "night", screenReaderMode: true, flow: "scrolled", columnCount: 1, reduceMotion: true,
+  });
+  expect(appearanceButton("night")).toHaveAttribute("aria-pressed", "true");
+  expect(appearanceToggle("Screen reader mode")).toBeChecked();
+});
+
+it("ignores an older preference result after newer controls have saved", async () => {
+  await openAppearance();
+  await storage.db.preferences.put({ ...await storage.getPreferences(book.id), readingRuler: true });
+  let release!: () => void;
+  const held = new Dexie.Promise<void>(resolve => { release = resolve; });
+  const save = storage.savePreferences;
+  const writes = vi.spyOn(storage, "savePreferences").mockImplementationOnce((...args) =>
+    save(...args).then(saved => held.then(() => saved)));
+
+  await act(async () => {
+    appearanceButton("night").click();
+    await settleReader();
+    appearanceButton("sepia").click();
+    await settleReader();
+  });
+  await act(async () => {
+    release();
+    await writes.mock.results[0].value;
+  });
+  expect(appearanceButton("sepia")).toHaveAttribute("aria-pressed", "true");
+  expect(appearanceToggle("Reading ruler")).toBeChecked();
+  expect(await storage.db.preferences.get(book.id)).toMatchObject({ theme: "sepia", readingRuler: true });
+});
+
 it("warns about an unsaved setting when the reader missed a reimport", async () => {
   await openNotes();
   await storage.db.books.put({ ...book, importRevision: "fresh" });

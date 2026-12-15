@@ -18,6 +18,7 @@ import {
   requestPersistentStorage,
   saveImportedAnnotations,
   saveImportedBook,
+  savePreferences,
   subscribeLibraryChanges,
   saveReaderChange,
   toggleManualFinish,
@@ -1083,12 +1084,17 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
 
   const updatePreferences = async (patch: Partial<ReaderPreferencesRecord>) => {
     if (!preferences) return;
-    const accessibilityPatch = patch.screenReaderMode
-      ? { flow: "scrolled" as const, columnCount: 1 as const }
-      : {};
-    const next = { ...preferences, ...patch, ...accessibilityPatch };
+    const changes = patch.screenReaderMode
+      ? { ...patch, flow: "scrolled" as const, columnCount: 1 as const }
+      : patch;
+    const next = { ...preferences, ...changes };
     setPreferences(next);
-    await saveReaderChange(book, "preferences", () => db.preferences.put(next), reportStale);
+    const saved = await savePreferences(book, changes);
+    if (!saved) return reportStale();
+    // Adopt other tabs’ settings without undoing newer input or reflowing twice.
+    if (JSON.stringify(saved) !== JSON.stringify(next)) {
+      setPreferences(current => current === next ? saved : current);
+    }
   };
 
   const addSelectionAnnotation = async (type: "highlight" | "note") => {

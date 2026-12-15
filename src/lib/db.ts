@@ -260,6 +260,15 @@ export async function getPreferences(bookId: string) {
   return { bookId, ...DEFAULT_PREFERENCES, ...stored };
 }
 
+export function savePreferences(book: BookRecord, changes: Partial<Omit<ReaderPreferencesRecord, "bookId">>) {
+  return withCurrentBook(book, "preferences", async () => {
+    // Another tab may have changed unrelated controls since this reader opened.
+    const next = { ...await getPreferences(book.id), ...changes, bookId: book.id };
+    await db.preferences.put(next);
+    return next;
+  });
+}
+
 // Browser storage reporting and protection are independent of IndexedDB.
 // Some browsers throw on access, others reject the returned promise.
 async function optionalStorage<T>(read: () => Promise<T> | undefined) {
