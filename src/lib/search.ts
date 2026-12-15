@@ -16,22 +16,28 @@ interface SearchableResource {
   spineLength: number;
 }
 
-export function findResourceMatches(resource: SearchableResource, query: string, limit = 100): BookSearchResult[] {
+// Pass the locale explicitly so engines use the same casing rules for a
+// Latin-1 query or single letter as for a chapter containing wider characters.
+const searchLocale = Intl.DateTimeFormat().resolvedOptions().locale;
+
+export function findResourceMatches(resource: SearchableResource, query: string, limit = 100, locale = searchLocale): BookSearchResult[] {
   const normalizedQuery = normalizeWhitespace(query).trim();
   if (normalizedQuery.length < 2 || limit <= 0) return [];
 
   const searchable = normalizeWithSourceMap(resource.text);
-  const haystack = searchable.text.toLocaleLowerCase();
-  const needle = normalizedQuery.toLocaleLowerCase();
+  const haystack = searchable.text.toLocaleLowerCase(locale);
+  const needle = normalizedQuery.toLocaleLowerCase(locale);
+  const originalOffset = caseOffsetMapper(searchable.text, haystack, locale);
   const results: BookSearchResult[] = [];
   let from = 0;
 
   while (from <= haystack.length - needle.length && results.length < limit) {
     const match = haystack.indexOf(needle, from);
     if (match < 0) break;
-    const normalizedEnd = match + normalizedQuery.length;
-    const sourceStart = searchable.sourceIndexes[match];
-    const finalSourceIndex = searchable.sourceIndexes[Math.max(match, normalizedEnd - 1)];
+    const normalizedStart = originalOffset(match);
+    const normalizedEnd = originalOffset(match + needle.length, true);
+    const sourceStart = searchable.sourceIndexes[normalizedStart];
+    const finalSourceIndex = searchable.sourceIndexes[normalizedEnd - 1];
     if (sourceStart === undefined || finalSourceIndex === undefined) break;
     const sourceEnd = finalSourceIndex + 1;
     const highlight = resource.text.slice(sourceStart, sourceEnd);
@@ -46,7 +52,7 @@ export function findResourceMatches(resource: SearchableResource, query: string,
       locations: new LocatorLocations({ progression: localProgression, totalProgression }),
       text: new LocatorText({ before, highlight, after }),
     });
-    const snippetStart = Math.max(0, match - 72);
+    const snippetStart = Math.max(0, normalizedStart - 72);
     const snippetEnd = Math.min(searchable.text.length, normalizedEnd + 112);
 
     results.push({
@@ -59,6 +65,30 @@ export function findResourceMatches(resource: SearchableResource, query: string,
   }
 
   return results;
+}
+
+// Lowercase the whole chapter for contextual casing (e.g. Greek final sigma).
+// Only if its length changes, walk the affected letters and their combining
+// marks once, in match order. String offsets here and in indexOf are UTF-16.
+function caseOffsetMapper(text: string, lowercase: string, locale: string) {
+  if (text.length === lowercase.length) return (offset: number) => offset;
+
+  const letters = /\p{Changes_When_Lowercased}\p{M}*/gu;
+  let letter = letters.exec(text);
+  let extra = 0;
+  return (offset: number, end = false) => {
+    while (letter && letter.index + extra < offset) {
+      const original = letter[0];
+      const length = original.toLocaleLowerCase(locale).length;
+      if (length !== original.length && offset < letter.index + extra + length) {
+        // A match boundary inside an expansion must include the original letter.
+        return end ? letter.index + original.length : letter.index;
+      }
+      extra += length - original.length;
+      letter = letters.exec(text);
+    }
+    return offset - extra;
+  };
 }
 
 function normalizeWhitespace(value: string) {

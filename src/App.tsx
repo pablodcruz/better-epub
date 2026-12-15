@@ -1365,7 +1365,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
 
   const runSearch = async (event: React.FormEvent) => {
     event.preventDefault();
-    const needle = query.trim().toLocaleLowerCase();
+    const needle = query.trim();
     if (needle.length < 2) {
       setSearchResults([]);
       return;
