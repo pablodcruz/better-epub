@@ -40,7 +40,7 @@ import {
 import { createLibraryBackup, reviewLibraryBackup, type RestoreMode, type RestoreReview } from "./lib/backup";
 import { documentFootnote, extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
 import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, readingStatus, type PageTurn } from "./lib/navigation";
-import { adjacentResourceLocator, loadSpeechSegments, type SpeechSegment } from "./lib/read-aloud";
+import { adjacentResourceLocator, loadSpeechSegments, speechInView, SpeechPositionError, type SpeechSegment } from "./lib/read-aloud";
 import { findResourceMatches, type BookSearchResult } from "./lib/search";
 import type {
   AnnotationRecord,
@@ -1502,24 +1502,34 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     }
   };
 
-  const loadSpeechQueue = async (locator: Locator, session: number) => {
+  const speechPage = (locator: Locator) => {
+    const base = virtualBookBase(book.id);
+    for (const frame of navigatorRef.current?.pool?.currentFrames ?? []) {
+      const page = frame?.iframe.contentDocument;
+      if (page?.body && framePublicationPath(page.baseURI, base) === locator.href) return page;
+    }
+  };
+
+  const loadSpeechQueue = async (locator: Locator, session: number, fromPage = false) => {
     const publication = publicationRef.current;
     if (!publication) return stopReadAloud();
     setReadAloudStatus("loading");
     let queue: SpeechSegment[];
     try {
-      queue = await loadSpeechSegments(publication, book, locator);
-    } catch {
-      if (session === speechSessionRef.current) stopReadAloud("Read aloud could not load this section. Please try again.");
+      queue = await loadSpeechSegments(publication, book, locator, true, fromPage ? speechPage(locator) : undefined);
+    } catch (reason) {
+      if (session === speechSessionRef.current) stopReadAloud(reason instanceof SpeechPositionError
+        ? "Read aloud could not find text on this page. Try another page."
+        : "Read aloud could not load this section. Please try again.");
       return;
     }
     if (session !== speechSessionRef.current) return;
     if (!queue.length) return stopReadAloud("No readable text was found in this section.");
     speechQueueRef.current = queue;
-    speakAt(0, session);
+    speakAt(0, session, fromPage);
   };
 
-  const speakAt = (index: number, session: number) => {
+  const speakAt = (index: number, session: number, fromPage = false) => {
     const queue = speechQueueRef.current;
     const segment = queue[index];
     if (!segment) {
@@ -1540,7 +1550,10 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
       utterance.onstart = () => {
         // Queuing a sentence can fail before speech starts. Keep the saved page until then.
         if (session !== speechSessionRef.current) return;
-        navigateToLocator(segment.locator, false);
+        // A page start is already in view. For later sentences on this page
+        // move only when the matching text is actually outside the viewport.
+        const page = speechPage(segment.locator);
+        if (!fromPage && (!page || speechInView(page, segment) === false)) navigateToLocator(segment.locator, false);
         navigatorRef.current?.applyDecorations([{
           id: segment.id,
           locator: segment.locator,
@@ -1581,7 +1594,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     if (!locator) return;
     const session = ++speechSessionRef.current;
     if (!cancelSpeech()) return stopReadAloud(VOICE_ERROR);
-    void loadSpeechQueue(locator, session);
+    void loadSpeechQueue(locator, session, true);
   };
 
   const skipSpeech = (delta: -1 | 1) => {

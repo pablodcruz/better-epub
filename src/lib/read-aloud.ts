@@ -1,5 +1,6 @@
 import {
   Footnote,
+  getCssSelector,
   HTMLResourceContentIterator,
   Link,
   Locator,
@@ -14,6 +15,80 @@ export interface SpeechSegment {
   text: string;
   language?: string;
   locator: Locator;
+  // Offset within the rendered block, excluding spaces and discretionary breaks.
+  offset?: number;
+}
+
+export class SpeechPositionError extends Error {}
+
+function inView(page: Document, range: Range) {
+  const view = page.defaultView;
+  if (!view || !range.getClientRects) return false;
+  return Array.from(range.getClientRects()).some(rect =>
+    rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0
+    && rect.left < view.innerWidth && rect.top < view.innerHeight);
+}
+
+// Readium's iterator only seeks to a CSS selector, not a page progression.
+// Start near the visible text before building the bounded sentence queue.
+function firstVisibleBlock(page: Document) {
+  const walker = page.createTreeWalker(page.body, NodeFilter.SHOW_TEXT);
+  const range = page.createRange();
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!node.textContent?.trim()) continue;
+    range.selectNodeContents(node);
+    if (!inView(page, range)) continue;
+    const parent = node.parentElement!;
+    if (parent.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) continue;
+    let block = parent.closest("p,h1,h2,h3,h4,h5,h6,li,dt,dd,blockquote,pre,figcaption,td,th,div,section,body");
+    let selector = "";
+    while (block && block !== page.body) {
+      const index = Array.prototype.indexOf.call(block.parentElement!.children, block) + 1;
+      selector = ` > :nth-child(${index})${selector}`;
+      block = block.parentElement;
+    }
+    return "body" + selector;
+  }
+}
+
+const compact = (text: string) => text.replace(/[\s\u00ad\u200b]/gu, "");
+
+// Match the iterator's normalized prose across inline markup without changing
+// the selection. A block may span many columns, so measure just the sentence.
+function renderedBlock(page: Document, selector: string) {
+  const block = page.querySelector(selector);
+  if (!block) return;
+  const walker = page.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  const runs: { node: Node; offset: number; end: number }[] = [];
+  let content = "";
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    for (const match of node.textContent!.matchAll(/[^\s\u00ad\u200b]+/gu)) {
+      // Adding this delta converts a compact character index to a DOM offset.
+      const offset = match.index - content.length;
+      content += match[0];
+      runs.push({ node, offset, end: content.length });
+    }
+  }
+  let index = 0;
+  function point(position: number) {
+    while (runs[index].end <= position) index++;
+    return { node: runs[index].node, offset: runs[index].offset + position };
+  }
+  return (sentence: string, offset: number) => {
+    const quote = compact(sentence);
+    if (!quote || !content.startsWith(quote, offset)) return;
+    const start = point(offset);
+    const end = point(offset + quote.length - 1);
+    const range = page.createRange();
+    range.setStart(start.node, start.offset);
+    range.setEnd(end.node, end.offset + 1);
+    return inView(page, range);
+  };
+}
+
+export function speechInView(page: Document, segment: SpeechSegment) {
+  const selector = getCssSelector(segment.locator.locations);
+  if (selector) return renderedBlock(page, selector)?.(segment.text, segment.offset ?? 0);
 }
 
 export async function loadSpeechSegments(
@@ -21,13 +96,23 @@ export async function loadSpeechSegments(
   book: BookRecord,
   start: Locator,
   skipFootnotes = true,
+  page?: Document,
 ): Promise<SpeechSegment[]> {
   const href = start.href.split("#", 1)[0];
   const manifestLink = book.manifest.readingOrder.find((item) => item.href.split("#", 1)[0] === href);
   const link = Link.deserialize({ href, type: manifestLink?.type || start.type, title: start.title });
   if (!link) return [];
-  const iterator = new HTMLResourceContentIterator(publication.get(link), start);
+  const selector = page && firstVisibleBlock(page);
+  const insideChapter = start.locations.progression || start.locations.fragments.length
+    || getCssSelector(start.locations) || start.text?.highlight;
+  if (insideChapter && !selector) throw new SpeechPositionError();
+  const from = selector ? start.copyWithLocations({
+    progression: 0,
+    otherLocations: new Map([["cssSelector", selector]]),
+  }) : start;
+  const iterator = new HTMLResourceContentIterator(publication.get(link), from);
   const segments: SpeechSegment[] = [];
+  const offsets = new Map<string, number>();
   let elementIndex = 0;
 
   while (await iterator.hasNext()) {
@@ -35,7 +120,14 @@ export async function loadSpeechSegments(
     if (!(element instanceof TextElement) || (skipFootnotes && element.role === Footnote)) continue;
     const text = element.text?.replace(/\s+/gu, " ").trim();
     if (!text) continue;
+    const block = getCssSelector(element.locator.locations);
+    const visible = page && selector && !segments.length && block ? renderedBlock(page, block) : undefined;
+    // A line break can produce several iterator elements with one selector.
+    let offset = block ? offsets.get(block) ?? 0 : 0;
     for (const sentence of splitSentences(text, book.language)) {
+      const startOffset = offset;
+      offset += compact(sentence.text).length;
+      if (selector && !segments.length && !visible?.(sentence.text, startOffset)) continue;
       const before = text.slice(Math.max(0, sentence.index - 64), sentence.index);
       const after = text.slice(sentence.index + sentence.text.length, sentence.index + sentence.text.length + 64);
       const locator = new Locator({
@@ -48,13 +140,16 @@ export async function loadSpeechSegments(
       segments.push({
         id: `${href}:${elementIndex}:${sentence.index}`,
         text: sentence.text,
+        offset: startOffset,
         language: book.language,
         locator,
       });
     }
+    if (block) offsets.set(block, offset);
     elementIndex += 1;
     if (segments.length >= 5_000) break;
   }
+  if (selector && !segments.length && elementIndex) throw new SpeechPositionError();
   return segments;
 }
 

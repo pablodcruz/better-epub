@@ -1,6 +1,6 @@
 import Dexie from "dexie";
 import * as readium from "@readium/navigator";
-import { Locator } from "@readium/shared";
+import { Locator, type Resource } from "@readium/shared";
 import { Blob as NodeBlob } from "node:buffer";
 import { strFromU8, unzipSync, zipSync } from "fflate";
 import { act, StrictMode } from "react";
@@ -1278,8 +1278,8 @@ async function openRestoredReader(progress: number, lastLocator?: BookRecord["la
   await act(refresh);
   await openFirst();
   await act(settleReader);
-  const [, , listeners, , initial] = navigator.mock.calls[0];
-  return { listeners, initial, readingOrder, navigator: navigator.mock.results[0].value };
+  const [, publication, listeners, , initial] = navigator.mock.calls[0];
+  return { publication, listeners, initial, readingOrder, navigator: navigator.mock.results[0].value };
 }
 
 it("distinguishes same-day bookmarks by destination and page progress and opens the saved locator", async () => {
@@ -1481,7 +1481,7 @@ function mockSpeech() {
     speak: vi.fn<(utterance: SpeechSynthesisUtterance) => void>(), pause: vi.fn(), resume: vi.fn(),
   };
   vi.stubGlobal("speechSynthesis", voice);
-  vi.stubGlobal("SpeechSynthesisUtterance", class {});
+  vi.stubGlobal("SpeechSynthesisUtterance", class { constructor(readonly text: string) {} });
   const utterance = (index: number) => voice.speak.mock.calls[index][0];
   return {
     ...voice,
@@ -1573,6 +1573,84 @@ it.each(["throw", "event"])("reveals an immersive frame shortcut voice failure (
   expect(button("Stop read aloud")).toBeNull();
   expect(navigator.go).not.toHaveBeenCalled();
   expect(decorations).toHaveBeenCalledExactlyOnceWith([], "read-aloud");
+});
+
+it.each(["Listen", "shortcut"])("starts %s on the current page and follows only off-page speech", async action => {
+  const voice = mockSpeech();
+  vi.stubGlobal("CSS", { escape: (value: string) => value });
+  const saved = { href: "two.xhtml", type: "application/xhtml+xml", locations: { position: 2, progression: 0.12 } };
+  const { publication, listeners, navigator, initial } = await openRestoredReader(0.56, saved);
+  const decorations = vi.spyOn(navigator, "applyDecorations");
+  const frame = document.querySelector(".readium-container")!.appendChild(document.createElement("iframe"));
+  const page = frame.contentDocument!;
+  const base = page.createElement("base");
+  base.href = virtualResourceUrl(book.id, saved.href);
+  page.head.appendChild(base);
+  const content = `<h1>Chapter two</h1><p>On the previous page. Here is <em>visible</em> text. Still here.</p><p>Next page.</p>`;
+  page.body.innerHTML = content;
+  const xml = `<html xmlns="http://www.w3.org/1999/xhtml"><head></head><body>${content}</body></html>`;
+  vi.spyOn(publication, "get").mockReturnValue({ readAsString: async () => xml } as Resource);
+  navigator.pool = { currentFrames: [{ iframe: frame }] };
+  navigator.currentLocator = initial;
+  listeners.frameLoaded(frame.contentWindow!);
+  expect(page.baseURI).toBe(virtualResourceUrl(book.id, saved.href));
+  // A single paragraph crosses the page boundary. Only the two middle
+  // sentences intersect the frame. The following paragraph is off to the right.
+  const text = page.querySelector("p")!.firstChild!;
+  const visible = new DOMRect(10, 10, 50, 15);
+  const previous = new DOMRect(-400, 10, 50, 15);
+  Object.defineProperty(Object.getPrototypeOf(page.createRange()), "getClientRects", { value(this: Range) {
+    if (this.startContainer === text) {
+      if (this.startOffset >= "On the previous page. ".length) return [visible];
+      return this.endOffset < text.textContent!.length ? [previous] : [previous, visible];
+    }
+    if (this.toString() === "Still here.") return [visible];
+    if (this.toString() === "Next page.") return [new DOMRect(5000, 10, 50, 15)];
+    return [previous];
+  } });
+  await act(async () => {
+    if (action === "Listen") button("Listen")!.click();
+    else keyDown(page.body, "l");
+  });
+  expect(document.querySelector(".reader-header [role=alert]")).toBeNull();
+  expect(voice.speak.mock.calls[0][0].text).toBe("Here is visible text.");
+  await act(async () => voice.start());
+  expect(decorations).toHaveBeenCalledWith([expect.objectContaining({
+    locator: expect.objectContaining({ href: saved.href, text: expect.objectContaining({ highlight: "Here is visible text." }) }),
+  })], "read-aloud");
+  await act(async () => voice.end());
+  expect(voice.speak.mock.calls[1][0].text).toBe("Still here.");
+  await act(async () => voice.start(1));
+  expect(navigator.go).not.toHaveBeenCalled();
+  await act(async () => listeners.positionChanged(initial!.copyWithLocations({ progression: 0 })));
+  if (action === "Listen") {
+    await act(async () => button("Back to library")!.click());
+    await vi.waitFor(() => expect(shelf()).toBeVisible());
+    expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.56, lastLocator: saved });
+  } else {
+    await act(async () => button("Next sentence")!.click());
+    expect(voice.speak.mock.calls[2][0].text).toBe("Next page.");
+    expect(navigator.go).not.toHaveBeenCalled();
+    await act(async () => voice.start(2));
+    expect(navigator.go).toHaveBeenCalledOnce();
+    const next = initial!.copyWithLocations({ progression: 0.2 });
+    await act(async () => listeners.positionChanged(next));
+    await act(async () => button("Back to library")!.click());
+    await vi.waitFor(() => expect(shelf()).toBeVisible());
+    expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.6, lastLocator: next.serialize() });
+  }
+});
+
+it("does not restart the chapter if the matching page cannot be found", async () => {
+  const voice = mockSpeech();
+  const { navigator } = await openRestoredReader(0.56);
+  const frame = document.querySelector(".readium-container")!.appendChild(document.createElement("iframe"));
+  frame.contentDocument!.head.appendChild(document.createElement("base")).href = virtualResourceUrl(book.id, "one.xhtml");
+  navigator.pool = { currentFrames: [{ iframe: frame }] };
+  await act(async () => button("Listen")!.click());
+  expect(voice.speak).not.toHaveBeenCalled();
+  expect(navigator.go).not.toHaveBeenCalled();
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/could not find text on this page/i);
 });
 
 it("moves and highlights only when the current sentence actually starts", async () => {
