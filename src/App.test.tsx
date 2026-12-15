@@ -893,12 +893,92 @@ it.each(["JSON", ".annotations"])("reports added and skipped %s entries without 
       await storage.db.annotations.count();
     });
     await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]"))
-      .toHaveTextContent(`${summary} Existing entries kept.`));
+      .toHaveTextContent(`${summary} Existing entries kept. 1 skipped entry differs.`));
+    expect(document.querySelector(".notes-panel")).not.toHaveTextContent("Older version");
+    await act(async () => reviewButton("Review skipped changes")!.click());
+    const incoming = document.querySelector('[aria-label="Incoming note"]');
+    expect(incoming).toHaveValue("Older version");
+    expect(incoming).toHaveAttribute("readonly");
+    expect(document.querySelector('[aria-label="Saved note"]')).toHaveValue("Original");
+    await act(async () => reviewButton("Dismiss review")!.click());
+    expect(reviewButton("Review skipped changes")).toBeUndefined();
+    expect(document.querySelector('[aria-label="Incoming note"]')).toBeNull();
     expect(document.querySelectorAll(".annotation-card")).toHaveLength(2);
     expect(document.querySelector(".notes-panel")).toHaveTextContent("Added");
     expect(document.querySelector(".notes-panel")).toHaveTextContent("Original");
     expect(await storage.db.annotations.count()).toBe(2);
   }
+});
+
+const reviewButton = (label: string) => Array.from(document.querySelectorAll<HTMLButtonElement>(".notes-panel button"))
+  .find(action => action.textContent === label);
+
+async function importFile(file: File) {
+  const picker = document.querySelector<HTMLInputElement>('input[accept^=".annotations"]')!;
+  Object.defineProperty(picker, "files", { configurable: true, value: [file] });
+  await act(async () => {
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+    await settleReader();
+  });
+}
+
+it("reviews one skipped change at a time against saved text without losing a draft", async () => {
+  await openNotes();
+  await act(async () => button("Edit annotation")!.click());
+  await act(async () => enterDraft("Annotation note", "Local draft"));
+  const saved = { ...note, note: "Saved elsewhere" };
+  await storage.db.annotations.put(saved);
+  const long = "  " + "語".repeat(10000) + "\nend  ";
+  await importFile(new File([JSON.stringify({ annotations: [{ ...note, note: long }, { ...note, note: "Next change in file" }] })], "notes.json"));
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("2 skipped entries differ."));
+  const field = () => document.querySelector('[aria-label="Incoming note"]');
+  expect(field()).toBeNull();
+  await act(async () => reviewButton("Review skipped changes")!.click());
+  expect(field()).toHaveValue(long);
+  expect(document.querySelector('[aria-label="Saved note"]')).toHaveValue("Saved elsewhere");
+  await act(async () => reviewButton("Next change")!.click());
+  expect(field()).toHaveValue("Next change in file");
+  expect(document.querySelector(".notes-panel")).not.toHaveTextContent(long.trim());
+  await act(async () => reviewButton("Previous change")!.click());
+  expect(field()).toHaveValue(long);
+  await importFile(new File(["{"], "broken.json"));
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("not valid JSON"));
+  expect(field()).toBeNull();
+  expect(reviewButton("Review skipped changes")).toBeUndefined();
+  expect(document.querySelector('[aria-label="Annotation note"]')).toHaveValue("Local draft");
+  expect(await storage.db.annotations.toArray()).toEqual([saved]);
+});
+
+it("keeps additions from overlapping imports but only shows the last selected file's review", async () => {
+  await openNotes();
+  const file = (label: string) => new File([JSON.stringify({ annotations: [
+    { ...note, note: label }, { ...note, id: label, note: `Added ${label}` },
+  ] })], "notes.json");
+  const slow = file("first");
+  const bytes = await slow.arrayBuffer();
+  let release!: () => void;
+  vi.spyOn(slow, "arrayBuffer").mockReturnValue(new Promise(resolve => { release = () => resolve(bytes); }));
+  await importFile(slow);
+  await importFile(file("second"));
+  await vi.waitFor(() => expect(reviewButton("Review skipped changes")).toBeVisible());
+  await act(async () => reviewButton("Review skipped changes")!.click());
+  const field = () => document.querySelector('[aria-label="Incoming note"]');
+  expect(field()).toHaveValue("second");
+  await act(async () => {
+    release();
+    await vi.waitFor(async () => expect(await storage.db.annotations.count()).toBe(3));
+  });
+  await vi.waitFor(() => expect(document.querySelectorAll(".annotation-card")).toHaveLength(3));
+  expect(field()).toHaveValue("second");
+  expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("1 annotation imported. 1 skipped.");
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(button("Open Other")).toBeVisible());
+  await act(async () => button("Open Other")!.click());
+  await vi.waitFor(() => expect(reader()).toHaveTextContent("Other"));
+  await act(async () => button("Notes")!.click());
+  expect(document.querySelector(".notes-panel")).toBeVisible();
+  expect(field()).toBeNull();
+  expect(reviewButton("Review skipped changes")).toBeUndefined();
 });
 
 async function clickExport(format: string) {

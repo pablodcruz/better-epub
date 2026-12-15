@@ -184,22 +184,48 @@ export function getAnnotationExportSnapshot(book: BookRecord) {
   });
 }
 
+// Compare the fields shared by both exports. An archive recreates the locator
+// and supplies an explicit highlight color even for an uncolored bookmark.
+function notebookContent(row: AnnotationRecord) {
+  const highlight = row.locator?.text?.highlight;
+  return {
+    type: row.type, color: row.color ?? "yellow", tags: row.tags ?? [],
+    note: row.note ?? "",
+    quote: row.quote?.trim() ? row.quote : typeof highlight === "string" && highlight.trim() ? highlight : "",
+  };
+}
+
+type NotebookContent = ReturnType<typeof notebookContent>;
+export type NotebookDifference = { saved: NotebookContent; incoming: NotebookContent };
+
+function sameContent(a: NotebookContent, b: NotebookContent) {
+  return a.type === b.type && a.note === b.note && a.quote === b.quote && a.color === b.color
+    && a.tags.length === b.tags.length && a.tags.every((tag, i) => tag === b.tags[i]);
+}
+
 export function saveImportedAnnotations(book: BookRecord, incoming: AnnotationRecord[]) {
   return withCurrentBook(book, "annotations", async () => {
     // Read and insert under one lock. A second tab sees the first import,
     // and a matching ID never replaces a local edit or a different book.
     const saved = await db.annotations.where("bookId").equals(book.id).toArray();
-    const seen = new Set(saved.map(row => row.id));
-    for (const row of saved) if (row.sourceId) seen.add(row.sourceId);
+    const seen = new Map(saved.map(row => [row.id, row]));
+    for (const row of saved) if (row.sourceId && !seen.has(row.sourceId)) seen.set(row.sourceId, row);
+    const differences: NotebookDifference[] = [];
     const added = incoming.filter(row => {
       if (row.bookId !== book.id) throw new Error("An annotation belongs to another book.");
       const key = row.sourceId ?? row.id;
-      if (seen.has(key)) return false;
-      seen.add(key);
+      const kept = seen.get(key);
+      if (kept) {
+        const local = notebookContent(kept);
+        const candidate = notebookContent(row);
+        if (!sameContent(local, candidate)) differences.push({ saved: local, incoming: candidate });
+        return false;
+      }
+      seen.set(key, row);
       return true;
     });
     if (added.length) await db.annotations.bulkAdd(added);
-    return { annotations: [...saved, ...added], added: added.length, skipped: incoming.length - added.length };
+    return { annotations: [...saved, ...added], added: added.length, skipped: incoming.length - added.length, differences };
   });
 }
 

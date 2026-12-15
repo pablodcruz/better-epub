@@ -184,6 +184,43 @@ describe("annotation changes from open readers", () => {
     expect(await db.annotations.count()).toBe(5);
   });
 
+  it("compares saved and just-added versions under the import lock, independent of local keys", async () => {
+    const saved = { ...original, sourceId: "from-file", note: "Saved here" };
+    await db.annotations.put(saved);
+    const first = { ...original, sourceId: "new", id: "first" };
+    const incoming = [
+      { ...saved, id: "replay", updatedAt: 500 },
+      { ...saved, id: "changed", note: "  Saved here" },
+      first,
+      { ...first, id: "second", tags: ["other"] },
+      { ...first, id: "third", type: "bookmark" as const },
+      { ...first, id: "fourth", color: "pink" as const },
+      { ...first, id: "fifth", quote: "Incoming passage" },
+    ];
+    await expect(storage.saveImportedAnnotations(book, incoming)).resolves.toMatchObject({
+      added: 1, skipped: 6, differences: [
+        { saved: { note: "Saved here" }, incoming: { note: "  Saved here" } },
+        { saved: { tags: ["first"] }, incoming: { tags: ["other"] } },
+        { incoming: { type: "bookmark" } },
+        { incoming: { color: "pink" } },
+        { incoming: { quote: "Incoming passage" } },
+      ],
+    });
+    expect(await db.annotations.toArray()).toEqual([saved, first]);
+  });
+
+  it("compares edited display quotes even when the locator still highlights the original text", async () => {
+    const saved = { ...original, locator: { ...original.locator, text: { highlight: "Old quote" } }, quote: "Old quote" };
+    await db.annotations.put(saved);
+    const incoming = { ...saved, sourceId: saved.id, id: "incoming" };
+    await expect(storage.saveImportedAnnotations(book, [
+      { ...incoming, quote: undefined }, { ...incoming, quote: "  New quote  " },
+    ])).resolves.toMatchObject({
+      added: 0, skipped: 2, differences: [{ saved: { quote: "Old quote" }, incoming: { quote: "  New quote  " } }],
+    });
+    expect(await db.annotations.toArray()).toEqual([saved]);
+  });
+
   it("rejects a stale notebook and rolls back all inserts on a local key collision", async () => {
     const rows = [{ ...original, id: "new" }, { ...original, sourceId: "external" }];
     await expect(storage.saveImportedAnnotations(book, rows)).rejects.toThrow();

@@ -68,6 +68,26 @@ describe("annotation exports", () => {
     expect(imported[0].locator).toMatchObject({ href: "chapter.xhtml", text: { highlight: "A useful passage" } });
   });
 
+  it("keeps unchanged bookmarks quiet across native JSON and archive defaults", async ({ onTestFinished }) => {
+    onTestFinished(() => db.delete({ disableAutoOpen: false }));
+    await db.books.put(book);
+    const bookmark: AnnotationRecord = {
+      id: crypto.randomUUID(), bookId: book.id, type: "bookmark", createdAt: 1, updatedAt: 2,
+      locator: { ...annotations[0].locator, title: "Opening", text: { highlight: "A line" } },
+    };
+    const json = createAnnotationExport(book, [bookmark], "json");
+    const archive = createAnnotationArchive(book, [bookmark]);
+    const load = async (data: typeof json | typeof archive) =>
+      saveImportedAnnotations(book, await importAnnotations(new File([data.content], data.name), book));
+    await db.annotations.add(bookmark);
+    await expect(load(archive)).resolves.toMatchObject({ skipped: 1, differences: [] });
+    for (const [first, next] of [[json, archive], [archive, json]]) {
+      await db.annotations.clear();
+      await expect(load(first)).resolves.toMatchObject({ added: 1, differences: [] });
+      await expect(load(next)).resolves.toMatchObject({ skipped: 1, differences: [] });
+    }
+  });
+
   it("rejects annotation sets for another publication", async () => {
     const otherBook = { ...book, manifest: { ...book.manifest, metadata: { identifier: "different-book" } } } as BookRecord;
     const exported = createAnnotationArchive(book, annotations);

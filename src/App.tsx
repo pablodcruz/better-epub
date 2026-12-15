@@ -14,6 +14,7 @@ import {
   getAnnotationExportSnapshot,
   getPreferences,
   getStorageStatus,
+  type NotebookDifference,
   removeBook,
   requestPersistentStorage,
   saveImportedAnnotations,
@@ -761,6 +762,7 @@ type ReaderPanel = "toc" | "notes" | "appearance" | "search" | null;
 type AnnotationDraft = { note: string; color: AnnotationRecord["color"]; tags: string };
 type UnsavedDraft = AnnotationDraft & { id: string; reason: string };
 type AnnotationEdit = { expected: AnnotationRecord; draft: AnnotationDraft | null; pending: boolean };
+type NotebookReview = { request: number; differences: NotebookDifference[] };
 type ChangeAnnotation = (expected: AnnotationRecord, draft: AnnotationDraft | null) => void;
 type ReaderViewProps = { book: BookRecord; onBack: (message: string) => void };
 
@@ -819,6 +821,8 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const importRequest = useRef(0);
+  const [notebookReview, setNotebookReview] = useState<NotebookReview>();
   const [stale, setStale] = useState(false);
   const reportStale = () => {
     setStale(true);
@@ -1204,19 +1208,31 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   };
 
   const handleAnnotationImport = async (file: File) => {
+    const request = ++importRequest.current;
+    setNotebookReview(undefined);
+    setNotice("");
     try {
       const imported = await importAnnotations(file, book);
       const result = await saveImportedAnnotations(book, imported);
       if (!result) return reportStale();
-      const { annotations, added, skipped } = result;
+      const { annotations, added, skipped, differences } = result;
       setAnnotations(current => {
         // Include entries saved by another tab, keeping open drafts in place.
         const visible = new Set(current.map(row => row.id));
         return [...current, ...annotations.filter(row => !visible.has(row.id))];
       });
-      const summary = `${added} ${added === 1 ? "annotation" : "annotations"} imported.`;
-      setNotice(skipped ? `${summary} ${skipped} skipped. Existing entries kept.` : summary);
+      // Multiple parts may finish out of order. Only the last selection
+      // can show a notice or make private comparison text available.
+      if (request !== importRequest.current) return;
+      let summary = `${added} ${added === 1 ? "annotation" : "annotations"} imported.`;
+      if (skipped) summary += ` ${skipped} skipped. Existing entries kept.`;
+      if (differences.length) {
+        summary += ` ${differences.length} skipped ${differences.length === 1 ? "entry differs" : "entries differ"}.`;
+        setNotebookReview({ request, differences });
+      }
+      setNotice(summary);
     } catch (reason) {
+      if (request !== importRequest.current) return;
       setNotice(reason instanceof Error ? reason.message : "The annotations could not be imported.");
     }
   };
@@ -1465,6 +1481,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
             }} edits={edits} onDraftChange={changeDraft} onChange={updateAnnotation} onImport={handleAnnotationImport} book={book}
+              review={notebookReview} onDismissReview={() => setNotebookReview(undefined)}
               unsavedDrafts={unsavedDrafts} onDismiss={(id) => setUnsavedDrafts((drafts) => drafts.filter((draft) => draft.id !== id))} />}
             {panel === "appearance" && preferences && <AppearancePanel preferences={preferences} onChange={updatePreferences} />}
             {panel === "search" && <SearchPanel query={query} results={searchResults} activeIndex={activeSearchIndex} searching={searching} onQuery={setQuery} onSubmit={runSearch} onNavigate={(index) => navigateSearchResult(index)} />}
@@ -1563,7 +1580,7 @@ function TocItems({ items, onNavigate }: { items: ManifestLinkJson[]; onNavigate
   );
 }
 
-function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDraftChange, onChange, onImport, unsavedDrafts, onDismiss }: {
+function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDraftChange, onChange, onImport, review, onDismissReview, unsavedDrafts, onDismiss }: {
   book: BookRecord;
   annotations: AnnotationRecord[];
   stale: boolean;
@@ -1573,10 +1590,13 @@ function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDra
   onDraftChange: ChangeAnnotation;
   onChange: ChangeAnnotation;
   onImport: (file: File) => void;
+  review?: NotebookReview;
+  onDismissReview: () => void;
   unsavedDrafts: UnsavedDraft[];
   onDismiss: (id: string) => void;
 }) {
   const importRef = useRef<HTMLInputElement>(null);
+  const importButton = useRef<HTMLButtonElement>(null);
   const [exportError, setExportError] = useState("");
   const [parts, setParts] = useState<File[]>([]);
   const exportRequest = useRef(0);
@@ -1636,7 +1656,7 @@ function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDra
         <button type="button" onClick={() => void exportAnnotations("markdown")}>Export Markdown</button>
         <button type="button" onClick={() => void exportAnnotations("json")}>Export JSON</button>
         <button type="button" onClick={() => void exportAnnotations("archive")} title="Experimental W3C EPUB annotation set">Export .annotations</button>
-        <button type="button" onClick={() => importRef.current?.click()}>Import</button>
+        <button ref={importButton} type="button" onClick={() => importRef.current?.click()}>Import</button>
       </div>
       {exportError && <p className="panel-notice" role="alert">{exportError}</p>}
       {parts.length > 0 && <>
@@ -1655,6 +1675,10 @@ function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDra
         if (file) onImport(file);
       }} />
       {notice && <p className="panel-notice" role="status">{notice}</p>}
+      {!stale && review && <SkippedChanges key={review.request} differences={review.differences} onDismiss={() => {
+        onDismissReview();
+        importButton.current?.focus();
+      }} />}
       {unsavedDrafts.map((draft) => (
         <article key={draft.id} className={`annotation-card is-editing color-${draft.color}`}>
           <p className="panel-notice" role="alert">{draft.reason} Your draft was not saved. Copy it before dismissing it or leaving the reader.</p>
@@ -1677,6 +1701,45 @@ function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDra
         </div>
       )}
     </div>
+  );
+}
+
+function SkippedChanges({ differences, onDismiss }: { differences: NotebookDifference[]; onDismiss: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const [index, setIndex] = useState(0);
+  const { saved, incoming } = differences[index];
+  return (
+    <section className="skipped-changes" aria-label="Skipped notebook changes">
+      <div className="export-row">
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? "Hide skipped changes" : "Review skipped changes"}
+        </button>
+        <button type="button" onClick={onDismiss}>Dismiss review</button>
+      </div>
+      {expanded && <>
+        <p>Select and copy any text you want to keep. Saved entries are shown as they were at import.</p>
+        <strong aria-live="polite">Change {index + 1} of {differences.length}</strong>
+        {differences.length > 1 && <div className="export-row">
+          <button type="button" disabled={index === 0} onClick={() => setIndex(index - 1)}>Previous change</button>
+          <button type="button" disabled={index === differences.length - 1} onClick={() => setIndex(index + 1)}>Next change</button>
+        </div>}
+        {(["Incoming", "Saved"] as const).map(label => {
+          const row = label === "Incoming" ? incoming : saved;
+          return <div className="comparison-copy" key={label + index}>
+            <strong>{label} · {row.type} · {row.color}</strong>
+            {(saved.note || incoming.note) && <label>{label} note
+              <textarea readOnly aria-label={`${label} note`} value={row.note} placeholder="No note" />
+            </label>}
+            {(saved.quote || incoming.quote) && <label>{label} quote
+              <textarea readOnly aria-label={`${label} quote`} value={row.quote} placeholder="No quote" />
+            </label>}
+            {(saved.tags.length > 0 || incoming.tags.length > 0) && <div className="tag-list">
+              {row.tags.length ? row.tags.map((tag, i) => <span key={i}>{tag}</span>) : "No tags"}
+            </div>}
+          </div>;
+        })}
+      </>}
+    </section>
   );
 }
 

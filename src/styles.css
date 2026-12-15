@@ -303,7 +303,7 @@ button.storage-badge { cursor: pointer; }
 .selection-bar .selection-actions { justify-content: flex-end; }
 .selection-options { align-items: center; justify-content: space-between; }
 .selection-options label { flex: 1; }
-.selection-options input, .annotation-card input, .annotation-card textarea, .annotation-filters input, .annotation-filters select { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; color: var(--text); min-height: 36px; padding: 7px 9px; width: 100%; }
+.selection-options input, .annotation-card input, .annotation-card textarea, .comparison-copy textarea, .annotation-filters input, .annotation-filters select { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; color: var(--text); min-height: 36px; padding: 7px 9px; width: 100%; }
 .color-picker { display: flex; gap: 6px; }
 .color-swatch { border: 2px solid transparent; border-radius: 999px; cursor: pointer; height: 25px; padding: 0; width: 25px; }
 .color-swatch[aria-pressed="true"] { border-color: var(--text); box-shadow: 0 0 0 2px var(--panel); }
@@ -330,6 +330,12 @@ button.storage-badge { cursor: pointer; }
 .export-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .export-row a, .export-row button { background: var(--panel); border: 1px solid var(--border); border-radius: 7px; color: inherit; cursor: pointer; font-size: .69rem; padding: 7px; text-decoration: none; }
 .export-row a:hover, .export-row button:hover { border-color: var(--accent); }
+.skipped-changes { font-size: .8rem; margin-bottom: 12px; }
+.skipped-changes .export-row { margin-block: 6px; }
+.skipped-changes button:disabled { cursor: default; opacity: .55; }
+.comparison-copy { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); margin-top: 8px; overflow-wrap: anywhere; padding: 10px; }
+.comparison-copy textarea { display: block; margin-top: 4px; min-height: 72px; resize: vertical; }
+.comparison-copy .tag-list { max-height: 8rem; overflow-y: auto; }
 .panel-notice { background: var(--accent-soft); border-radius: 7px; font-size: .72rem; padding: 8px; }
 .annotation-filters { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 12px; }
 .empty-panel, .result-count { color: var(--muted); font-size: .82rem; }

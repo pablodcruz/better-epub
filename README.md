@@ -35,6 +35,8 @@ EPUB files are untrusted archives. Imports preflight archive entries before deco
 
 The source EPUB, extracted resources, preferences, annotations, and reading-session history are stored under the `better-epub` browser origin in IndexedDB. Browser storage is device- and origin-specific. Use **Backup** regularly to download a copy of the whole library.
 
+Importing a JSON or `.annotations` notebook keeps saved entries with matching IDs. If any skipped notes, quotes, tags, colors or entry types differ, choose **Review skipped changes** in Notes. Select and copy any incoming text you want to keep before dismissing the review, importing another file or leaving the book. The comparison shows what was saved at import time. It never overwrites your notes.
+
 To move just one title with its saved reading data, choose **Back up book** on its shelf card. This also lets you save books separately when their combined metadata, notes, and history exceed the 10 MiB limit. The same limits apply to each backup. Use **Restore** to review either kind of `.betterepub-backup` file. The original EPUB download contains only the book itself.
 
 Before replacing books, check the restore review for differences in the EPUB files and for local notebook entries that would change or disappear. The review compares the files on this device, even when titles and file sizes match. It warns you if a comparison is unavailable, for example when the ZIP compresses the EPUB or the original is missing. Cancel to back up the current copy first. If the backup also contains missing titles, **Keep existing books** adds only those titles.
