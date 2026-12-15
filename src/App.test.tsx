@@ -1,4 +1,5 @@
 import Dexie from "dexie";
+import { Blob as NodeBlob } from "node:buffer";
 import { strFromU8, unzipSync } from "fflate";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -140,6 +141,64 @@ it("reports a declined or unavailable manual request and ignores late status aft
   await act(async () => storageBadge().click());
   await act(async () => finish(false));
   expect(storageBadge()).toHaveClass("is-safe");
+});
+
+const libraryBackup = () => Array.from(document.querySelectorAll<HTMLButtonElement>(".library-actions button"))
+  .find(item => item.textContent?.trim() === "Backup")!;
+
+it("backs up a finished book from its card and keeps the full backup and original EPUB available", async () => {
+  const downloads = captureDownloads();
+  for (const { id } of [book, other]) {
+    await storage.db.resources.add({
+      bookId: id, path: "__source__.epub", mediaType: "application/epub+zip",
+      blob: new NodeBlob([id]) as unknown as Blob,
+    });
+  }
+  await storage.db.books.put({ ...book, importRevision: "new", progress: 1 });
+  await act(refresh);
+  await act(async () => { await storage.db.resources.count(); });
+  expect(document.querySelector('a[aria-label="Download original First"]')).toHaveAttribute("download", "First.epub");
+  const action = button("Back up book — First")!;
+  expect(action).toBeVisible();
+  expect(action).toHaveTextContent("Back up book");
+  action.focus();
+  await act(async () => {
+    action.click();
+    await vi.waitFor(() => expect(downloads).toHaveLength(1));
+  });
+  expect(action).toHaveFocus();
+  expect(shelf()).toHaveTextContent(/“First” backed up.*history.*notes/);
+  expect(downloads[0].name).toMatch(/^better-epub-book-First-.*\.betterepub-backup$/);
+  const single = unzipSync(new Uint8Array(await downloads[0].arrayBuffer()));
+  expect(Object.keys(single)).toEqual(["books/selected.epub", "backup.json"]);
+  expect(strFromU8(single["books/selected.epub"])).toBe(book.id);
+
+  await act(async () => {
+    libraryBackup().click();
+    await vi.waitFor(() => expect(downloads).toHaveLength(2));
+  });
+  expect(downloads[1].name).toMatch(/^better-epub-library-/);
+  expect(shelf()).toHaveTextContent("2 books backed up");
+});
+
+it("suggests individual backups after a library limit and never downloads a missing or replaced copy", async () => {
+  const downloads = captureDownloads();
+  vi.spyOn(backup, "createLibraryBackup").mockRejectedValueOnce(new Error("10 MiB backup.json restore limit."));
+  await act(async () => libraryBackup().click());
+  expect(shelf()?.querySelector("[role=status]")).toHaveTextContent(/10 MiB.*Back up book/);
+  const backUpFirst = async () => {
+    await act(async () => {
+      button("Back up book — First")!.click();
+      await settleReader();
+    });
+  };
+  await backUpFirst();
+  expect(shelf()).toHaveTextContent(/original EPUB.*First.*missing/);
+  await storage.db.books.put(replacement);
+  await backUpFirst();
+  expect(shelf()).toHaveTextContent(/First.*removed or replaced/);
+  expect(downloads).toHaveLength(0);
+  expect(await storage.db.books.get(book.id)).toEqual(replacement);
 });
 
 const incoming = { title: replacement.title, progress: 0.75, annotations: 1, notes: 1, sessions: 0 };
@@ -503,7 +562,7 @@ const note = {
   locator: { href: "one.xhtml", type: "application/xhtml+xml" }, createdAt: 1, updatedAt: 1,
 };
 
-async function openNotes() {
+function captureDownloads() {
   const urls = new Map<string, Blob>();
   const downloads: File[] = [];
   vi.stubGlobal("URL", class extends URL {
@@ -518,6 +577,11 @@ async function openNotes() {
     const blob = urls.get(this.href)!;
     downloads.push(new File([blob], this.download, { type: blob.type }));
   });
+  return downloads;
+}
+
+async function openNotes() {
+  const downloads = captureDownloads();
   await storage.db.annotations.add(note);
   await openFirst();
   await act(async () => {

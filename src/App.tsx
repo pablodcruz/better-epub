@@ -221,19 +221,23 @@ export default function App() {
     }).catch((error) => setMessage(error instanceof Error ? error.message : "The shared EPUB could not be opened."));
   }, [handleImport]);
 
-  const handleBackup = useCallback(async () => {
+  const handleBackup = useCallback(async (book?: BookRecord) => {
     setManagingLibrary(true);
     setMessage("");
     try {
-      const backup = await createLibraryBackup();
+      const backup = await createLibraryBackup(book);
       downloadBlob(backup.blob, backup.name);
-      setMessage(`${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"} backed up with reading progress, history, preferences, and notes.`);
+      const subject = book ? `“${book.title}”` : `${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"}`;
+      setMessage(`${subject} backed up with reading progress, history, preferences, and notes.`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "The library backup could not be created.");
+      const reason = error instanceof Error ? error.message : "The backup could not be created.";
+      setMessage(!book && books.length > 1
+        ? `${reason} To save individual titles with their reading data, choose “Back up book” on each card.`
+        : reason);
     } finally {
       setManagingLibrary(false);
     }
-  }, []);
+  }, [books.length, setMessage]);
 
   const handleRestore = useCallback(async (file: File) => {
     setManagingLibrary(true);
@@ -466,7 +470,7 @@ function LibraryView({
   onInstall: () => void;
   onPersist: () => void;
   managingLibrary: boolean;
-  onBackup: () => void;
+  onBackup: (book?: BookRecord) => void;
   onRestore: (file: File) => void;
   restoreReview: RestoreReview | null;
   onCancelRestore: () => void;
@@ -547,7 +551,7 @@ function LibraryView({
             </button>
           )}
           {books.length > 0 && (
-            <button className="secondary-button" type="button" onClick={onBackup} disabled={managingLibrary || importing}>
+            <button className="secondary-button" type="button" onClick={() => onBackup()} disabled={managingLibrary || importing}>
               <Icon name="download" /> Backup
             </button>
           )}
@@ -639,6 +643,7 @@ function LibraryView({
             <div className="book-grid">
               {visibleBooks.map((book) => (
                 <BookCard key={bookCopyKey(book)} book={book} onOpen={() => onOpen(book)}
+                  onBackup={() => onBackup(book)} backupDisabled={managingLibrary || importing}
                   onToggleFinish={onToggleFinish} onDelete={() => onDelete(book)} />
               ))}
               <button className="add-book-card" type="button" onClick={() => inputRef.current?.click()}>
@@ -664,9 +669,11 @@ function LibraryView({
   );
 }
 
-function BookCard({ book, onOpen, onToggleFinish, onDelete }: {
+function BookCard({ book, onOpen, onBackup, backupDisabled, onToggleFinish, onDelete }: {
   book: BookRecord;
   onOpen: () => void;
+  onBackup: () => void;
+  backupDisabled: boolean;
   onToggleFinish: (book: BookRecord) => Promise<void>;
   onDelete: () => void;
 }) {
@@ -693,17 +700,23 @@ function BookCard({ book, onOpen, onToggleFinish, onDelete }: {
           <small id={statusId}>{finished && "Finished · "}{position} · {relativeTime(book.lastOpenedAt)}</small>
         </div>
       </button>
-      {(!finished || book.manuallyFinished) && (
-        <button className="secondary-button book-finish" type="button" aria-label={`${action} — ${book.title}`}
-          aria-disabled={saving} onClick={async () => {
-            if (saving) return;
-            setSaving(true);
-            await onToggleFinish(book);
-            setSaving(false);
-          }}>
-          {action}
+      <div className="book-buttons">
+        {(!finished || book.manuallyFinished) && (
+          <button className="secondary-button book-finish" type="button" aria-label={`${action} — ${book.title}`}
+            aria-disabled={saving} onClick={async () => {
+              if (saving) return;
+              setSaving(true);
+              await onToggleFinish(book);
+              setSaving(false);
+            }}>
+            {action}
+          </button>
+        )}
+        <button className="secondary-button" type="button" aria-label={`Back up book — ${book.title}`}
+          aria-disabled={backupDisabled} onClick={() => { if (!backupDisabled) onBackup(); }}>
+          Back up book
         </button>
-      )}
+      </div>
       <div className="card-actions">
         {sourceUrl && (
           <a className="icon-button" href={sourceUrl} download={`${safeFileName(book.title)}.epub`} aria-label={`Download original ${book.title}`}>

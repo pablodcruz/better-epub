@@ -121,7 +121,7 @@ button.storage-badge { cursor: pointer; }
 .storage-badge small { color: var(--muted); font-size: 0.67rem; }
 .storage-badge.is-safe svg { color: var(--accent); }
 
-.status-message { background: var(--accent-soft); border: 1px solid #bad1c1; border-radius: 10px; margin-bottom: 24px; padding: 12px 14px; }
+.status-message { background: var(--accent-soft); border: 1px solid #bad1c1; border-radius: 10px; margin-bottom: 24px; overflow-wrap: anywhere; padding: 12px 14px; }
 .text-button { background: transparent; border: 0; color: var(--accent); cursor: pointer; font-weight: 600; padding: 10px; }
 .reading-overview { display: grid; gap: 10px; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: -18px 0 34px; max-width: 650px; }
 .reading-overview > div { align-items: baseline; background: rgba(255,255,255,.52); border: 1px solid var(--border); border-radius: 11px; display: flex; gap: 8px; padding: 11px 13px; }
@@ -174,8 +174,9 @@ button.storage-badge { cursor: pointer; }
 .book-copy > span, .book-copy small { color: var(--muted); font-size: 0.78rem; }
 .progress-track { background: #d7d9d3; border-radius: 999px; height: 4px; overflow: hidden; }
 .progress-track span { background: var(--accent); display: block; height: 100%; }
-.book-finish { font-size: .8rem; margin-top: 10px; min-height: 44px; padding-inline: 6px; width: 100%; }
-.book-finish[aria-disabled="true"] { cursor: progress; }
+.book-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.book-buttons .secondary-button { flex: 1 0 auto; font-size: .8rem; max-width: 100%; min-height: 44px; padding-inline: 6px; }
+.book-buttons [aria-disabled="true"] { cursor: progress; opacity: .65; }
 .card-actions { display: flex; gap: 5px; opacity: 0; position: absolute; right: 6px; top: 6px; }
 
 .icon-button {

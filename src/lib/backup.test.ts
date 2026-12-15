@@ -83,6 +83,64 @@ describe("library backup", () => {
     expect(await db.resources.get([imported.book.id, "__source__.epub"])).toBeDefined();
   });
 
+  it("moves either book with its saved state when the combined notes exceed the manifest limit", async () => {
+    const copies = [];
+    for (const [id, title] of [["a", "海: A/B"], ["b", "Second Book"]]) {
+      const file = makeEpub(id, title);
+      const { book, resources } = await importEpub(file);
+      const bytes = await file.arrayBuffer();
+      const card = { ...book, restoreRevision: "local" };
+      await saveImportedBook(card, resources);
+      await db.resources.update([book.id, "__source__.epub"], { blob: new NodeBlob([bytes]) as unknown as Blob });
+      const locator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml", locations: { progression: 0.4 } };
+      const note = id + "书".repeat(1_790_000);
+      await db.annotations.add({ id, bookId: book.id, type: "note", note, locator, createdAt: 1, updatedAt: 2 });
+      await db.preferences.update(book.id, { theme: "sepia" });
+      await db.sessions.add({ id, bookId: book.id, startedAt: 1, endedAt: 10, activeMs: 5, startProgress: 0, endProgress: 0.4 });
+      // The shelf can lag behind ordinary updates to the same copy.
+      await updateBook(card, { progress: 0.4, lastLocator: locator });
+      await storage.toggleManualFinish(card);
+      copies.push({ card, bytes, id, note, locator });
+    }
+    await expect(createLibraryBackup()).rejects.toThrow(/10 MiB backup.json/);
+    using allBooks = vi.spyOn(db.books, "toArray");
+    for (const { card, bytes, id, note, locator } of copies) {
+      const backup = await createLibraryBackup(card);
+      expect(backup.bookCount).toBe(1);
+      expect(backup.name).toMatch(/^better-epub-book-(海-A-B|Second-Book)-\d{4}-\d\d-\d\d\.betterepub-backup$/);
+      const files = unzipSync(new Uint8Array(backup.bytes));
+      const source = `books/${card.id}.epub`;
+      expect(Object.keys(files)).toEqual([source, "backup.json"]);
+      expect(files[source]).toEqual(new Uint8Array(bytes));
+      const manifest = JSON.parse(strFromU8(files["backup.json"]));
+      expect(manifest.books).toHaveLength(1);
+      expect(manifest.books[0].book).not.toHaveProperty("importRevision");
+      expect(manifest.books[0].book).not.toHaveProperty("restoreRevision");
+      expect(await db.books.get(card.id)).toEqual({ ...card, progress: 0.4, lastLocator: locator, manuallyFinished: true });
+
+      await storage.removeBook(card);
+      const review = await reviewLibraryBackup(new File([backup.bytes], backup.name));
+      expect(review.books).toMatchObject([{ id: card.id, local: undefined, incoming: { notes: 1, sessions: 1 } }]);
+      expect(await review.confirm()).toBe(1);
+      expect(await db.books.get(card.id)).toMatchObject({ progress: 0.4, lastLocator: locator, manuallyFinished: true });
+      expect((await db.annotations.get(id))?.note).toBe(note);
+      expect(await db.preferences.get(card.id)).toMatchObject({ theme: "sepia" });
+      expect(await db.sessions.get(id)).toMatchObject({ bookId: card.id, activeMs: 5 });
+    }
+    expect(allBooks).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it("refuses a removed, reimported or restored shelf copy before reading its source", async () => {
+    const { book } = await importEpub(makeEpub());
+    using source = vi.spyOn(db.resources, "get");
+    await expect(createLibraryBackup(book)).rejects.toThrow(/removed or replaced/);
+    for (const change of [{ importRevision: "fresh" }, { restoreRevision: "restored" }]) {
+      await db.books.put({ ...book, ...change });
+      await expect(createLibraryBackup(book)).rejects.toThrow(/removed or replaced/);
+    }
+    expect(source).not.toHaveBeenCalled();
+  });
+
   function notebook(book: BookRecord, format: "archive" | "json" = "archive") {
     const [file] = createAnnotationDownloads(book, [{
       id: "later", bookId: book.id, type: "bookmark", createdAt: 1, updatedAt: 1,
@@ -200,6 +258,7 @@ describe("library backup", () => {
     });
     using read = vi.spyOn(NodeBlob.prototype, "arrayBuffer");
     await expect(createLibraryBackup()).rejects.toThrow(/10 MiB backup.json/);
+    await expect(createLibraryBackup(book)).rejects.toThrow(/10 MiB backup.json/);
     expect(read).not.toHaveBeenCalled();
     expect(await db.books.get(book.id)).toEqual(book);
     expect((await db.annotations.get("large-note"))?.note).toBe(note);

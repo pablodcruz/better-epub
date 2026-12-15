@@ -23,8 +23,8 @@ Public reader: **https://better-epub.rweb.site/**
 - System-voice read aloud with sentence highlighting, voice/speed controls, and footnote skipping
 - In-reader footnote popovers that keep the current reading position
 - High-contrast, screen-reader, reduced-motion, and pointer reading-ruler modes
-- Complete library backup and restore, including source EPUBs, reading progress, preferences, and annotations
-- Original EPUB download for individual-book backup
+- Whole-library and single-book backup and restore, including source EPUBs, progress, finish status, reading history, preferences, and annotations
+- Separate original EPUB download
 - IndexedDB storage with persistent-storage status
 - Installable PWA, offline app shell, file handling, and supported-platform share-target importing
 - GitHub Pages deployment workflow
@@ -33,7 +33,9 @@ Public reader: **https://better-epub.rweb.site/**
 
 EPUB files are untrusted archives. Imports preflight archive entries before decompression and enforce archive, resource-count, expanded-size, per-resource, normalized-path, and XML-entity limits. Remote and absolute publication paths are disabled. Reading copies of HTML, XHTML, and SVG resources are sanitized before storage to remove authored scripts, event handlers, active embeds, refresh directives, and scriptable URLs; the untouched archive is retained only for explicit backup. Direct publication responses also carry a restrictive CSP, sandbox, and permissions policy, while Readium's generated frames prevent publication network access and forms.
 
-The source EPUB, extracted resources, preferences, annotations, and reading-session history are stored under the `better-epub` browser origin in IndexedDB. Browser storage is device- and origin-specific. Users should periodically use **Backup** to download a complete, portable Better ePub library backup.
+The source EPUB, extracted resources, preferences, annotations, and reading-session history are stored under the `better-epub` browser origin in IndexedDB. Browser storage is device- and origin-specific. Use **Backup** regularly to download a copy of the whole library.
+
+To move just one title with its saved reading data, choose **Back up book** on its shelf card. This also lets you save books separately when their combined metadata, notes, and history exceed the 10 MiB limit. The same limits apply to each backup. Use **Restore** to review either kind of `.betterepub-backup` file. The original EPUB download contains only the book itself.
 
 The optional discovery shelf is the only feature that fetches from another origin. A selected public-domain EPUB is downloaded directly from Standard Ebooks into the browser and then follows the same local import path as a file selected from disk. Better ePub does not send the local library or reading activity to that provider.
 

@@ -2,7 +2,7 @@ import { strFromU8, zipSync } from "fflate";
 import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
-import { db, DEFAULT_PREFERENCES, notifyLibraryChange } from "./db";
+import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange } from "./db";
 import { importEpub } from "./epub";
 import { legacyPageProgress } from "./navigation";
 import type { AnnotationRecord, BookRecord, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
@@ -57,9 +57,19 @@ export function checkExportSize(manifestBytes: number, sources: { name: string; 
   checkArchiveSize(expanded + zipSync(headers, { level: 0 }).byteLength);
 }
 
-export async function createLibraryBackup() {
+async function booksForBackup(selected?: BookRecord) {
+  if (!selected) return db.books.toArray();
+  // A shelf card can miss a removal or a restore that reused the same ID.
+  const current = await db.books.get(selected.id);
+  if (!current || bookCopyKey(current) !== bookCopyKey(selected)) {
+    throw new Error(`“${selected.title}” was removed or replaced. Reload the library and choose a book to back up.`);
+  }
+  return [current];
+}
+
+export async function createLibraryBackup(selected?: BookRecord) {
   const snapshot = await db.transaction("r", [db.books, db.resources, db.annotations, db.preferences, db.sessions], async () => {
-    const books = await db.books.toArray();
+    const books = await booksForBackup(selected);
     if (books.length === 0) throw new Error("Import at least one book before creating a backup.");
     if (books.length > MAX_BOOKS) {
       throw new Error(`This library exceeds the ${MAX_BOOKS.toLocaleString("en-US")}-book restore limit. No backup was created.`);
@@ -108,11 +118,13 @@ export async function createLibraryBackup() {
   const archive = zipSync(files, { level: 0 });
   checkArchiveSize(archive.byteLength);
   const bytes = copyArrayBuffer(archive);
-  const date = new Date().toISOString().slice(0, 10);
+  const date = manifest.createdAt.slice(0, 10);
+  const title = selected?.title.slice(0, 60).replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
+  const scope = selected ? `book-${title || selected.id}` : "library";
   return {
     blob: new Blob([bytes.slice(0)], { type: "application/zip" }),
     bytes,
-    name: `better-epub-library-${date}.betterepub-backup`,
+    name: `better-epub-${scope}-${date}.betterepub-backup`,
     bookCount: snapshot.length,
   };
 }
