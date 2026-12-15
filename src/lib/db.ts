@@ -25,6 +25,13 @@ export const DEFAULT_PREFERENCES: Omit<ReaderPreferencesRecord, "bookId"> = {
   readingRuler: false,
 };
 
+export const TYPEFACES: ReadonlyMap<string, string> = new Map([
+  [DEFAULT_PREFERENCES.fontFamily, "Book serif"],
+  ["Inter, system-ui, sans-serif", "Clean sans"],
+  ["Atkinson Hyperlegible, system-ui, sans-serif", "Accessible sans"],
+  ["Georgia, serif", "Georgia"],
+]);
+
 class BetterEpubDatabase extends Dexie {
   books!: EntityTable<BookRecord, "id">;
   resources!: Table<ResourceRecord, [string, string]>;

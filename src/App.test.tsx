@@ -437,6 +437,29 @@ it.each([
   expect(confirm).not.toHaveBeenCalled();
 });
 
+it("announces reading settings and shows specific changes only for books being replaced", async () => {
+  const settingChanges = [
+    { setting: "Screen reader mode", from: "on", to: "off" },
+    { setting: "Text size", from: "175%", to: "100%" },
+  ];
+  const confirm = vi.fn(async () => 1);
+  await withBackup({ books: [{ ...matchingBook, settingChanges }, missingBook], confirm }, async dialog => {
+    const [replace, add] = dialog.querySelectorAll("li");
+    expect(dialog).toHaveAccessibleDescription(/Check the reading settings warnings/);
+    expect(replace).toHaveTextContent("Screen reader mode will turn off.");
+    expect(replace).toHaveTextContent("Text size will change from 175% to 100%.");
+    expect(add).not.toHaveTextContent(/Screen reader mode/);
+    const keep = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => keep.click());
+    expect(dialog).not.toHaveAccessibleDescription(/warnings/);
+    expect(dialog).not.toHaveTextContent(/Screen reader mode/);
+    await act(async () => keep.click());
+    expect(replace).toHaveTextContent("Screen reader mode will turn off.");
+    await act(async () => dialog.querySelector<HTMLButtonElement>(".secondary-button")!.click());
+  });
+  expect(confirm).not.toHaveBeenCalled();
+});
+
 it("describes local EPUB and notebook warnings together and shows them separately", async () => {
   const affected = { ...matchingBook, sourceWarning: "different" as const, notebookChanges: { changed: 1, removed: 0 } };
   const confirm = vi.fn(async () => 1);

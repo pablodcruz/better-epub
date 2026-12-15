@@ -2,7 +2,7 @@ import { zipSync } from "fflate";
 import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
-import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, sameSource, withScreenReaderLayout } from "./db";
+import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, sameSource, TYPEFACES, withScreenReaderLayout } from "./db";
 import { importEpub } from "./epub";
 import { decodeUtf8 } from "./import-text";
 import { legacyPageProgress } from "./navigation";
@@ -273,6 +273,36 @@ function sessionChanges(localCount: number, incoming: ReadingSessionRecord[], ow
   return changed || removed ? { changed, removed } : undefined;
 }
 
+function settingChanges(local: ReaderPreferencesRecord | undefined, state: BackupBookState) {
+  const before = normalizePreferences(local, state.book.id);
+  const after = normalizePreferences(state.preferences, state.book.id);
+  const changes: { setting: string; from: string; to: string }[] = [];
+  function compare<K extends keyof Omit<ReaderPreferencesRecord, "bookId">>(
+    key: K, setting: string, label: (value: ReaderPreferencesRecord[K]) => string,
+  ) {
+    if (before[key] === after[key]) return;
+    const from = label(before[key]);
+    const to = label(after[key]);
+    // Custom typeface strings may contain arbitrary text from the file.
+    changes.push({ setting, from, to: key === "fontFamily" && from === to ? "another custom typeface" : to });
+  }
+  const toggle = (value: boolean) => value ? "on" : "off";
+  compare("screenReaderMode", "Screen reader mode", toggle);
+  compare("reduceMotion", "Reduce motion", toggle);
+  compare("readingRuler", "Reading ruler", toggle);
+  compare("theme", "Theme", value => value === "contrast" ? "high contrast" : value);
+  compare("fontSize", "Text size", value => `${value}%`);
+  compare("fontFamily", "Typeface", value => TYPEFACES.get(value) ?? "custom");
+  compare("flow", "Reading flow", value => value === "scrolled" ? "continuous" : "paginated");
+  compare("columnCount", "Columns", String);
+  compare("textAlign", "Alignment", value => value === "start" ? "book default" : value);
+  compare("lineHeight", "Line height", String);
+  compare("pageGutter", "Margins", value => `${value} px`);
+  compare("letterSpacing", "Letter spacing", value => `${value} em`);
+  compare("wordSpacing", "Word spacing", value => `${value} em`);
+  return changes;
+}
+
 async function inspectBook(state: BackupBookState, phase: "review" | "confirm") {
   const id = state.book.id;
   const incomingSessions = state.sessions ?? [];
@@ -298,6 +328,7 @@ async function inspectBook(state: BackupBookState, phase: "review" | "confirm") 
   const digest = await Dexie.waitFor(crypto.subtle.digest("SHA-256", bytes));
   const changes = phase === "review" && annotations.length > 0 && notebookChanges(annotations, state.annotations);
   const position = phase === "review" && book && positionWarning(book, state.book);
+  const settings = phase === "review" && book ? settingChanges(preferences, state) : [];
   const history = phase === "review" && sessions.length > 0 && sessionChanges(sessions.length, incomingSessions, sessionOwners);
   return {
     fingerprint: new Uint8Array(digest).join(","),
@@ -306,6 +337,7 @@ async function inspectBook(state: BackupBookState, phase: "review" | "confirm") 
       local: book ? describeCopy({ book, annotations, sessions }) : undefined,
       incoming: describeCopy(state),
       ...(position && { positionWarning: position }),
+      ...(settings.length && { settingChanges: settings }),
       ...(changes && { notebookChanges: changes }),
       ...(history && { sessionChanges: history }),
     },

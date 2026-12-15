@@ -23,6 +23,7 @@ import {
   subscribeLibraryChanges,
   saveReaderChange,
   toggleManualFinish,
+  TYPEFACES,
   updateBook,
   withScreenReaderLayout,
 } from "./lib/db";
@@ -448,6 +449,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
   const warnings = new Intl.ListFormat("en").format([
     review.books.some(book => book.local && book.sourceWarning) && "EPUB",
     review.books.some(book => book.positionWarning) && "reading position",
+    review.books.some(book => book.settingChanges) && "reading settings",
     review.books.some(book => book.notebookChanges) && "notebook",
     review.books.some(book => book.sessionChanges) && "reading history",
   ].filter(label => label !== false));
@@ -487,7 +489,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
           {!keepExisting && warnings && <strong> Check the {warnings} warnings below before restoring.</strong>}
         </p>
         <ul>
-          {review.books.map(({ id, local, incoming, sourceWarning, positionWarning, notebookChanges, sessionChanges }) => (
+          {review.books.map(({ id, local, incoming, sourceWarning, positionWarning, settingChanges, notebookChanges, sessionChanges }) => (
             <li key={id}>
               <strong>{local ? keepExisting ? "Keep" : "Replace" : "Add"} “<bdi>{local?.title ?? incoming.title}</bdi>”</strong>
               {local && !keepExisting && sourceWarning && (
@@ -500,6 +502,13 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
               {!keepExisting && positionWarning && (
                 <strong className="restore-warning">
                   Restoring will {positionWarning === "removed" ? "remove" : "change"} your saved reading position.
+                </strong>
+              )}
+              {!keepExisting && settingChanges && (
+                <strong className="restore-warning">
+                  {settingChanges.map(({ setting, from, to }) => to === "on" || to === "off"
+                    ? `${setting} will turn ${to}.`
+                    : `${setting} will change from ${from} to ${to}.`).join(" ")}
                 </strong>
               )}
               {!keepExisting && notebookChanges && <RestoreWarning kind="notebook" {...notebookChanges} />}
@@ -1935,10 +1944,7 @@ function AppearancePanel({ preferences, onChange }: { preferences: ReaderPrefere
         {(["paper", "sepia", "night", "contrast"] as const).map((theme) => <button key={theme} type="button" aria-pressed={preferences.theme === theme} onClick={() => void onChange({ theme })}>{theme}</button>)}
       </div></fieldset>
       <label>Typeface<select value={preferences.fontFamily} onChange={(event) => void onChange({ fontFamily: event.target.value })}>
-        <option value="Charter, 'Iowan Old Style', Georgia, serif">Book serif</option>
-        <option value="Inter, system-ui, sans-serif">Clean sans</option>
-        <option value="Atkinson Hyperlegible, system-ui, sans-serif">Accessible sans</option>
-        <option value="Georgia, serif">Georgia</option>
+        {Array.from(TYPEFACES, ([family, label]) => <option key={family} value={family}>{label}</option>)}
       </select></label>
       <RangeControl label="Text size" value={preferences.fontSize} min={75} max={200} step={5} suffix="%" onChange={(fontSize) => void onChange({ fontSize })} />
       <RangeControl label="Line height" value={preferences.lineHeight} min={1.1} max={2.2} step={0.1} onChange={(lineHeight) => void onChange({ lineHeight })} />

@@ -342,6 +342,44 @@ describe("library backup", () => {
     return { archive, expectLocalIntact, states, note };
   }
 
+  it("reviews reading settings that an older backup would reset only for matching books", async () => {
+    const { archive, states } = await pair();
+    const settings = { screenReaderMode: true, reduceMotion: true, readingRuler: true, fontSize: 175, theme: "contrast" as const };
+    await db.preferences.update("first", settings);
+    const file = archive(false, [
+      { ...states[0], preferences: undefined }, { ...states[1], preferences: settings },
+    ]);
+    const review = await reviewLibraryBackup(file);
+    expect(review.books[0].settingChanges).toEqual([
+      { setting: "Screen reader mode", from: "on", to: "off" },
+      { setting: "Reduce motion", from: "on", to: "off" },
+      { setting: "Reading ruler", from: "on", to: "off" },
+      { setting: "Theme", from: "high contrast", to: "paper" },
+      { setting: "Text size", from: "175%", to: "100%" },
+      { setting: "Reading flow", from: "continuous", to: "paginated" },
+    ]);
+    expect(review.books[1].settingChanges).toBeUndefined();
+    await review.confirm("missing");
+    expect(await db.preferences.get("first")).toMatchObject(settings);
+    await (await reviewLibraryBackup(file)).confirm();
+    expect(await db.preferences.get("first")).toEqual({ bookId: "first", ...storage.DEFAULT_PREFERENCES });
+  });
+
+  it("compares effective reading settings and keeps arbitrary typeface names out of the review", async () => {
+    const { archive, states } = await pair();
+    const preview = async (preferences: unknown) => (await reviewLibraryBackup(archive(false, [
+      { ...states[0], preferences },
+    ]))).books[0];
+    await db.preferences.delete("first");
+    expect((await preview({ theme: "invalid", bookId: "elsewhere" })).settingChanges).toBeUndefined();
+    await db.preferences.put({ ...storage.DEFAULT_PREFERENCES, bookId: "first", screenReaderMode: true, fontSize: 200 });
+    const same = { columnCount: 2, flow: "paginated", screenReaderMode: true, fontSize: 300 };
+    expect((await preview(same)).settingChanges).toBeUndefined();
+    const changed = await preview({ ...same, fontFamily: "private file text" });
+    expect(changed.settingChanges).toEqual([{ setting: "Typeface", from: "Book serif", to: "custom" }]);
+    expect(JSON.stringify(changed)).not.toContain("private file text");
+  });
+
   it("restores the screen reader layout from an older conflicting backup", async () => {
     const { archive, states } = await pair();
     const settings = { screenReaderMode: true, theme: "night", reduceMotion: true, flow: "paginated", columnCount: 2 };
@@ -832,6 +870,7 @@ describe("library backup", () => {
         id: "first",
         local: { title: "Backup Book", progress: 0.73, annotations: 1, notes: 1, sessions: 1 },
         sourceWarning: "unknown",
+        settingChanges: [{ setting: "Theme", from: "night", to: "paper" }],
         notebookChanges: { changed: 0, removed: 1 },
         sessionChanges: { changed: 0, removed: 1 },
         incoming: { title: "Backup Book", progress: 0.11, annotations: 0, notes: 0, sessions: 0 },
