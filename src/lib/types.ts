@@ -32,6 +32,14 @@ export interface StoredManifest {
 
 export interface BookRecord {
   id: string;
+  // Local only. Existing books may predate import revisions. Restore also
+  // marks a reviewed position, which a fresh import does not have.
+  importRevision?: string;
+  restoreRevision?: string;
+  // Local ordering of deliberate turns across reader windows.
+  lastTurnAt?: number;
+  // Only for notebooks exported before identifier-less EPUBs used a content digest.
+  legacyAnnotationIdentifier?: string;
   title: string;
   author: string;
   description?: string;
@@ -39,6 +47,8 @@ export interface BookRecord {
   importedAt: number;
   lastOpenedAt: number;
   progress: number;
+  // A shelf override only. The saved reading position remains independent.
+  manuallyFinished?: boolean;
   size: number;
   coverPath?: string;
   manifest: StoredManifest;
@@ -54,6 +64,8 @@ export interface ResourceRecord {
 
 export interface AnnotationRecord {
   id: string;
+  // Notebook identity travels with the book. The database key stays local.
+  sourceId?: string;
   bookId: string;
   type: "highlight" | "note" | "bookmark";
   locator: ReturnType<Locator["serialize"]>;
@@ -70,6 +82,10 @@ export interface ReadingSessionRecord {
   bookId: string;
   startedAt: number;
   endedAt: number;
+  // Older sessions only stored wall-clock timestamps.
+  activeMs?: number;
+  // Visible [start, end) timestamps let the weekly cutoff move through a session.
+  activeSpans?: [number, number][];
   startProgress: number;
   endProgress: number;
 }
@@ -92,6 +108,7 @@ export interface ReaderPreferencesRecord {
 }
 
 export interface ImportedBook {
+  generatedIdentifier: boolean;
   book: BookRecord;
   resources: ResourceRecord[];
 }

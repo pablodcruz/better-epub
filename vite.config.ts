@@ -7,8 +7,8 @@ export default defineConfig(({ mode }) => ({
   plugins: [
     react(),
     VitePWA({
-      registerType: "autoUpdate",
-      injectRegister: "auto",
+      // The app listens for controller changes before registering the worker.
+      injectRegister: false,
       strategies: "injectManifest",
       srcDir: "src",
       filename: "service-worker.ts",

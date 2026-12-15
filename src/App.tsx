@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   EpubNavigator,
   EpubPreferences,
@@ -8,46 +8,86 @@ import {
 import { DecorationStyleType, type BasicTextSelection } from "@readium/navigator-html-injectables";
 import { Link, Locator, type Publication } from "@readium/shared";
 import {
+  bookCopyKey,
+  changeAnnotation,
   db,
+  getAnnotationExportSnapshot,
   getPreferences,
   getStorageStatus,
+  type NotebookDifference,
   removeBook,
   requestPersistentStorage,
+  saveImportedAnnotations,
   saveImportedBook,
+  savePreferences,
   subscribeLibraryChanges,
-  notifyLibraryChange,
+  saveReaderChange,
+  toggleManualFinish,
+  TYPEFACES,
   updateBook,
+  withScreenReaderLayout,
 } from "./lib/db";
 import { importEpub } from "./lib/epub";
-import { createPositions, createPublication, flattenToc } from "./lib/readium";
-import { virtualResourceUrl } from "./lib/paths";
+import { isEpubCandidate } from "./lib/epub-file";
+import { getWeeklyReadingMinutes, startReadingSession } from "./lib/reading-session";
+import { bookmarkLocation, createPositions, createPublication, flattenToc, selectionWithContext } from "./lib/readium";
+import { virtualBookBase, virtualResourceUrl } from "./lib/paths";
 import {
-  createAnnotationArchive,
-  createAnnotationExport,
+  createAnnotationDownloads,
   importAnnotations,
   type AnnotationExportFormat,
 } from "./lib/annotations";
-import { createLibraryBackup, restoreLibraryBackup } from "./lib/backup";
-import { extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
-import { pageTurnForKey, pageTurnForSwipe, type PageTurn } from "./lib/navigation";
-import { adjacentResourceLocator, loadSpeechSegments, type SpeechSegment } from "./lib/read-aloud";
-import { findResourceMatches, type BookSearchResult } from "./lib/search";
+import { createLibraryBackup, reviewLibraryBackup, type RestoreMode, type RestoreReview } from "./lib/backup";
+import { documentFootnote, extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
+import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, readingStatus, type PageTurn } from "./lib/navigation";
+import { adjacentResourceLocator, loadSpeechSegments, SPEECH_BATCH_SIZE, speechInView, SpeechPositionError, type SpeechSegment } from "./lib/read-aloud";
+import { createBookSearch, SEARCH_PAGE_SIZE, searchBreaks, type SearchPage } from "./lib/search";
 import type {
   AnnotationRecord,
   BookRecord,
   ManifestLinkJson,
   ReaderPreferencesRecord,
-  ReadingSessionRecord,
 } from "./lib/types";
 
-type AppRoute = { screen: "library" } | { screen: "reader"; bookId: string };
-type StorageStatus = Awaited<ReturnType<typeof getStorageStatus>>;
+type LibraryMessage = string | { bookKey: string; text: string };
+const messageText = (message: LibraryMessage) => typeof message === "string" ? message : message.text;
+
+interface LibraryState {
+  books: BookRecord[];
+  selection?: { bookId: string; opening: boolean };
+  message: LibraryMessage;
+}
+
+const REMOVED_BOOK = "This book was removed from your library in another tab.";
+const STALE_BOOK = "This book was removed from your library, restored or replaced in another tab.";
+interface StorageStatus {
+  usage?: number;
+  persisted?: boolean;
+  notice?: string;
+}
+type FileLaunchConsumer = (launch: { files: FileSystemFileHandle[] }) => void;
+interface FileLaunchQueue {
+  setConsumer(consume: FileLaunchConsumer): void;
+}
+
 type InstallPromptEvent = Event & {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 };
+const VOICE_ERROR = "Read aloud stopped because the system voice could not continue.";
 type ReadAloudStatus = "idle" | "loading" | "playing" | "paused";
+interface SpeechQueue {
+  batches: ReturnType<typeof loadSpeechSegments>;
+  segments: SpeechSegment[];
+  index: number;
+}
+interface SpeechSettings {
+  rate: number;
+  voices: SpeechSynthesisVoice[];
+  voice: SpeechSynthesisVoice | null;
+}
 type LibraryFilter = "all" | "unread" | "reading" | "finished";
+const LIBRARY_HEADINGS = { all: "All books", unread: "Unread books", reading: "Continue reading", finished: "Finished books" };
 type LibrarySort = "recent" | "title" | "author" | "progress";
 interface CatalogBook {
   id: string;
@@ -68,32 +108,111 @@ const FREE_BOOKS: CatalogBook[] = [
   { id: "frankenstein", title: "Frankenstein", author: "Mary Shelley", category: "Science fiction", description: "An ambitious experiment gives life to a being its creator immediately rejects.", fileName: "mary-shelley_frankenstein.epub", downloadUrl: "https://standardebooks.org/ebooks/mary-shelley/frankenstein/downloads/mary-shelley_frankenstein.epub?source=download", pageUrl: "https://standardebooks.org/ebooks/mary-shelley/frankenstein" },
 ];
 
+const layoutHint = "Turn off Screen reader mode in Appearance to change columns or switch to pages.";
+
 export default function App() {
-  const [route, setRoute] = useState<AppRoute>({ screen: "library" });
-  const [books, setBooks] = useState<BookRecord[]>([]);
-  const [sessions, setSessions] = useState<ReadingSessionRecord[]>([]);
+  const [{ books, selection, message }, setLibrary] = useState<LibraryState>({ books: [], message: "" });
+  const [interrupted, setInterrupted] = useState<InterruptedDraft[]>([]);
+  const refreshId = useRef(0);
+  const setMessage = useCallback((message: LibraryMessage) => setLibrary((state) => ({ ...state, message })), []);
+  const [readingMinutes, setReadingMinutes] = useState(0);
   const [importing, setImporting] = useState(false);
-  const [message, setMessage] = useState("");
   const [managingLibrary, setManagingLibrary] = useState(false);
-  const [storageStatus, setStorageStatus] = useState<StorageStatus>({ persisted: false, usage: 0, quota: 0 });
+  const [restoreReview, setRestoreReview] = useState<RestoreReview | null>(null);
+  const [storageStatus, setStorageStatus] = useState<StorageStatus>({});
+  const protectionRequest = useRef(0);
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
 
-  const refresh = useCallback(async () => {
-    const [nextBooks, nextStorage, nextSessions] = await Promise.all([
-      db.books.orderBy("lastOpenedAt").reverse().toArray(),
-      getStorageStatus(),
-      db.sessions.orderBy("startedAt").reverse().limit(500).toArray(),
-    ]);
-    setBooks(nextBooks);
-    setStorageStatus(nextStorage);
-    setSessions(nextSessions);
+  const loadLibrary = useCallback(async (id: number, reader?: BookRecord) => {
+    const nextBooks = await db.books.orderBy("lastOpenedAt").reverse().toArray();
+    if (id !== refreshId.current) return;
+    // Page turns also notify the library. Defer the history scan until we
+    // return to the shelf, unless the open copy was removed or replaced.
+    const stillReading = reader && nextBooks.some(book => book.id === reader.id && bookCopyKey(book) === bookCopyKey(reader));
+    const nextMinutes = stillReading ? undefined : await getWeeklyReadingMinutes();
+    // A slower, older snapshot must not undo a newer removal or restore.
+    if (id !== refreshId.current) return;
+    setLibrary((state) => {
+      const selected = state.selection;
+      if (selected) {
+        const next = nextBooks.find(book => book.id === selected.bookId);
+        if (!next) return { books: nextBooks, message: REMOVED_BOOK };
+        const previous = state.books.find(book => book.id === selected.bookId);
+        // A restore remounts the reader at the reviewed position. If the
+        // removal notification was missed, never auto-open a fresh import.
+        if (previous && bookCopyKey(next) !== bookCopyKey(previous)
+          && (!next.restoreRevision || next.restoreRevision === previous.restoreRevision)) {
+          return { books: nextBooks, message: `“${previous.title}” was replaced in another tab. Choose a book to open.` };
+        }
+      }
+      return { ...state, books: nextBooks };
+    });
+    if (nextMinutes !== undefined) setReadingMinutes(nextMinutes);
   }, []);
+
+  // A restore broadcasts a change even to this tab. Keep the dialog open
+  // until the latest shelf read settles, whichever request started it.
+  const restoreDisplay = useRef<((success: boolean) => void) | null>(null);
+  const refresh = useCallback(async (reader?: BookRecord) => {
+    const id = ++refreshId.current;
+    const finish = restoreDisplay.current;
+    const result = loadLibrary(id, reader);
+    if (!finish) return result;
+    const success = await result.then(() => true, () => false);
+    if (id !== refreshId.current) return;
+    restoreDisplay.current = null;
+    finish(success);
+  }, [loadLibrary]);
 
   useEffect(() => {
     void refresh();
+    // A pending book read must not start a history scan after unmount.
+    return () => { ++refreshId.current; };
   }, [refresh]);
 
-  useEffect(() => subscribeLibraryChanges(() => void refresh()), [refresh]);
+  const book = books.find(candidate => candidate.id === selection?.bookId);
+  // A notification can supersede the return refresh before React renders
+  // the shelf. Only that exact selection has closed, even on a quick reopen.
+  const closedSelection = useRef<LibraryState["selection"]>(undefined);
+  const refreshOnChange = useEffectEvent(() => refresh(selection === closedSelection.current ? undefined : book));
+  useEffect(() => subscribeLibraryChanges(refreshOnChange), []);
+
+  useEffect(() => {
+    if (selection) return;
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [refresh, selection]);
+
+  // Neither optional browser query should delay the library or the other query.
+  useEffect(() => {
+    let current = true;
+    const request = protectionRequest.current;
+    const { estimate, persisted } = getStorageStatus();
+    void estimate.then(value => {
+      if (current) setStorageStatus(status => ({ ...status, usage: value?.usage }));
+    });
+    void persisted.then(value => {
+      if (current && request === protectionRequest.current) {
+        setStorageStatus(status => ({ ...status, persisted: value }));
+      }
+    });
+    return () => { current = false; };
+  }, [books]);
+
+  const protectLibrary = useCallback(async (manual = false) => {
+    const request = ++protectionRequest.current;
+    const persisted = await requestPersistentStorage();
+    if (request !== protectionRequest.current || (!manual && !persisted)) return;
+    // Ignore an older status query even if it started during this request.
+    ++protectionRequest.current;
+    const notice = manual && !persisted
+      ? persisted === false ? "Protection declined. Keep a backup." : "Protection unavailable. Keep a backup."
+      : undefined;
+    setStorageStatus(status => ({ ...status, persisted, notice }));
+  }, []);
 
   useEffect(() => {
     const handleInstallPrompt = (event: Event) => {
@@ -109,30 +228,80 @@ export default function App() {
     };
   }, []);
 
-  const handleImport = useCallback(async (files: FileList | File[]) => {
-    const candidates = [...files].filter((file) => file.name.toLowerCase().endsWith(".epub"));
+  const handleImport = useCallback(async (files: FileList | File[], unreadable = 0) => {
+    const warning = unreadable
+      ? `${unreadable} ${unreadable === 1 ? "file" : "files"} could not be read. Choose ${unreadable === 1 ? "it" : "them"} again to retry.`
+      : "";
+    const candidates = [...files].filter(isEpubCandidate);
     if (candidates.length === 0) {
-      setMessage("Choose an EPUB file to import.");
-      return;
+      const message = warning || "Choose an EPUB file to import.";
+      setMessage(message);
+      return message;
     }
     setImporting(true);
     setMessage("");
     try {
-      const importedTitles: string[] = [];
+      const added: string[] = [];
+      const existing: string[] = [];
+      const failures: string[] = warning ? [warning] : [];
       for (const file of candidates) {
-        const imported = await importEpub(file);
-        await saveImportedBook(imported.book, imported.resources);
-        importedTitles.push(imported.book.title);
+        try {
+          const { book, resources } = await importEpub(file);
+          if (await saveImportedBook(book, resources)) added.push(book.title);
+          else existing.push(book.title);
+        } catch (error) {
+          const reason = error instanceof Error && !(error instanceof DOMException)
+            ? error.message : "The EPUB could not be imported.";
+          failures.push(`${file.name} — ${reason}`);
+        }
       }
-      await requestPersistentStorage();
-      await refresh();
-      setMessage(`${candidates.length === 1 ? `“${importedTitles[0]}”` : `${candidates.length} books`} imported locally.`);
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "The EPUB could not be imported.");
+      if (added.length) void protectLibrary();
+      await refresh().catch(() => failures.push("Reload to see the latest library."));
+      const summary = [];
+      if (added.length) {
+        summary.push(added.length === 1 ? `“${added[0]}” imported locally.` : `${added.length} books imported locally.`);
+      }
+      if (existing.length) {
+        summary.push(existing.length === 1 ? `“${existing[0]}” is already in your library.` : `${existing.length} books already in your library.`);
+      }
+      const message = [...summary, ...failures].join(" ");
+      setMessage(message);
+      return message;
     } finally {
       setImporting(false);
     }
-  }, [refresh]);
+  }, [refresh, protectLibrary]);
+
+  // The window has one consumer, including across Strict Mode effect replays.
+  // A later launch must wait for earlier file reads and database writes.
+  const launchRegistered = useRef(false);
+  useEffect(() => {
+    const queue = (window as Window & { launchQueue?: FileLaunchQueue }).launchQueue;
+    if (launchRegistered.current || typeof queue?.setConsumer !== "function") return;
+    let pending = Promise.resolve();
+    const consume: FileLaunchConsumer = ({ files }) => {
+      if (!files.length) return;
+      pending = pending.then(async () => {
+        const opened: File[] = [];
+        for (const handle of files) {
+          try {
+            opened.push(await handle.getFile());
+          } catch {
+            // Permission may have been revoked for just one file.
+          }
+        }
+        await handleImport(opened, files.length - opened.length);
+      }).catch(() => setMessage("The files could not be imported. Choose them again to retry."));
+      return pending;
+    };
+    launchRegistered.current = true;
+    try {
+      queue.setConsumer(consume);
+    } catch {
+      // The optional API can be unavailable even if exposed by the browser.
+      if (location.search === "?import=epub") setMessage("Choose your EPUB file in the library to import it.");
+    }
+  }, [handleImport, setMessage]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -144,56 +313,133 @@ export default function App() {
     }).catch((error) => setMessage(error instanceof Error ? error.message : "The shared EPUB could not be opened."));
   }, [handleImport]);
 
-  const handleBackup = useCallback(async () => {
+  const handleBackup = useCallback(async (book?: BookRecord) => {
+    const report = (text: string) => setMessage(book ? { bookKey: bookCopyKey(book), text } : text);
     setManagingLibrary(true);
     setMessage("");
     try {
-      const backup = await createLibraryBackup();
+      const backup = await createLibraryBackup(book);
       downloadBlob(backup.blob, backup.name);
-      setMessage(`${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"} backed up with reading progress, history, preferences, and notes.`);
+      const subject = book ? `“${book.title}”` : `${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"}`;
+      report(`Backup download requested for ${subject} with reading progress, history, preferences, and notes. Check that the file was saved before removing any original copies.`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "The library backup could not be created.");
+      const reason = error instanceof Error ? error.message : "The backup could not be created.";
+      if (book && !reason.includes(`“${book.title}”`)) report(`Could not back up “${book.title}”. ${reason}`);
+      else if (!book && books.length > 1) report(`${reason} To save individual titles with their reading data, choose “Back up book” on each card.`);
+      else report(reason);
     } finally {
       setManagingLibrary(false);
     }
-  }, []);
+  }, [books.length, setMessage]);
 
   const handleRestore = useCallback(async (file: File) => {
     setManagingLibrary(true);
     setMessage("");
     try {
-      const count = await restoreLibraryBackup(file);
-      await requestPersistentStorage();
-      await refresh();
-      setMessage(`${count} ${count === 1 ? "book" : "books"} restored with reading progress, history, preferences, and notes.`);
+      const review = await reviewLibraryBackup(file);
+      if (review.books.length) setRestoreReview(review);
+      else setMessage("This backup contains no books.");
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "The library backup could not be restored.");
+      setMessage(error instanceof Error ? error.message : "The backup could not be reviewed.");
     } finally {
       setManagingLibrary(false);
     }
+  }, []);
+
+  const confirmRestore = async (mode: RestoreMode) => {
+    if (!restoreReview || managingLibrary) return;
+    setManagingLibrary(true);
+    try {
+      const count = await restoreReview.confirm(mode);
+      // The restore has committed. Report later display problems separately.
+      void protectLibrary();
+      const displayed = await new Promise<boolean>(resolve => {
+        restoreDisplay.current = resolve;
+        void refresh();
+      });
+      const warning = displayed ? "" : " Reload to see the latest library.";
+      const action = mode === "missing" ? "added" : "restored";
+      const kept = mode === "missing" ? " Existing books were left unchanged." : "";
+      setMessage(`${count} ${count === 1 ? "book" : "books"} ${action} with reading progress, history, preferences, and notes.${kept}${warning}`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "The library backup could not be restored.");
+    } finally {
+      setRestoreReview(null);
+      setManagingLibrary(false);
+    }
+  };
+
+  const openBook = useCallback(async (book: BookRecord) => {
+    const bookId = book.id;
+    const request = { bookId, opening: true };
+    // A shelf read started before opening can still be waiting on history.
+    ++refreshId.current;
+    setLibrary((state) => ({ ...state, selection: request, message: "" }));
+    try {
+      const opened = await updateBook(book, { lastOpenedAt: Date.now() });
+      setLibrary((state) => {
+        // A refresh may already have cancelled this open.
+        if (state.selection !== request) return state;
+        if (!opened) return { books: state.books, message: STALE_BOOK };
+        // Resume from the copy checked under the write lock, even if the shelf
+        // missed a page turn. A restore that already replaced it still wins.
+        const books = state.books.map(row => row.id === bookId && bookCopyKey(row) === bookCopyKey(opened) ? opened : row);
+        return { ...state, books, selection: { bookId, opening: false } };
+      });
+      // The stale shelf may not have received a change notification yet.
+      if (!opened) await refresh();
+    } catch {
+      setLibrary((state) => state.selection === request
+        ? { books: state.books, message: "This book could not be opened. Try again." }
+        : state);
+    }
   }, [refresh]);
 
-  const openBook = useCallback(async (bookId: string) => {
-    await updateBook(bookId, { lastOpenedAt: Date.now() });
-    setRoute({ screen: "reader", bookId });
-  }, []);
+  const handleToggleFinish = async (book: BookRecord) => {
+    let message: string;
+    try {
+      const saved = await toggleManualFinish(book);
+      if (!saved) message = `“${book.title}” changed or was removed in another tab. Finish status was not updated.`;
+      else if (book.manuallyFinished) message = `Removed the finish mark from “${book.title}”.`;
+      else message = `“${book.title}” marked as finished.`;
+    } catch {
+      setMessage(`Could not save the finish status for “${book.title}”. Try again.`);
+      return;
+    }
+    await refresh().catch(() => { message += " Reload to see the latest library."; });
+    setMessage(message);
+  };
 
   const handleDelete = useCallback(async (book: BookRecord) => {
     if (!window.confirm(`Remove “${book.title}” and its local notes?`)) return;
-    await removeBook(book.id);
+    const result = await removeBook(book);
+    if (result === "missing") setMessage(REMOVED_BOOK);
+    else if (result === "replaced") setMessage(`“${book.title}” was replaced in another tab. Nothing was deleted.`);
+    else setMessage("");
     await refresh();
-  }, [refresh]);
+  }, [refresh, setMessage]);
 
-  if (route.screen === "reader") {
-    const book = books.find((candidate) => candidate.id === route.bookId);
-    if (!book) {
-      return <LoadingScreen label="Opening book…" />;
-    }
+  if (selection?.opening) return <LoadingScreen label="Opening book…" />;
+
+  // A restore keeps this selection. A fresh open (even of the same ID) gets
+  // a new one. The library can always review drafts from previous readers.
+  const drafts = book ? interrupted.filter(entry => entry.selection === selection) : interrupted;
+  const draftReview = drafts.length > 0 && (
+    <DraftReview drafts={drafts} onDismiss={entry => setInterrupted(rows => rows.filter(row => row !== entry))} />
+  );
+  if (book) {
     return (
       <ReaderView
         book={book}
-        onBack={() => {
-          setRoute({ screen: "library" });
+        draftReview={draftReview}
+        onInterrupted={changes => {
+          const copies = changes.map(draft => ({ id: crypto.randomUUID(), title: book.title, selection, draft }));
+          setInterrupted(rows => [...copies, ...rows]);
+        }}
+        onBack={(message) => {
+          closedSelection.current = selection;
+          // File launches can finish while the reader is open.
+          setLibrary((state) => ({ ...state, selection: undefined, message: [message, messageText(state.message)].filter(Boolean).join(" ") }));
           void refresh();
         }}
       />
@@ -203,12 +449,14 @@ export default function App() {
   return (
     <LibraryView
       books={books}
-      sessions={sessions}
+      draftReview={draftReview}
+      readingMinutes={readingMinutes}
       importing={importing}
       message={message}
       storageStatus={storageStatus}
       onImport={handleImport}
       onOpen={openBook}
+      onToggleFinish={handleToggleFinish}
       onDelete={handleDelete}
       canInstall={installPrompt !== null}
       onInstall={async () => {
@@ -217,25 +465,141 @@ export default function App() {
         await installPrompt.userChoice;
         setInstallPrompt(null);
       }}
-      onPersist={async () => {
-        await requestPersistentStorage();
-        await refresh();
-      }}
+      onPersist={() => void protectLibrary(true)}
       managingLibrary={managingLibrary}
       onBackup={handleBackup}
       onRestore={handleRestore}
+      restoreReview={restoreReview}
+      onCancelRestore={() => setRestoreReview(null)}
+      onConfirmRestore={confirmRestore}
     />
   );
 }
 
+function CopyDetails({ copy }: { copy: RestoreReview["books"][number]["incoming"] }) {
+  const labels = { unread: "Unread", reading: "In progress", finished: "Finished automatically" };
+  return (
+    <span>
+      {Math.round(copy.progress * 100)}% read · {copy.annotations} {copy.annotations === 1 ? "annotation" : "annotations"}
+      {" "}({copy.notes} {copy.notes === 1 ? "note" : "notes"}) · {copy.sessions} {copy.sessions === 1 ? "session" : "sessions"}
+      {" · "}{copy.manuallyFinished ? "Marked as finished" : labels[readingStatus(copy)]}
+    </span>
+  );
+}
+
+function RestoreWarning({ kind, changed, removed }: { kind: "notebook" | "history"; changed: number; removed: number }) {
+  const entries = (count: number) => kind === "notebook"
+    ? `${count} local notebook ${count === 1 ? "entry" : "entries"}`
+    : `${count} local reading ${count === 1 ? "session" : "sessions"}`;
+  const action = changed ? `change ${entries(changed)}` : `remove ${entries(removed)}`;
+  const extra = changed && removed ? ` and remove ${removed} ${removed === 1 ? "other" : "others"}` : "";
+  return <strong className="restore-warning">Restoring will {action}{extra}.</strong>;
+}
+
+function RestoreDialog({ review, busy, onConfirm, onCancel }: {
+  review: RestoreReview;
+  busy: boolean;
+  onConfirm: (mode: RestoreMode) => void;
+  onCancel: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const [keepExisting, setKeepExisting] = useState(false);
+  const matches = review.books.filter(book => book.local).length;
+  const additions = review.books.length - matches;
+  const warnings = new Intl.ListFormat("en").format([
+    review.books.some(book => book.local && book.sourceWarning) && "EPUB",
+    review.books.some(book => book.positionWarning) && "reading position",
+    review.books.some(book => book.settingChanges) && "reading settings",
+    review.books.some(book => book.notebookChanges) && "notebook",
+    review.books.some(book => book.sessionChanges) && "reading history",
+  ].filter(label => label !== false));
+  useLayoutEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    cancel.current?.focus({ preventScroll: true });
+    return () => node.close();
+  }, []);
+
+  return (
+    <dialog ref={dialog} className="restore-dialog" aria-labelledby="restore-title" aria-describedby="restore-effects"
+      onCancel={event => {
+        event.preventDefault();
+        if (!busy) onCancel();
+      }}>
+      <div className="restore-details" tabIndex={0} role="region" aria-label="Books in this backup">
+        <p className="eyebrow">LIBRARY BACKUP</p>
+        <h2 id="restore-title">Review restore</h2>
+        <strong aria-live="polite" aria-atomic="true">
+          {additions} to add · {matches} to {keepExisting ? "keep" : "replace"}
+        </strong>
+        {additions > 0 && matches > 0 && (
+          <label className="toggle-control">
+            <strong>Keep existing books</strong>
+            <input type="checkbox" checked={keepExisting} disabled={busy} aria-describedby="restore-effects"
+              onChange={event => setKeepExisting(event.target.checked)} />
+          </label>
+        )}
+        <p id="restore-effects">
+          {keepExisting
+            ? "Only missing books will be added with their saved reading data. Existing books and their notes, progress and finish status stay unchanged."
+            : matches
+            ? "For matching books, the backup will replace your local progress, finish status, reading history, preferences, notes, highlights and bookmarks."
+            : "New books will include their saved progress, reading history, preferences and annotations."}
+          {!keepExisting && " Other books stay unchanged."}
+          {!keepExisting && warnings && <strong> Check the {warnings} warnings below before restoring.</strong>}
+        </p>
+        <ul>
+          {review.books.map(({ id, local, incoming, sourceWarning, positionWarning, settingChanges, notebookChanges, sessionChanges }) => (
+            <li key={id}>
+              <strong>{local ? keepExisting ? "Keep" : "Replace" : "Add"} “<bdi>{local?.title ?? incoming.title}</bdi>”</strong>
+              {local && !keepExisting && sourceWarning && (
+                <strong className="restore-warning">
+                  {sourceWarning === "different"
+                    ? "Restoring will replace your local EPUB with a different file."
+                    : "The EPUB files could not be compared. Restoring will replace your local EPUB."}
+                </strong>
+              )}
+              {!keepExisting && positionWarning && (
+                <strong className="restore-warning">
+                  Restoring will {positionWarning === "removed" ? "remove" : "change"} your saved reading position.
+                </strong>
+              )}
+              {!keepExisting && settingChanges && (
+                <strong className="restore-warning">
+                  {settingChanges.map(({ setting, from, to }) => to === "on" || to === "off"
+                    ? `${setting} will turn ${to}.`
+                    : `${setting} will change from ${from} to ${to}.`).join(" ")}
+                </strong>
+              )}
+              {!keepExisting && notebookChanges && <RestoreWarning kind="notebook" {...notebookChanges} />}
+              {!keepExisting && sessionChanges && <RestoreWarning kind="history" {...sessionChanges} />}
+              {local && <div>On this device · <CopyDetails copy={local} /></div>}
+              <div>Backup{local && local.title !== incoming.title && <> “<bdi>{incoming.title}</bdi>”</>} · <CopyDetails copy={incoming} /></div>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <footer>
+        <button ref={cancel} type="button" className="secondary-button" disabled={busy} onClick={onCancel}>Cancel</button>
+        <button type="button" className="primary-button" disabled={busy} onClick={() => onConfirm(keepExisting ? "missing" : "all")}>
+          {busy ? "Restoring…" : keepExisting ? "Add missing books" : "Restore library"}
+        </button>
+      </footer>
+    </dialog>
+  );
+}
+
 function LibraryView({
-  books,
-  sessions,
+  books: storedBooks,
+  draftReview,
+  readingMinutes,
   importing,
   message,
   storageStatus,
   onImport,
   onOpen,
+  onToggleFinish,
   onDelete,
   canInstall,
   onInstall,
@@ -243,22 +607,34 @@ function LibraryView({
   managingLibrary,
   onBackup,
   onRestore,
+  restoreReview,
+  onCancelRestore,
+  onConfirmRestore,
 }: {
   books: BookRecord[];
-  sessions: ReadingSessionRecord[];
+  draftReview: React.ReactNode;
+  readingMinutes: number;
   importing: boolean;
-  message: string;
+  message: LibraryMessage;
   storageStatus: StorageStatus;
-  onImport: (files: FileList | File[]) => void | Promise<void>;
-  onOpen: (bookId: string) => void;
+  onImport: (files: FileList | File[]) => Promise<string>;
+  onOpen: (book: BookRecord) => void;
+  onToggleFinish: (book: BookRecord) => Promise<void>;
   onDelete: (book: BookRecord) => void;
   canInstall: boolean;
   onInstall: () => void;
   onPersist: () => void;
   managingLibrary: boolean;
-  onBackup: () => void;
+  onBackup: (book?: BookRecord) => void;
   onRestore: (file: File) => void;
+  restoreReview: RestoreReview | null;
+  onCancelRestore: () => void;
+  onConfirmRestore: (mode: RestoreMode) => void;
 }) {
+  const restoreButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (restoreReview) return () => restoreButton.current?.focus();
+  }, [restoreReview]);
   const inputRef = useRef<HTMLInputElement>(null);
   const restoreInputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -268,14 +644,16 @@ function LibraryView({
   const [discovering, setDiscovering] = useState(false);
   const [catalogImporting, setCatalogImporting] = useState("");
   const [catalogMessage, setCatalogMessage] = useState("");
+  // Derive the whole shelf from the same positions without migrating stored books.
+  const books = useMemo(() => storedBooks.map(book => {
+    const progress = legacyPageProgress(book);
+    return progress === undefined ? book : { ...book, progress };
+  }), [storedBooks]);
   const visibleBooks = useMemo(() => {
     const needle = libraryQuery.trim().toLocaleLowerCase();
     const filtered = books.filter((book) => {
       if (needle && !`${book.title} ${book.author}`.toLocaleLowerCase().includes(needle)) return false;
-      if (libraryFilter === "unread") return book.progress <= 0;
-      if (libraryFilter === "reading") return book.progress > 0 && book.progress < 0.98;
-      if (libraryFilter === "finished") return book.progress >= 0.98;
-      return true;
+      return libraryFilter === "all" || readingStatus(book) === libraryFilter;
     });
     return [...filtered].sort((left, right) => {
       if (librarySort === "title") return left.title.localeCompare(right.title);
@@ -284,10 +662,15 @@ function LibraryView({
       return right.lastOpenedAt - left.lastOpenedAt;
     });
   }, [books, libraryFilter, libraryQuery, librarySort]);
-  const weekStart = Date.now() - 7 * 24 * 60 * 60 * 1_000;
-  const readingMinutes = Math.round(sessions.filter((session) => session.endedAt >= weekStart).reduce((total, session) => total + Math.min(6 * 60 * 60 * 1_000, Math.max(0, session.endedAt - session.startedAt)), 0) / 60_000);
-  const inProgress = books.filter((book) => book.progress > 0 && book.progress < 0.98).length;
-  const finished = books.filter((book) => book.progress >= 0.98).length;
+  // If a filter or replacement hides the original card, keep its result on the shelf.
+  const noticeBook = typeof message === "string" ? undefined : visibleBooks.find(book => bookCopyKey(book) === message.bookKey);
+  const noticeRef = useRef<HTMLParagraphElement>(null);
+  const notice = message && <p ref={noticeRef} className="status-message">{messageText(message)}</p>;
+  useLayoutEffect(() => {
+    if (typeof message !== "string") noticeRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [message]);
+  const inProgress = books.filter((book) => readingStatus(book) === "reading").length;
+  const finished = books.filter((book) => readingStatus(book) === "finished").length;
 
   const importCatalogBook = async (catalogBook: CatalogBook) => {
     setCatalogImporting(catalogBook.id);
@@ -297,8 +680,8 @@ function LibraryView({
       if (!response.ok) throw new Error(`The provider returned ${response.status}.`);
       const blob = await response.blob();
       if (blob.size > 250 * 1024 * 1024) throw new Error("This EPUB exceeds the 250 MB import limit.");
-      await onImport([new File([blob], catalogBook.fileName, { type: "application/epub+zip" })]);
-      setCatalogMessage(`“${catalogBook.title}” is now in your local library.`);
+      const file = new File([blob], catalogBook.fileName, { type: "application/epub+zip" });
+      setCatalogMessage(await onImport([file]));
     } catch (reason) {
       setCatalogMessage(reason instanceof Error ? reason.message : "The free book could not be imported.");
     } finally {
@@ -308,6 +691,10 @@ function LibraryView({
 
   return (
     <div className="app-shell library-shell">
+      {restoreReview && (
+        <RestoreDialog review={restoreReview} busy={managingLibrary} onConfirm={onConfirmRestore}
+          onCancel={onCancelRestore} />
+      )}
       <header className="library-header">
         <Brand />
         <div className="library-actions">
@@ -320,11 +707,11 @@ function LibraryView({
             </button>
           )}
           {books.length > 0 && (
-            <button className="secondary-button" type="button" onClick={onBackup} disabled={managingLibrary || importing}>
+            <button className="secondary-button" type="button" onClick={() => onBackup()} disabled={managingLibrary || importing}>
               <Icon name="download" /> Backup
             </button>
           )}
-          <button className="secondary-button" type="button" onClick={() => restoreInputRef.current?.click()} disabled={managingLibrary || importing}>
+          <button ref={restoreButton} aria-haspopup="dialog" className="secondary-button" type="button" onClick={() => restoreInputRef.current?.click()} disabled={managingLibrary || importing}>
             <Icon name="upload" /> {managingLibrary ? "Working…" : "Restore"}
           </button>
           <button className="primary-button" type="button" onClick={() => inputRef.current?.click()} disabled={importing || managingLibrary}>
@@ -338,7 +725,11 @@ function LibraryView({
           aria-label="Choose EPUB files"
           accept=".epub,application/epub+zip"
           multiple
-          onChange={(event) => event.target.files && onImport(event.target.files)}
+          onChange={(event) => {
+            const files = Array.from(event.target.files ?? []);
+            event.target.value = "";
+            if (files.length) void onImport(files);
+          }}
         />
         <input
           ref={restoreInputRef}
@@ -364,7 +755,10 @@ function LibraryView({
           <StorageBadge status={storageStatus} onPersist={onPersist} />
         </section>
 
-        {message && <p className="status-message" role="status">{message}</p>}
+        <div role="status">
+          {noticeBook ? <span className="visually-hidden">{messageText(message)}</span> : notice}
+        </div>
+        {draftReview}
 
         {books.length > 0 && <section className="reading-overview" aria-label="Reading overview">
           <div><span>{inProgress}</span><small>In progress</small></div>
@@ -396,8 +790,8 @@ function LibraryView({
         ) : (
           <section aria-label="Imported books">
             <div className="section-heading">
-              <h2>Continue reading</h2>
-              <span>{books.length} {books.length === 1 ? "book" : "books"}</span>
+              <h2>{LIBRARY_HEADINGS[libraryFilter]}</h2>
+              <span>{visibleBooks.length} {visibleBooks.length === 1 ? "book" : "books"}</span>
             </div>
             <div className="library-controls">
               <label className="library-search"><Icon name="search" /><span className="visually-hidden">Search your library</span><input value={libraryQuery} onChange={(event) => setLibraryQuery(event.target.value)} placeholder="Search title or author" /></label>
@@ -407,7 +801,10 @@ function LibraryView({
             {visibleBooks.length === 0 ? <div className="empty-library-filter"><h3>No books found</h3><p>Try a different search or reading status.</p><button className="secondary-button" type="button" onClick={() => { setLibraryQuery(""); setLibraryFilter("all"); }}>Clear filters</button></div> :
             <div className="book-grid">
               {visibleBooks.map((book) => (
-                <BookCard key={book.id} book={book} onOpen={() => onOpen(book.id)} onDelete={() => onDelete(book)} />
+                <BookCard key={bookCopyKey(book)} book={book} onOpen={() => onOpen(book)}
+                  onBackup={() => onBackup(book)} backupDisabled={managingLibrary || importing}
+                  backupNotice={noticeBook === book && notice}
+                  onToggleFinish={onToggleFinish} onDelete={() => onDelete(book)} />
               ))}
               <button className="add-book-card" type="button" onClick={() => inputRef.current?.click()}>
                 <Icon name="plus" />
@@ -432,24 +829,58 @@ function LibraryView({
   );
 }
 
-function BookCard({ book, onOpen, onDelete }: { book: BookRecord; onOpen: () => void; onDelete: () => void }) {
+function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onToggleFinish, onDelete }: {
+  book: BookRecord;
+  onOpen: () => void;
+  onBackup: () => void;
+  backupDisabled: boolean;
+  backupNotice: React.ReactNode;
+  onToggleFinish: (book: BookRecord) => Promise<void>;
+  onDelete: () => void;
+}) {
   const coverUrl = useCoverUrl(book);
   const sourceUrl = useSourceUrl(book);
+  const statusId = useId();
+  const backupId = useId();
+  const [saving, setSaving] = useState(false);
+  const finished = readingStatus(book) === "finished";
+  const action = book.manuallyFinished ? "Undo finish" : "Mark as finished";
+  const percent = Math.round(book.progress * 100);
+  const position = book.manuallyFinished ? `Saved at ${percent}%` : book.progress ? `${percent}% complete` : "Ready to read";
   return (
     <article className="book-card">
-      <button className="book-open" type="button" onClick={onOpen} aria-label={`Open ${book.title}`}>
+      <button className="book-open" type="button" onClick={onOpen} aria-label={`Open ${book.title}`} aria-describedby={statusId}>
         <div className="book-cover">
           {coverUrl ? <img src={coverUrl} alt="" /> : <div className="generated-cover"><span>{book.title}</span></div>}
         </div>
         <div className="book-copy">
           <strong>{book.title}</strong>
           <span>{book.author}</span>
-          <div className="progress-track" aria-label={`${Math.round(book.progress * 100)}% complete`}>
-            <span style={{ width: `${Math.round(book.progress * 100)}%` }} />
+          <div className="progress-track" aria-hidden="true">
+            <span style={{ width: `${percent}%` }} />
           </div>
-          <small>{book.progress ? `${Math.round(book.progress * 100)}% complete` : "Ready to read"} · {relativeTime(book.lastOpenedAt)}</small>
+          <small id={statusId}>{finished && "Finished · "}{position} · {relativeTime(book.lastOpenedAt)}</small>
         </div>
       </button>
+      <div className="book-buttons">
+        {(!finished || book.manuallyFinished) && (
+          <button className="secondary-button book-finish" type="button" aria-label={`${action} — ${book.title}`}
+            aria-disabled={saving} onClick={async () => {
+              if (saving) return;
+              setSaving(true);
+              await onToggleFinish(book);
+              setSaving(false);
+            }}>
+            {action}
+          </button>
+        )}
+        <button className="secondary-button" type="button" aria-label={`Back up book — ${book.title}`}
+          aria-describedby={backupNotice ? backupId : undefined}
+          aria-disabled={backupDisabled} onClick={() => { if (!backupDisabled) onBackup(); }}>
+          Back up book
+        </button>
+      </div>
+      {backupNotice && <div id={backupId}>{backupNotice}</div>}
       <div className="card-actions">
         {sourceUrl && (
           <a className="icon-button" href={sourceUrl} download={`${safeFileName(book.title)}.epub`} aria-label={`Download original ${book.title}`}>
@@ -462,37 +893,114 @@ function BookCard({ book, onOpen, onDelete }: { book: BookRecord; onOpen: () => 
   );
 }
 
-function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) {
+type ReaderPanel = "toc" | "notes" | "appearance" | "search" | null;
+type AnnotationDraft = { note: string; color: AnnotationRecord["color"]; tags: string };
+type UnsavedDraft = AnnotationDraft & { id: string; reason: string };
+type InterruptedDraft = { id: string; title: string; selection: LibraryState["selection"]; draft: AnnotationDraft };
+type AnnotationEdit = { expected: AnnotationRecord; draft: AnnotationDraft | null; pending: boolean };
+type NotebookReview = { request: number; differences: NotebookDifference[] };
+type ImportFailure = { request: number; part?: { name: string; label: string } };
+type ImportFailures = { recent: ImportFailure[]; more?: boolean };
+const MAX_IMPORT_FAILURES = 5;
+
+// Only use the numeric suffix from createAnnotationDownloads in the UI.
+// Different exports can have the same part number, so match the full name on retry.
+function notebookPart(name: string) {
+  const match = /-part-([1-9]\d{0,5})-of-([1-9]\d{0,5})\.(json|annotations)$/i.exec(name);
+  if (!match || Number(match[2]) < 2 || Number(match[1]) > Number(match[2])) return;
+  const format = match[3].toLowerCase() === "json" ? "JSON" : ".annotations";
+  return { name, label: `${format} part ${match[1]} of ${match[2]}` };
+}
+
+type ChangeAnnotation = (expected: AnnotationRecord, draft: AnnotationDraft | null) => void;
+type ReaderViewProps = {
+  book: BookRecord;
+  onBack: (message: string) => void;
+  onInterrupted: (drafts: AnnotationDraft[]) => void;
+  draftReview: React.ReactNode;
+};
+
+function ReaderView(props: ReaderViewProps) {
+  const [panel, setPanel] = useState<ReaderPanel>("toc");
+  return <ReaderSession key={bookCopyKey(props.book)} {...props} panel={panel} setPanel={setPanel} />;
+}
+
+type SwipePointer = Pick<PointerEvent, "pointerId" | "isPrimary" | "clientX" | "clientY">;
+
+// Invalidate callbacks before calling cancel. Some voices report an error synchronously.
+function cancelSpeech() {
+  try {
+    window.speechSynthesis?.cancel();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel, setPanel }: ReaderViewProps & {
+  panel: ReaderPanel;
+  setPanel: (panel: ReaderPanel) => void;
+}) {
+  // The session starts before Readium loads preferences. Use the same page for
+  // both even if another window turns a page in between. Restores remount us.
+  const [book] = useState(opened);
   const navigatorContainer = useRef<HTMLDivElement>(null);
   const navigatorRef = useRef<EpubNavigator | null>(null);
   const publicationRef = useRef<Publication | null>(null);
-  const pointerStart = useRef<{ x: number; y: number } | null>(null);
+  // The run spans loading, pauses and sentence changes. Frame listeners can
+  // outlive the render (and the individual sentence) that started playback.
+  const speechRunRef = useRef<number | null>(null);
+  // Readium emits the same position events for page turns and repagination.
+  // Keep every event in a scroll or jump, but only in the layout it began in.
+  const navigationIntent = useRef<{ width: number; height: number; speechRun: number | null } | null>(null);
+  const markNavigation = (source: "reader" | "frame" | "speech") => {
+    if (source === "reader" && speechRunRef.current !== null) stopReadAloud();
+    const stage = navigatorContainer.current?.parentElement;
+    if (stage) navigationIntent.current = {
+      width: stage.clientWidth, height: stage.clientHeight,
+      // A frame gesture may just toggle controls. Wait for a real page change.
+      speechRun: source === "frame" ? speechRunRef.current : null,
+    };
+  };
+  const pointerStart = useRef<{ id: number; x: number; y: number } | null>(null);
+  const cancelSwipe = () => { pointerStart.current = null; };
   const readerInputHandlers = useRef<{
     keyDown: (event: KeyboardEvent) => void;
-    pointerDown: (event: Pick<PointerEvent, "clientX" | "clientY">) => void;
-    pointerUp: (event: Pick<PointerEvent, "clientX" | "clientY">) => void;
-    linkClick: (anchor: HTMLAnchorElement, currentPath: string) => boolean;
+    pointerDown: (event: SwipePointer) => void;
+    pointerUp: (event: SwipePointer) => void;
   }>({
     keyDown: () => undefined,
     pointerDown: () => undefined,
     pointerUp: () => undefined,
-    linkClick: () => false,
   });
   const speechSessionRef = useRef(0);
-  const speechQueueRef = useRef<SpeechSegment[]>([]);
-  const speechIndexRef = useRef(0);
-  const progressRef = useRef(book.progress);
+  const speechQueueRef = useRef<SpeechQueue | null>(null);
+  const sessionRef = useRef<ReturnType<typeof startReadingSession> | null>(null);
   const [preferences, setPreferences] = useState<ReaderPreferencesRecord | null>(null);
   const [annotations, setAnnotations] = useState<AnnotationRecord[]>([]);
+  // Cards can unmount while editing or writing. Keep their state with this book copy.
+  const [edits, setEdits] = useState(() => new Map<string, AnnotationEdit>());
+  const [unsavedDrafts, setUnsavedDrafts] = useState<UnsavedDraft[]>([]);
+  const [deleteError, setDeleteError] = useState("");
+  // The toolbar and shortcut can fire in the same turn. Lock only the
+  // submitted location so a page turn can still be followed by another save.
+  const pendingBookmarks = useRef(new Set<string>());
+  const [savingBookmarks, setSavingBookmarks] = useState(false);
+  const [failedBookmarks, setFailedBookmarks] = useState<{ key: string; locator: Locator }[]>([]);
+  const bookmarkAlertId = useId();
   const [selection, setSelection] = useState<BasicTextSelection | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [selectionColor, setSelectionColor] = useState<NonNullable<AnnotationRecord["color"]>>("yellow");
   const [selectionTags, setSelectionTags] = useState("");
-  const [panel, setPanel] = useState<"toc" | "notes" | "appearance" | "search" | null>("toc");
-  const [query, setQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<BookSearchResult[]>([]);
-  const [activeSearchIndex, setActiveSearchIndex] = useState(-1);
-  const [searching, setSearching] = useState(false);
+  // Both actions and Readium callbacks can arrive before the disabled controls render.
+  const selectionLocked = useRef(false);
+  const [selectionSave, setSelectionSave] = useState<"idle" | "saving" | "failed">("idle");
+  const savingSelection = selectionSave === "saving";
+  const dismissSelection = () => {
+    if (!selectionLocked.current) setSelection(null);
+  };
+  const search = useBookSearch(book, panel === "search", (locator) => navigateToLocator(locator));
+  const searchResults = search.page?.results;
   const [currentLocator, setCurrentLocator] = useState<Locator | null>(null);
   const [navigationHistory, setNavigationHistory] = useState<ReturnType<Locator["serialize"]>[]>([]);
   const [immersive, setImmersive] = useState(false);
@@ -500,38 +1008,91 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [footnote, setFootnote] = useState<{ title: string; text: string } | null>(null);
+  const importRequest = useRef(0);
+  const pendingParts = useRef(new Map<string, number>());
+  const [importFailures, setImportFailures] = useState<ImportFailures>({ recent: [] });
+  const [notebookReview, setNotebookReview] = useState<NotebookReview>();
+  const [stale, setStale] = useState(false);
+  const reportStale = () => {
+    setStale(true);
+    setImmersive(false);
+  };
+  const [footnote, setFootnote] = useState<{ title: string; text: string; anchor: HTMLAnchorElement } | null>(null);
+  const closeFootnote = () => {
+    setFootnote(null);
+    footnote?.anchor.focus({ preventScroll: true });
+  };
   const [rulerY, setRulerY] = useState(0);
   const [readAloudStatus, setReadAloudStatus] = useState<ReadAloudStatus>("idle");
+  const [speechError, setSpeechError] = useState("");
   const [speechSegment, setSpeechSegment] = useState<SpeechSegment | null>(null);
-  const [speechRate, setSpeechRate] = useState(1);
-  const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [speechVoiceUri, setSpeechVoiceUri] = useState("");
+  const [speechSettings, setSpeechSettings] = useState<SpeechSettings>({ rate: 1, voices: [], voice: null });
+  // Sentence callbacks and chapter loads can outlive the render that started them.
+  const speechSettingsRef = useRef(speechSettings);
+  const updateSpeechSettings = useCallback((patch: Partial<SpeechSettings>) => {
+    speechSettingsRef.current = { ...speechSettingsRef.current, ...patch };
+    setSpeechSettings(speechSettingsRef.current);
+  }, []);
+
+  // A copy change unmounts this session, even with Notes closed or filtered.
+  // Read the last committed input once, without keeping a second live editor.
+  const leaving = useRef(false);
+  const preserveDrafts = useEffectEvent(() => {
+    if (leaving.current && !stale) return;
+    const changes: AnnotationDraft[] = [...unsavedDrafts];
+    for (const { expected, draft } of edits.values()) {
+      if (!draft) continue;
+      const original = annotationDraft(expected);
+      if (draft.note !== original.note || draft.tags !== original.tags || draft.color !== original.color) {
+        changes.push(draft);
+      }
+    }
+    if (selection?.locator && (noteDraft || selectionTags || selectionColor !== "yellow")) {
+      changes.push({ note: noteDraft, tags: selectionTags, color: selectionColor });
+    }
+    if (changes.length) onInterrupted(changes);
+  });
+  useLayoutEffect(() => () => preserveDrafts(), []);
 
   useEffect(() => {
-    const session: ReadingSessionRecord = {
-      id: crypto.randomUUID(),
-      bookId: book.id,
-      startedAt: Date.now(),
-      endedAt: Date.now(),
-      startProgress: book.progress,
-      endProgress: book.progress,
+    const session = startReadingSession(book, reportStale);
+    sessionRef.current = session;
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") void session.pause();
+      else session.resume();
     };
-    const persist = () => {
-      session.endedAt = Date.now();
-      session.endProgress = progressRef.current;
-      if (session.endedAt - session.startedAt < 5_000) return;
-      void db.sessions.put({ ...session }).then(() => notifyLibraryChange(book.id));
-    };
-    const handleVisibility = () => { if (document.visibilityState === "hidden") persist(); };
     document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("pagehide", persist);
+    window.addEventListener("pagehide", session.pause);
+    window.addEventListener("pageshow", handleVisibility);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("pagehide", persist);
-      persist();
+      window.removeEventListener("pagehide", session.pause);
+      window.removeEventListener("pageshow", handleVisibility);
+      void session.finish();
+      sessionRef.current = null;
     };
   }, [book.id]);
+
+  const returnToLibrary = async () => {
+    if (selectionLocked.current || pendingBookmarks.current.size) return;
+    // A shelf read or an immediate backup must see the completed writes.
+    const session = sessionRef.current;
+    const saved = await session?.finish();
+    // A restore or removal can replace this reader while storage is busy.
+    if (sessionRef.current !== session) return;
+    leaving.current = true;
+    onBack(saved === false ? "Your latest reading progress or history could not be saved." : "");
+  };
+
+  // Both exits finish the session and discard voluntary edits. Keep them
+  // unavailable until every submitted change can report its result.
+  const writingNotebook = savingBookmarks || savingSelection || [...edits.values()].some(edit => edit.pending);
+  const notebookStatus = useId();
+  const libraryButton = {
+    onClick: returnToLibrary,
+    disabled: writingNotebook,
+    "aria-describedby": writingNotebook ? notebookStatus : undefined,
+  };
 
   useEffect(() => {
     void Promise.all([
@@ -544,20 +1105,31 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
   }, [book.id]);
 
   useEffect(() => {
-    if (!("speechSynthesis" in window)) return;
+    const synthesis = window.speechSynthesis;
+    if (!synthesis) return;
     const refreshVoices = () => {
-      const voices = window.speechSynthesis.getVoices();
-      setSpeechVoices(voices);
-      setSpeechVoiceUri((current) => current || voices.find((voice) => voice.default)?.voiceURI || voices[0]?.voiceURI || "");
+      let voices: SpeechSynthesisVoice[];
+      try {
+        voices = synthesis.getVoices();
+      } catch {
+        // The default voice can still work when the voice list is unavailable.
+        voices = [];
+      }
+      const selected = speechSettingsRef.current.voice?.voiceURI;
+      const voice = voices.find(candidate => candidate.voiceURI === selected)
+        ?? voices.find(candidate => candidate.default) ?? voices[0] ?? null;
+      updateSpeechSettings({ voices, voice });
     };
     refreshVoices();
-    window.speechSynthesis.addEventListener("voiceschanged", refreshVoices);
-    return () => window.speechSynthesis.removeEventListener("voiceschanged", refreshVoices);
-  }, []);
+    synthesis.addEventListener("voiceschanged", refreshVoices);
+    return () => synthesis.removeEventListener("voiceschanged", refreshVoices);
+  }, [updateSpeechSettings]);
 
   useEffect(() => () => {
+    speechRunRef.current = null;
     speechSessionRef.current += 1;
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    speechQueueRef.current = null;
+    cancelSpeech();
   }, [book.id]);
 
   useEffect(() => {
@@ -571,66 +1143,118 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
   useEffect(() => {
     if (!preferences || !navigatorContainer.current) return;
     let disposed = false;
-    let saveTimer = 0;
 
     const mount = async () => {
       try {
         await ensureServiceWorkerControl();
+        if (disposed) return;
         const publication = createPublication(book);
         publicationRef.current = publication;
         const positions = createPositions(book);
-        const initialPosition = book.lastLocator ? Locator.deserialize(book.lastLocator) : positions[0];
+        const initialPosition = openingLocator(book, publication) ?? positions[0];
         const wiredDocuments = new WeakSet<Document>();
+        const bookBase = virtualBookBase(book.id);
+        const resources = new Set([...book.manifest.readingOrder, ...book.manifest.resources].map(item => item.href));
+        const openFootnote = async (anchor: HTMLAnchorElement, target: FootnoteTarget) => {
+          let note;
+          try {
+            const resource = await db.resources.get([book.id, target.path]);
+            if (!resource) return;
+            note = await extractFootnote(resource.blob, resource.mediaType, target.fragment);
+          } catch {
+            return;
+          }
+          if (disposed || !anchor.isConnected || !anchor.ownerDocument.defaultView?.frameElement) return;
+          if (note) setFootnote({ ...note, anchor });
+          else if (book.manifest.readingOrder.some(item => item.href === target.path)) {
+            goToHref(`${target.path}#${target.fragment}`);
+          }
+        };
         const labelFrames = () => {
           navigatorContainer.current?.querySelectorAll("iframe").forEach((frame, index) => {
             frame.title = `${book.title} — reading frame ${index + 1}`;
             const document = frame.contentDocument;
             if (!document || wiredDocuments.has(document)) return;
             wiredDocuments.add(document);
+            // Readium handles native scrolling, touch swipes and links inside the
+            // frame without going through our page or chapter controls.
+            document.addEventListener("wheel", () => markNavigation("frame"), { passive: true });
+            document.addEventListener("touchmove", (event) => {
+              if (event.touches.length === 1) markNavigation("frame");
+            }, { passive: true });
             document.addEventListener("keydown", (event) => readerInputHandlers.current.keyDown(event), true);
             document.addEventListener("pointerdown", (event) => readerInputHandlers.current.pointerDown(event), true);
-            document.addEventListener("pointerup", (event) => readerInputHandlers.current.pointerUp(event), true);
-            document.addEventListener("click", (event) => {
-              const target = event.target instanceof Element ? event.target.closest("a") : null;
-              if (!target || target.tagName.toLowerCase() !== "a") return;
-              const currentPath = framePublicationPath(frame.src, book.id);
-              if (!currentPath || !readerInputHandlers.current.linkClick(target as HTMLAnchorElement, currentPath)) return;
+            document.addEventListener("pointercancel", cancelSwipe, true);
+            // Readium follows links on pointerup, before the browser's click.
+            // Reserve both events, but open only on click so Enter works too.
+            const handleLink = (event: MouseEvent) => {
+              const anchor = (event.target as Element | null)?.closest?.<HTMLAnchorElement>("a[href]");
+              if (!anchor) return;
+              const currentPath = framePublicationPath(document.baseURI, bookBase);
+              const target = currentPath ? footnoteTarget(anchor, currentPath) : undefined;
+              const local = target && target.path === currentPath;
+              const note = local ? documentFootnote(document, target.fragment) : undefined;
+              if (!target || (local ? !note : !resources.has(target.path))) {
+                if (event.type === "pointerup") markNavigation("frame");
+                return;
+              }
               event.preventDefault();
               event.stopImmediatePropagation();
+              if (event.type !== "click") return;
+              if (note) setFootnote({ ...note, anchor });
+              else void openFootnote(anchor, target);
+            };
+            document.addEventListener("pointerup", (event) => {
+              readerInputHandlers.current.pointerUp(event);
+              handleLink(event);
             }, true);
+            document.addEventListener("click", handleLink, true);
           });
+        };
+        // Readium calls miscPointer synchronously for a centre tap. Otherwise
+        // the edge turn is underway, before the new position arrives.
+        const frameTap = () => {
+          markNavigation("frame");
+          const tap = navigationIntent.current;
+          if (tap?.speechRun != null) queueMicrotask(() => {
+            if (!disposed && navigationIntent.current === tap && speechRunRef.current === tap.speechRun) stopReadAloud();
+          });
+          return false;
         };
         const listeners: EpubNavigatorListeners = {
           frameLoaded: labelFrames,
           positionChanged: (locator) => {
             if (disposed) return;
+            const stage = navigatorContainer.current?.parentElement;
+            const size = navigationIntent.current;
+            if (size && (size.width !== stage?.clientWidth || size.height !== stage.clientHeight)) {
+              navigationIntent.current = null;
+            }
+            if (!sessionRef.current?.positionChanged(locator, navigationIntent.current ? "navigation" : "layout")) return;
+            const speechRun = navigationIntent.current?.speechRun;
+            if (speechRun != null && speechRun === speechRunRef.current) stopReadAloud();
             setCurrentLocator(locator);
-            window.clearTimeout(saveTimer);
-            saveTimer = window.setTimeout(() => {
-              const progress = locator.locations.totalProgression
-                ?? Math.max(0, (locator.locations.position ?? 1) - 1) / Math.max(positions.length, 1);
-              progressRef.current = Math.min(1, Math.max(0, progress));
-              void updateBook(book.id, {
-                lastLocator: locator.serialize(),
-                progress: Math.min(1, Math.max(0, progress)),
-                lastOpenedAt: Date.now(),
-              });
-            }, 250);
           },
           timelineItemChanged: () => undefined,
-          tap: () => false,
-          click: () => false,
+          tap: frameTap,
+          click: frameTap,
           zoom: () => undefined,
-          miscPointer: () => setImmersive((current) => {
-            const next = !current;
-            if (next) setPanel(null);
-            return next;
-          }),
+          miscPointer: () => {
+            navigationIntent.current = null;
+            setImmersive((current) => {
+              const next = !current;
+              if (next) setPanel(null);
+              return next;
+            });
+          },
           scroll: () => undefined,
           customEvent: () => undefined,
           handleLocator: () => false,
           textSelected: (nextSelection) => {
-            setSelection(nextSelection.text.trim() ? nextSelection : null);
+            if (disposed || selectionLocked.current) return;
+            setSelectionSave("idle");
+            const page = nextSelection.locator && readerPage(nextSelection.locator);
+            setSelection(nextSelection.text.trim() ? selectionWithContext(nextSelection, page) : null);
             setNoteDraft("");
             setSelectionTags("");
             setSelectionColor("yellow");
@@ -661,7 +1285,7 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
         await navigator.load();
         labelFrames();
         if (!disposed) {
-          setCurrentLocator(navigator.currentLocator);
+          setCurrentLocator(navigationIntent.current ? navigator.currentLocator : initialPosition ?? navigator.currentLocator);
           setLoading(false);
         }
       } catch (reason) {
@@ -675,7 +1299,6 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
     void mount();
     return () => {
       disposed = true;
-      window.clearTimeout(saveTimer);
       const navigator = navigatorRef.current;
       navigatorRef.current = null;
       publicationRef.current = null;
@@ -686,6 +1309,8 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
   useEffect(() => {
     const navigator = navigatorRef.current;
     if (!navigator || !preferences) return;
+    // Font and flow changes can move page boundaries without resizing the stage.
+    navigationIntent.current = null;
     void navigator.submitPreferences(new EpubPreferences(toReadiumPreferences(preferences)));
   }, [preferences]);
 
@@ -713,7 +1338,7 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
   useEffect(() => {
     const navigator = navigatorRef.current;
     if (!navigator) return;
-    const decorations = searchResults.flatMap((result) => {
+    const decorations = (searchResults ?? []).flatMap((result) => {
       const locator = Locator.deserialize(result.locator);
       return locator ? [{
         id: result.id,
@@ -730,26 +1355,35 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey) return;
+      const key = event.key.toLowerCase();
+      const search = key === "f" && !event.shiftKey && event.ctrlKey !== event.metaKey;
+      if ((event.ctrlKey || event.metaKey) && !search) return;
+      if (footnote) {
+        if (event.key === "Escape") closeFootnote();
+        return;
+      }
       const target = event.target as HTMLElement | null;
-      if (target?.matches("input, textarea, select, button, [contenteditable='true']")) return;
+      if (target?.closest?.("input, textarea, select, button, [contenteditable='true']")) return;
+      // Native scrolling counts as navigation only inside the book frame.
+      if (event.currentTarget !== window && ["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) markNavigation("frame");
       const pageTurn = pageTurnForKey(event.key, book.manifest.metadata.readingProgression === "rtl");
       if (pageTurn) {
         event.preventDefault();
         turnPage(pageTurn);
-      } else if (event.key.toLowerCase() === "b") {
+      } else if (key === "b" && !event.repeat) {
         event.preventDefault();
         void addBookmark();
-      } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+      } else if (search) {
         event.preventDefault();
         setImmersive(false);
         setPanel("search");
-      } else if (event.key.toLowerCase() === "l") {
+      } else if (key === "l" && !event.repeat) {
         event.preventDefault();
-        void startReadAloud();
+        startReadAloud();
       } else if (event.key === "Escape") {
         setImmersive(false);
-        setFootnote(null);
-        setSelection(null);
+        dismissSelection();
       }
     };
     readerInputHandlers.current.keyDown = handleKeyDown;
@@ -759,198 +1393,328 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
 
   const updatePreferences = async (patch: Partial<ReaderPreferencesRecord>) => {
     if (!preferences) return;
-    const accessibilityPatch = patch.screenReaderMode
-      ? { flow: "scrolled" as const, columnCount: 1 as const }
-      : {};
-    const next = { ...preferences, ...patch, ...accessibilityPatch };
+    const next = withScreenReaderLayout({ ...preferences, ...patch });
     setPreferences(next);
-    await db.preferences.put(next);
+    const saved = await savePreferences(book, patch);
+    if (!saved) return reportStale();
+    // Adopt other tabs’ settings without undoing newer input or reflowing twice.
+    if (JSON.stringify(saved) !== JSON.stringify(next)) {
+      setPreferences(current => current === next ? saved : current);
+    }
   };
 
   const addSelectionAnnotation = async (type: "highlight" | "note") => {
-    if (!selection?.locator) return;
-    const now = Date.now();
-    const annotation: AnnotationRecord = {
-      id: crypto.randomUUID(),
-      bookId: book.id,
-      type,
-      locator: selection.locator.serialize(),
-      quote: selection.text,
-      note: noteDraft.trim() || undefined,
-      color: selectionColor,
-      tags: parseTags(selectionTags),
-      createdAt: now,
-      updatedAt: now,
-    };
-    await db.annotations.put(annotation);
-    setAnnotations((current) => [...current, annotation]);
-    setSelection(null);
-    setNoteDraft("");
-    setSelectionTags("");
-    setPanel("notes");
+    if (!selection?.locator || selectionLocked.current) return;
+    selectionLocked.current = true;
+    setSelectionSave("saving");
+    try {
+      const now = Date.now();
+      const annotation: AnnotationRecord = {
+        id: crypto.randomUUID(),
+        bookId: book.id,
+        type,
+        locator: selection.locator.serialize(),
+        quote: selection.text,
+        note: noteDraft.trim() || undefined,
+        color: selectionColor,
+        tags: parseTags(selectionTags),
+        createdAt: now,
+        updatedAt: now,
+      };
+      const saved = await saveReaderChange(book, "annotations", () => db.annotations.put(annotation), reportStale);
+      setSelectionSave("idle");
+      if (!saved) return;
+      setAnnotations((current) => [...current, annotation]);
+      setSelection(null);
+      setNoteDraft("");
+      setSelectionTags("");
+      setPanel("notes");
+    } catch {
+      setSelectionSave("failed");
+    } finally {
+      selectionLocked.current = false;
+    }
   };
 
-  const addBookmark = async () => {
-    const locator = navigatorRef.current?.currentLocator ?? currentLocator;
+  const addBookmark = async (locator = navigatorRef.current?.currentLocator ?? currentLocator) => {
     if (!locator) return;
-    const now = Date.now();
-    const annotation: AnnotationRecord = {
-      id: crypto.randomUUID(),
-      bookId: book.id,
-      type: "bookmark",
-      locator: locator.serialize(),
-      createdAt: now,
-      updatedAt: now,
+    const destination = locator.serialize();
+    const key = JSON.stringify(destination);
+    if (pendingBookmarks.current.has(key)) return;
+    pendingBookmarks.current.add(key);
+    setSavingBookmarks(true);
+    setFailedBookmarks(current => current.filter(failure => failure.key !== key));
+    try {
+      const now = Date.now();
+      const annotation: AnnotationRecord = {
+        id: crypto.randomUUID(),
+        bookId: book.id,
+        type: "bookmark",
+        locator: destination,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (!await saveReaderChange(book, "annotations", () => db.annotations.put(annotation), reportStale)) return;
+      setAnnotations(current => [...current, annotation]);
+    } catch {
+      setFailedBookmarks(current => [...current, { key, locator }]);
+      setImmersive(false);
+    } finally {
+      pendingBookmarks.current.delete(key);
+      setSavingBookmarks(pendingBookmarks.current.size > 0);
+    }
+  };
+
+  const setEdit = (id: string, edit: AnnotationEdit | null) => {
+    setEdits(current => {
+      const next = new Map(current);
+      if (edit) next.set(id, edit);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  const changeDraft: ChangeAnnotation = (expected, draft) => {
+    setEdit(expected.id, draft && { expected, draft, pending: false });
+  };
+
+  const updateAnnotation: ChangeAnnotation = async (expected, draft) => {
+    setEdit(expected.id, { expected, draft, pending: true });
+    setDeleteError("");
+    setNotice("");
+    // Comma-separated text cannot represent every imported tag boundary.
+    // Only parse fields the reader changed against the original snapshot.
+    const original = annotationDraft(expected);
+    const patch = draft && {
+      note: draft.note === original.note ? expected.note : draft.note.trim() || undefined,
+      color: draft.color,
+      tags: draft.tags === original.tags ? expected.tags : parseTags(draft.tags),
     };
-    await db.annotations.put(annotation);
-    setAnnotations((current) => [...current, annotation]);
-  };
-
-  const deleteAnnotation = async (id: string) => {
-    await db.annotations.delete(id);
-    setAnnotations((current) => current.filter((annotation) => annotation.id !== id));
-  };
-
-  const editAnnotation = async (id: string, patch: Pick<AnnotationRecord, "note" | "color" | "tags">) => {
-    const annotation = annotations.find((candidate) => candidate.id === id);
-    if (!annotation) return;
-    const next = { ...annotation, ...patch, updatedAt: Date.now() };
-    await db.annotations.put(next);
-    setAnnotations((current) => current.map((candidate) => candidate.id === id ? next : candidate));
+    let reason: string;
+    try {
+      const result = await changeAnnotation(book, expected, patch);
+      if (result) {
+        const { annotation } = result;
+        setAnnotations((current) => annotation
+          ? current.map((entry) => entry.id === expected.id ? annotation : entry)
+          : current.filter((entry) => entry.id !== expected.id));
+        if (result.saved) return;
+        reason = annotation ? "This annotation changed in another tab." : "This annotation was deleted in another tab.";
+      } else {
+        reportStale();
+        reason = STALE_BOOK;
+      }
+    } catch {
+      reason = "The annotation could not be updated.";
+    } finally {
+      setEdit(expected.id, null);
+    }
+    if (draft) {
+      // Keep the original input available even if the saved entry is gone or filtered out.
+      const unsaved = { ...draft, color: draft.color ?? "yellow", id: crypto.randomUUID(), reason };
+      setUnsavedDrafts((current) => [unsaved, ...current]);
+    } else {
+      setDeleteError(`${reason} Nothing was deleted.`);
+    }
   };
 
   const handleAnnotationImport = async (file: File) => {
+    const request = ++importRequest.current;
+    const part = notebookPart(file.name);
+    if (part) pendingParts.current.set(part.name, request);
+    // Keep reminders separate from the latest result. Never retain earlier
+    // errors, file contents or comparisons, even when an import fails to save.
+    const finishImport = (failed: boolean) => {
+      if (part) {
+        // A newer attempt for this part owns its outcome, even if already finished.
+        if (pendingParts.current.get(part.name) !== request) return;
+        pendingParts.current.delete(part.name);
+      }
+      // The latest error has its own actionable notice. Only a successful
+      // retry (including an all-skipped import) resolves an existing reminder.
+      if (failed && request === importRequest.current) return;
+      if (!failed && !part) return;
+      setImportFailures(current => {
+        const recent = current.recent.filter(entry => !part || entry.part?.name !== part.name);
+        if (failed) recent.push({ request, part });
+        return { recent: recent.slice(-MAX_IMPORT_FAILURES), more: current.more || recent.length > MAX_IMPORT_FAILURES };
+      });
+    };
+    setNotebookReview(undefined);
+    setNotice("");
     try {
       const imported = await importAnnotations(file, book);
-      await db.annotations.bulkPut(imported);
-      setAnnotations((current) => [...current, ...imported]);
-      setNotice(`${imported.length} ${imported.length === 1 ? "annotation" : "annotations"} imported.`);
+      const result = await saveImportedAnnotations(book, imported);
+      finishImport(false);
+      if (!result) return reportStale();
+      const { annotations, added, skipped, differences } = result;
+      setAnnotations(current => {
+        // Include entries saved by another tab, keeping open drafts in place.
+        const visible = new Set(current.map(row => row.id));
+        return [...current, ...annotations.filter(row => !visible.has(row.id))];
+      });
+      // Only the last selection can make private comparison text available.
+      if (request !== importRequest.current) return;
+      let summary = `${added} ${added === 1 ? "annotation" : "annotations"} imported.`;
+      if (skipped) summary += ` ${skipped} skipped. Existing entries kept.`;
+      if (differences.length) {
+        summary += ` ${differences.length} skipped ${differences.length === 1 ? "entry differs" : "entries differ"}.`;
+        setNotebookReview({ request, differences });
+      }
+      setNotice(summary);
     } catch (reason) {
+      finishImport(true);
+      if (request !== importRequest.current) return;
       setNotice(reason instanceof Error ? reason.message : "The annotations could not be imported.");
     }
   };
 
-  const openFootnote = async (target: FootnoteTarget) => {
-    const resource = await db.resources.get([book.id, target.path]);
-    if (!resource) return;
-    const extracted = await extractFootnote(resource.blob, resource.mediaType, target.fragment);
-    if (extracted) setFootnote(extracted);
-  };
-
-  readerInputHandlers.current.linkClick = (anchor, currentPath) => {
-    const target = footnoteTarget(anchor, currentPath);
-    if (!target) return false;
-    void openFootnote(target);
-    return true;
-  };
-
   const clearSpeechHighlight = () => navigatorRef.current?.applyDecorations([], "read-aloud");
 
-  const stopReadAloud = () => {
+  const stopReadAloud = (message = "") => {
+    speechRunRef.current = null;
     speechSessionRef.current += 1;
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-    speechQueueRef.current = [];
-    speechIndexRef.current = 0;
+    cancelSpeech();
+    speechQueueRef.current = null;
     setReadAloudStatus("idle");
     setSpeechSegment(null);
     clearSpeechHighlight();
+    if (message) {
+      setSpeechError(message);
+      setImmersive(false);
+    }
   };
 
-  const speakAt = async (index: number, session: number): Promise<void> => {
-    if (session !== speechSessionRef.current || !("speechSynthesis" in window)) return;
-    let queue = speechQueueRef.current;
-    if (index >= queue.length) {
-      const currentHref = queue.at(-1)?.locator.href ?? navigatorRef.current?.currentLocator?.href;
-      const publication = publicationRef.current;
-      const nextLocator = currentHref ? adjacentResourceLocator(book, currentHref, 1) : undefined;
-      if (!publication || !nextLocator) {
-        stopReadAloud();
-        return;
-      }
-      setReadAloudStatus("loading");
-      queue = await loadSpeechSegments(publication, book, nextLocator);
-      if (session !== speechSessionRef.current || !queue.length) {
-        stopReadAloud();
-        return;
-      }
-      speechQueueRef.current = queue;
-      index = 0;
+  const readerPage = (locator: Locator) => {
+    const base = virtualBookBase(book.id);
+    for (const frame of navigatorRef.current?.pool?.currentFrames ?? []) {
+      const page = frame?.iframe.contentDocument;
+      if (page?.body && framePublicationPath(page.baseURI, base) === locator.href) return page;
     }
-    const segment = queue[Math.max(0, index)];
-    if (!segment) return;
-    speechIndexRef.current = Math.max(0, index);
+  };
+
+  const loadSpeechQueue = async (source: Locator | SpeechQueue, session: number, fromPage = false) => {
+    const publication = publicationRef.current;
+    if (!publication) return stopReadAloud();
+    // Don't let skip controls request another batch while next() is pending.
+    speechQueueRef.current = null;
+    setReadAloudStatus("loading");
+    let queue: SpeechQueue;
+    let batch;
+    try {
+      queue = "batches" in source ? source : {
+        batches: loadSpeechSegments(publication, book, source, true, fromPage ? readerPage(source) : undefined),
+        segments: [],
+        index: 0,
+      };
+      // Keep the preceding batch for Previous, even when resuming mid-block.
+      queue.segments = queue.segments.slice(-SPEECH_BATCH_SIZE);
+      batch = await queue.batches.next();
+    } catch (reason) {
+      if (session === speechSessionRef.current) stopReadAloud(reason instanceof SpeechPositionError
+        ? "Read aloud could not find text on this page. Try another page."
+        : "Read aloud could not load this section. Please try again.");
+      return;
+    }
+    if (session !== speechSessionRef.current) return;
+    if (batch.done) {
+      const last = queue.segments.at(-1);
+      if (!last) return stopReadAloud("No readable text was found in this section.");
+      const nextLocator = adjacentResourceLocator(book, last.locator.href, 1);
+      if (!nextLocator) return stopReadAloud();
+      void loadSpeechQueue(nextLocator, session);
+      return;
+    }
+    const firstNew = queue.segments.length;
+    queue.segments.push(...batch.value);
+    speechQueueRef.current = queue;
+    speakAt(firstNew, session, fromPage);
+  };
+
+  const speakAt = (index: number, session: number, fromPage = false) => {
+    const queue = speechQueueRef.current;
+    if (!queue) return;
+    const segment = queue.segments[index];
+    if (!segment) {
+      void loadSpeechQueue(queue, session);
+      return;
+    }
+    queue.index = index;
     setSpeechSegment(segment);
     setReadAloudStatus("playing");
-    navigatorRef.current?.go(segment.locator, !preferences?.reduceMotion, () => undefined);
-    navigatorRef.current?.applyDecorations([{
-      id: segment.id,
-      locator: segment.locator,
-      style: { type: DecorationStyleType.HighlightUnderline, tint: "#e28c3a", enforceContrast: true },
-    }], "read-aloud");
-    const utterance = new SpeechSynthesisUtterance(segment.text);
-    utterance.rate = speechRate;
-    utterance.lang = segment.language || book.language || "";
-    utterance.voice = speechVoices.find((voice) => voice.voiceURI === speechVoiceUri) ?? null;
-    utterance.onend = () => {
-      if (session === speechSessionRef.current) void speakAt(speechIndexRef.current + 1, session);
-    };
-    utterance.onerror = (event) => {
-      if (session === speechSessionRef.current && event.error !== "canceled" && event.error !== "interrupted") {
-        setNotice("Read aloud stopped because the system voice could not continue.");
-        stopReadAloud();
-      }
-    };
-    window.speechSynthesis.speak(utterance);
+    try {
+      const utterance = new SpeechSynthesisUtterance(segment.text);
+      const { rate, voice } = speechSettingsRef.current;
+      utterance.rate = rate;
+      utterance.lang = segment.language || book.language || "";
+      utterance.voice = voice;
+      utterance.onstart = () => {
+        // Queuing a sentence can fail before speech starts. Keep the saved page until then.
+        if (session !== speechSessionRef.current) return;
+        // A page start is already in view. For later sentences on this page
+        // move only when the matching text is actually outside the viewport.
+        const page = readerPage(segment.locator);
+        if (!fromPage && (!page || speechInView(page, segment) === false)) navigateToLocator(segment.locator, "speech");
+        navigatorRef.current?.applyDecorations([{
+          id: segment.id,
+          locator: segment.locator,
+          style: { type: DecorationStyleType.HighlightUnderline, tint: "#e28c3a", enforceContrast: true },
+        }], "read-aloud");
+      };
+      utterance.onend = () => {
+        // A late event from this sentence must not affect its successor.
+        if (session === speechSessionRef.current) speakAt(index + 1, ++speechSessionRef.current);
+      };
+      utterance.onerror = (event) => {
+        if (session !== speechSessionRef.current) return;
+        stopReadAloud(event.error === "canceled" || event.error === "interrupted" ? "" : VOICE_ERROR);
+      };
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      if (session === speechSessionRef.current) stopReadAloud(VOICE_ERROR);
+    }
   };
 
-  const startReadAloud = async () => {
-    if (!("speechSynthesis" in window)) {
-      setNotice("Read aloud is not supported by this browser.");
+  const startReadAloud = () => {
+    setSpeechError("");
+    if (!window.speechSynthesis || typeof SpeechSynthesisUtterance !== "function") {
+      return stopReadAloud("Read aloud is not supported by this browser.");
+    }
+    if (readAloudStatus === "playing" || readAloudStatus === "paused") {
+      try {
+        const pause = readAloudStatus === "playing";
+        setReadAloudStatus(pause ? "paused" : "playing");
+        if (pause) window.speechSynthesis.pause();
+        else window.speechSynthesis.resume();
+      } catch {
+        stopReadAloud(VOICE_ERROR);
+      }
       return;
     }
-    if (readAloudStatus === "playing") {
-      window.speechSynthesis.pause();
-      setReadAloudStatus("paused");
-      return;
-    }
-    if (readAloudStatus === "paused") {
-      window.speechSynthesis.resume();
-      setReadAloudStatus("playing");
-      return;
-    }
-    const publication = publicationRef.current;
     const locator = navigatorRef.current?.currentLocator ?? currentLocator;
-    if (!publication || !locator) return;
-    const session = speechSessionRef.current + 1;
-    speechSessionRef.current = session;
-    window.speechSynthesis.cancel();
-    setReadAloudStatus("loading");
-    const queue = await loadSpeechSegments(publication, book, locator);
-    if (session !== speechSessionRef.current) return;
-    if (!queue.length) {
-      setNotice("No readable text was found in this section.");
-      stopReadAloud();
-      return;
-    }
-    speechQueueRef.current = queue;
-    await speakAt(0, session);
+    if (!locator) return;
+    const session = ++speechSessionRef.current;
+    speechRunRef.current = session;
+    if (!cancelSpeech()) return stopReadAloud(VOICE_ERROR);
+    void loadSpeechQueue(locator, session, true);
   };
 
   const skipSpeech = (delta: -1 | 1) => {
-    if (!speechQueueRef.current.length) return;
-    const session = speechSessionRef.current + 1;
-    speechSessionRef.current = session;
-    window.speechSynthesis.cancel();
-    void speakAt(Math.max(0, speechIndexRef.current + delta), session);
+    const queue = speechQueueRef.current;
+    if (!queue) return;
+    const session = ++speechSessionRef.current;
+    if (!cancelSpeech()) return stopReadAloud(VOICE_ERROR);
+    speakAt(Math.max(0, queue.index + delta), session);
   };
 
-  const navigateToLocator = (locator: Locator, remember = true) => {
+  const navigateToLocator = (locator: Locator, source: "jump" | "return" | "speech" = "jump") => {
     const navigator = navigatorRef.current;
     if (!navigator) return;
-    if (remember) {
+    if (source === "jump") {
       const previous = navigator.currentLocator ?? currentLocator;
       if (previous) setNavigationHistory((history) => [...history.slice(-18), previous.serialize()]);
     }
+    markNavigation(source === "speech" ? "speech" : "reader");
     navigator.go(locator, !preferences?.reduceMotion, () => undefined);
   };
 
@@ -959,7 +1723,7 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
     const locator = previous ? Locator.deserialize(previous) : undefined;
     if (!locator) return;
     setNavigationHistory((history) => history.slice(0, -1));
-    navigateToLocator(locator, false);
+    navigateToLocator(locator, "return");
   };
 
   const goToHref = (href: string, title?: string) => {
@@ -971,76 +1735,29 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
     if (link) navigateToLocator(link.locator);
   };
 
-  const runSearch = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const needle = query.trim().toLocaleLowerCase();
-    if (needle.length < 2) {
-      setSearchResults([]);
-      return;
-    }
-    setSearching(true);
-    const results: BookSearchResult[] = [];
-    for (const [index, item] of book.manifest.readingOrder.entries()) {
-      const path = item.href.split("#", 1)[0];
-      const record = await db.resources.get([book.id, path]);
-      if (!record || !record.mediaType.includes("html")) continue;
-      const document = new DOMParser().parseFromString(await record.blob.text(), record.mediaType as DOMParserSupportedType);
-      document.querySelectorAll("script, style, nav").forEach((element) => element.remove());
-      const text = document.body?.textContent || "";
-      results.push(...findResourceMatches({
-        href: item.href.split("#", 1)[0],
-        type: item.type || "application/xhtml+xml",
-        title: item.title || chapterTitle(book, item.href, index),
-        text,
-        spineIndex: index,
-        spineLength: book.manifest.readingOrder.length,
-      }, needle, 50 - results.length));
-      if (results.length >= 50) break;
-    }
-    setSearchResults(results);
-    setActiveSearchIndex(results.length ? 0 : -1);
-    setSearching(false);
-  };
-
-  const navigateSearchResult = (index: number) => {
-    if (!searchResults.length) return;
-    const boundedIndex = (index + searchResults.length) % searchResults.length;
-    const locator = Locator.deserialize(searchResults[boundedIndex].locator);
-    if (!locator) return;
-    setActiveSearchIndex(boundedIndex);
-    navigateToLocator(locator);
-  };
-
-  const progress = currentLocator?.locations.totalProgression
-    ?? Math.max(0, (currentLocator?.locations.position ?? 1) - 1) / Math.max(book.manifest.readingOrder.length, 1);
+  const progress = readingProgress(currentLocator?.locations, book.manifest.readingOrder.length);
   const rightToLeft = book.manifest.metadata.readingProgression === "rtl";
   const remainingMinutes = wordCount > 0 ? Math.max(1, Math.ceil((wordCount * (1 - progress)) / 225)) : 0;
   const seekToProgress = (nextProgress: number) => {
-    const items = book.manifest.readingOrder;
-    if (!items.length) return;
-    const bounded = Math.min(0.999999, Math.max(0, nextProgress));
-    const exactIndex = bounded * items.length;
-    const index = Math.min(items.length - 1, Math.floor(exactIndex));
-    const item = items[index];
-    const locator = Locator.deserialize({
-      href: item.href.split("#", 1)[0],
-      type: item.type || "application/xhtml+xml",
-      title: item.title || chapterTitle(book, item.href, index),
-      locations: { progression: exactIndex - index, totalProgression: bounded, position: index + 1 },
-    });
+    const locator = locatorAtProgress(book, nextProgress);
     if (locator) navigateToLocator(locator);
   };
   const turnPage = (direction: PageTurn) => {
-    if (direction === "forward") navigatorRef.current?.goForward(!preferences?.reduceMotion, () => undefined);
-    else navigatorRef.current?.goBackward(!preferences?.reduceMotion, () => undefined);
+    if (!navigatorRef.current) return;
+    markNavigation("reader");
+    if (direction === "forward") navigatorRef.current.goForward(!preferences?.reduceMotion, () => undefined);
+    else navigatorRef.current.goBackward(!preferences?.reduceMotion, () => undefined);
   };
-  const handlePointerDown = (event: Pick<PointerEvent, "clientX" | "clientY">) => {
-    pointerStart.current = { x: event.clientX, y: event.clientY };
-  };
-  const handlePointerUp = (event: Pick<PointerEvent, "clientX" | "clientY">) => {
+  const handlePointerDown = (event: SwipePointer) => {
+    // A second contact cancels the swipe, regardless of which finger lifts first.
     const start = pointerStart.current;
-    pointerStart.current = null;
-    if (!start) return;
+    if (!event.isPrimary || (start && start.id !== event.pointerId)) return cancelSwipe();
+    pointerStart.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+  };
+  const handlePointerUp = (event: SwipePointer) => {
+    const start = pointerStart.current;
+    cancelSwipe();
+    if (!start || start.id !== event.pointerId) return;
     const turn = pageTurnForSwipe(event.clientX - start.x, event.clientY - start.y, rightToLeft);
     if (turn) turnPage(turn);
   };
@@ -1050,16 +1767,39 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
   return (
     <div className={`reader-app theme-${preferences?.theme ?? "paper"} ${immersive ? "is-immersive" : ""} ${preferences?.reduceMotion ? "reduce-motion" : ""} ${preferences?.screenReaderMode ? "screen-reader-mode" : ""}`}>
       <header className="reader-header">
-        <button className="icon-button" type="button" onClick={onBack} aria-label="Back to library"><Icon name="back" /></button>
-        <div className="reader-title"><strong>{book.title}</strong><span>{book.author}</span></div>
+        <button className="icon-button" type="button" {...libraryButton} aria-label="Back to library"><Icon name="back" /></button>
+        <div className="reader-title">
+          <strong>{book.title}</strong>
+          <span hidden={writingNotebook}>{book.author}</span>
+          <span id={notebookStatus} role="status">{writingNotebook && "Saving notebook changes…"}</span>
+        </div>
         <div className="reader-tools" role="toolbar" aria-label="Reading tools">
           <ToolButton icon="list" label="Contents" active={panel === "toc"} onClick={() => setPanel(panel === "toc" ? null : "toc")} />
           <ToolButton icon="search" label="Search" active={panel === "search"} onClick={() => setPanel(panel === "search" ? null : "search")} />
           <ToolButton icon="note" label="Notes" active={panel === "notes"} onClick={() => setPanel(panel === "notes" ? null : "notes")} />
-          <ToolButton icon="speaker" label="Listen" active={readAloudStatus !== "idle"} onClick={() => void startReadAloud()} />
+          <ToolButton icon="speaker" label="Listen" active={readAloudStatus !== "idle"} onClick={startReadAloud} />
           <ToolButton icon="text" label="Appearance" active={panel === "appearance"} onClick={() => setPanel(panel === "appearance" ? null : "appearance")} />
           <ToolButton icon="bookmark" label="Bookmark" active={false} onClick={() => void addBookmark()} />
         </div>
+        {speechError && <p className="panel-notice" role="alert">{speechError}</p>}
+        {stale && <p className="panel-notice" role="alert">{STALE_BOOK} Changes here won’t be saved. You can review unsaved drafts in the library.</p>}
+        {!stale && failedBookmarks.length > 0 && (
+          <div className="panel-notice bookmark-errors">
+            {failedBookmarks.map(({ key, locator }, index) => {
+              const { title, percentage } = bookmarkLocation(book.manifest, locator);
+              const alertId = `${bookmarkAlertId}-${index}`;
+              return <div key={key}>
+                <span role="alert" id={alertId}>The bookmark could not be saved. <bdi>{title}</bdi> {percentage}</span>
+                <button type="button" className="secondary-button" aria-describedby={alertId} onClick={() => void addBookmark(locator)}>Retry bookmark</button>
+              </div>;
+            })}
+          </div>
+        )}
+        {!stale && panel !== "notes" && unsavedDrafts.length > 0 && (
+          <p className="panel-notice" role="alert">{unsavedDrafts[0].reason} Open Notes to copy your unsaved draft before leaving.</p>
+        )}
+        {!stale && panel !== "notes" && deleteError && <p className="panel-notice" role="alert">{deleteError}</p>}
+        {draftReview}
       </header>
 
       <div className={`reader-layout ${panel ? "has-panel" : ""}`}>
@@ -1067,23 +1807,27 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
           <aside className="reader-panel" aria-label={panelLabel(panel)}>
             <div className="panel-heading"><h2>{panelLabel(panel)}</h2><button className="icon-button" type="button" onClick={() => setPanel(null)} aria-label="Close panel"><Icon name="close" /></button></div>
             {panel === "toc" && <TocPanel items={book.manifest.toc} readingOrder={book.manifest.readingOrder} onNavigate={goToHref} />}
-            {panel === "notes" && <NotesPanel annotations={annotations} notice={notice} onNavigate={(annotation) => {
+            {panel === "notes" && <NotesPanel annotations={annotations} stale={stale} notice={[deleteError, notice].filter(Boolean).join(" ")} onNavigate={(annotation) => {
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
-            }} onDelete={deleteAnnotation} onEdit={editAnnotation} onImport={handleAnnotationImport} book={book} />}
+            }} edits={edits} onDraftChange={changeDraft} onChange={updateAnnotation} onImport={handleAnnotationImport} book={book}
+              importFailures={importFailures} onDismissFailures={() => setImportFailures({ recent: [] })}
+              review={notebookReview} onDismissReview={() => setNotebookReview(undefined)}
+              unsavedDrafts={unsavedDrafts} onDismiss={(id) => setUnsavedDrafts((drafts) => drafts.filter((draft) => draft.id !== id))} />}
             {panel === "appearance" && preferences && <AppearancePanel preferences={preferences} onChange={updatePreferences} />}
-            {panel === "search" && <SearchPanel query={query} results={searchResults} activeIndex={activeSearchIndex} searching={searching} onQuery={setQuery} onSubmit={runSearch} onNavigate={(index) => navigateSearchResult(index)} />}
+            {panel === "search" && <SearchPanel {...search} />}
           </aside>
         )}
 
         <main
           className="reader-stage"
           onPointerDown={handlePointerDown}
+          onPointerCancel={cancelSwipe}
           onPointerUp={handlePointerUp}
           onPointerMove={(event) => preferences?.readingRuler && setRulerY(event.clientY - event.currentTarget.getBoundingClientRect().top)}
         >
           {loading && <LoadingScreen label="Preparing your book…" compact />}
-          {error && <div className="reader-error" role="alert"><h2>This book could not be opened</h2><p>{error}</p><button className="secondary-button" type="button" onClick={onBack}>Return to library</button></div>}
+          {error && <div className="reader-error" role="alert"><h2>This book could not be opened</h2><p>{error}</p><button className="secondary-button" type="button" {...libraryButton}>Return to library</button></div>}
           <div ref={navigatorContainer} className="readium-container" role="region" aria-label={`Reading ${book.title}`} />
           {preferences?.readingRuler && rulerY > 0 && <div className="reading-ruler" style={{ top: rulerY }} aria-hidden="true" />}
           {!loading && !error && (
@@ -1101,7 +1845,9 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
         <div className="reader-footer-actions">
           {navigationHistory.length > 0 && <button type="button" className="flow-toggle" onClick={returnToPreviousLocation}><Icon name="return" /> Return</button>}
           {remainingMinutes > 0 && <span className="remaining-time">{remainingMinutes} min left</span>}
-          <button type="button" className="flow-toggle" onClick={() => preferences && void updatePreferences({ flow: preferences.flow === "paginated" ? "scrolled" : "paginated" })}>
+          <button type="button" className="flow-toggle" disabled={preferences?.screenReaderMode}
+            title={preferences?.screenReaderMode ? layoutHint : undefined}
+            onClick={() => preferences && void updatePreferences({ flow: preferences.flow === "paginated" ? "scrolled" : "paginated" })}>
             <Icon name={preferences?.flow === "scrolled" ? "scroll" : "pages"} /> {preferences?.flow === "scrolled" ? "Continuous" : "Pages"}
           </button>
         </div>
@@ -1109,37 +1855,47 @@ function ReaderView({ book, onBack }: { book: BookRecord; onBack: () => void }) 
 
       {readAloudStatus !== "idle" && (
         <div className="read-aloud-bar" role="region" aria-label="Read aloud controls">
-          <button className="icon-button" type="button" onClick={() => skipSpeech(-1)} aria-label="Previous sentence"><Icon name="previous" /></button>
-          <button className="read-aloud-play" type="button" onClick={() => void startReadAloud()} disabled={readAloudStatus === "loading"}>
+          <button className="icon-button" type="button" onClick={() => skipSpeech(-1)} disabled={readAloudStatus === "loading"} aria-label="Previous sentence"><Icon name="previous" /></button>
+          <button className="read-aloud-play" type="button" onClick={startReadAloud} disabled={readAloudStatus === "loading"}>
             <Icon name={readAloudStatus === "playing" ? "pause" : "play"} /> {readAloudStatus === "loading" ? "Preparing…" : readAloudStatus === "playing" ? "Pause" : "Resume"}
           </button>
-          <button className="icon-button" type="button" onClick={() => skipSpeech(1)} aria-label="Next sentence"><Icon name="next" /></button>
+          <button className="icon-button" type="button" onClick={() => skipSpeech(1)} disabled={readAloudStatus === "loading"} aria-label="Next sentence"><Icon name="next" /></button>
           <span className="speech-preview">{speechSegment?.text}</span>
-          <label>Speed<select value={speechRate} onChange={(event) => setSpeechRate(Number(event.target.value))}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
-          <label>Voice<select value={speechVoiceUri} onChange={(event) => setSpeechVoiceUri(event.target.value)}>{speechVoices.map((voice) => <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name}</option>)}</select></label>
-          <button className="icon-button" type="button" onClick={stopReadAloud} aria-label="Stop read aloud"><Icon name="stop" /></button>
+          <label>Speed<select value={speechSettings.rate} onChange={(event) => updateSpeechSettings({ rate: Number(event.target.value) })}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+          <label>Voice<select value={speechSettings.voice?.voiceURI ?? ""} onChange={(event) => {
+            const voice = speechSettingsRef.current.voices.find(candidate => candidate.voiceURI === event.target.value);
+            if (voice) updateSpeechSettings({ voice });
+          }}>
+            {speechSettings.voices.map((voice) => <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name}</option>)}
+          </select></label>
+          <button className="icon-button" type="button" onClick={() => stopReadAloud()} aria-label="Stop read aloud"><Icon name="stop" /></button>
         </div>
       )}
 
       {selection?.locator && (
         <div className="selection-bar" role="dialog" aria-label="Save selected text">
           <blockquote>{selection.text}</blockquote>
-          <textarea value={noteDraft} onChange={(event) => setNoteDraft(event.target.value)} placeholder="Add an optional note" aria-label="Annotation note" />
+          {selectionSave === "failed" && <p role="alert" className="panel-notice">The annotation could not be saved. Please try again.</p>}
+          <textarea disabled={savingSelection} value={noteDraft} onChange={(event) => { if (!selectionLocked.current) setNoteDraft(event.target.value); }} placeholder="Add an optional note" aria-label="Annotation note" />
           <div className="selection-options">
-            <ColorPicker value={selectionColor} onChange={setSelectionColor} />
-            <label><span className="visually-hidden">Tags, separated by commas</span><input value={selectionTags} onChange={(event) => setSelectionTags(event.target.value)} placeholder="Tags: research, quote" /></label>
+            <ColorPicker disabled={savingSelection} value={selectionColor} onChange={color => { if (!selectionLocked.current) setSelectionColor(color); }} />
+            <label><span className="visually-hidden">Tags, separated by commas</span><input disabled={savingSelection} value={selectionTags} onChange={(event) => { if (!selectionLocked.current) setSelectionTags(event.target.value); }} placeholder="Tags: research, quote" /></label>
           </div>
           <div className="selection-actions">
-            <button className="secondary-button" type="button" onClick={() => void addSelectionAnnotation("highlight")}>Highlight</button>
-            <button className="primary-button" type="button" onClick={() => void addSelectionAnnotation("note")}>Save note</button>
-            <button className="icon-button" type="button" onClick={() => setSelection(null)} aria-label="Cancel annotation"><Icon name="close" /></button>
+            <button className="secondary-button" type="button" disabled={savingSelection} onClick={() => void addSelectionAnnotation("highlight")}>Highlight</button>
+            <button className="primary-button" type="button" disabled={savingSelection} onClick={() => void addSelectionAnnotation("note")}>Save note</button>
+            <button className="icon-button" type="button" disabled={savingSelection} onClick={dismissSelection} aria-label="Cancel annotation"><Icon name="close" /></button>
           </div>
         </div>
       )}
       {footnote && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setFootnote(null); }}>
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          event.preventDefault();
+          closeFootnote();
+        }}>
           <section className="footnote-dialog" role="dialog" aria-modal="true" aria-labelledby="footnote-title">
-            <div className="panel-heading"><h2 id="footnote-title">{footnote.title}</h2><button autoFocus className="icon-button" type="button" onClick={() => setFootnote(null)} aria-label="Close footnote"><Icon name="close" /></button></div>
+            <div className="panel-heading"><h2 id="footnote-title">{footnote.title}</h2><button autoFocus className="icon-button" type="button" onClick={closeFootnote} aria-label="Close footnote"><Icon name="close" /></button></div>
             <p>{footnote.text}</p>
           </section>
         </div>
@@ -1166,16 +1922,70 @@ function TocItems({ items, onNavigate }: { items: ManifestLinkJson[]; onNavigate
   );
 }
 
-function NotesPanel({ book, annotations, notice, onNavigate, onDelete, onEdit, onImport }: {
+function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDraftChange, onChange, onImport, importFailures, onDismissFailures, review, onDismissReview, unsavedDrafts, onDismiss }: {
   book: BookRecord;
   annotations: AnnotationRecord[];
+  stale: boolean;
   notice: string;
   onNavigate: (annotation: AnnotationRecord) => void;
-  onDelete: (id: string) => void;
-  onEdit: (id: string, patch: Pick<AnnotationRecord, "note" | "color" | "tags">) => void;
+  edits: Map<string, AnnotationEdit>;
+  onDraftChange: ChangeAnnotation;
+  onChange: ChangeAnnotation;
   onImport: (file: File) => void;
+  importFailures: ImportFailures;
+  onDismissFailures: () => void;
+  review?: NotebookReview;
+  onDismissReview: () => void;
+  unsavedDrafts: UnsavedDraft[];
+  onDismiss: (id: string) => void;
 }) {
   const importRef = useRef<HTMLInputElement>(null);
+  const importButton = useRef<HTMLButtonElement>(null);
+  const [exportError, setExportError] = useState("");
+  const [parts, setParts] = useState<File[]>([]);
+  const exportRequest = useRef(0);
+  useEffect(() => {
+    setParts([]);
+    setExportError("");
+    return () => { exportRequest.current++; };
+  }, [annotations, stale]);
+
+  const exportFailed = (request: number, message = "The saved annotations could not be exported. Please try again.") => {
+    if (request !== exportRequest.current) return;
+    setParts([]);
+    setExportError(message);
+  };
+  const staleExport = `${STALE_BOOK} Nothing was exported. Reopen the book from your library.`;
+  const exportAnnotations = async (format: AnnotationExportFormat | "archive") => {
+    const request = ++exportRequest.current;
+    setParts([]);
+    setExportError("");
+    try {
+      const snapshot = await getAnnotationExportSnapshot(book);
+      if (request !== exportRequest.current) return;
+      if (!snapshot) return exportFailed(request, staleExport);
+      const files = createAnnotationDownloads(snapshot.book, snapshot.annotations, format);
+      if (!files.length) {
+        return exportFailed(request, "A notebook entry exceeds the 10 MiB import limit on its own. Nothing was downloaded. Export Markdown to keep a readable copy.");
+      }
+      if (files.length === 1) downloadBlob(files[0], files[0].name);
+      else setParts(files);
+    } catch {
+      exportFailed(request);
+    }
+  };
+  const downloadPart = async (file: File) => {
+    const request = exportRequest.current;
+    try {
+      // Keep every part from the same snapshot, but check for a missed replacement.
+      const current = await db.books.get(book.id);
+      if (request !== exportRequest.current) return;
+      if (!current || bookCopyKey(current) !== bookCopyKey(book)) return exportFailed(request, staleExport);
+      downloadBlob(file, file.name);
+    } catch {
+      exportFailed(request);
+    }
+  };
   const [filter, setFilter] = useState("");
   const [kind, setKind] = useState<"all" | AnnotationRecord["type"]>("all");
   const needle = filter.trim().toLocaleLowerCase();
@@ -1187,111 +1997,234 @@ function NotesPanel({ book, annotations, notice, onNavigate, onDelete, onEdit, o
   return (
     <div className="notes-panel">
       <div className="export-row">
-        <AnnotationExportLink book={book} annotations={annotations} format="markdown" label="Export Markdown" />
-        <AnnotationExportLink book={book} annotations={annotations} format="json" label="Export JSON" />
-        <AnnotationArchiveLink book={book} annotations={annotations} />
-        <button type="button" onClick={() => importRef.current?.click()}>Import</button>
+        <button type="button" onClick={() => void exportAnnotations("markdown")}>Export Markdown</button>
+        <button type="button" onClick={() => void exportAnnotations("json")}>Export JSON</button>
+        <button type="button" onClick={() => void exportAnnotations("archive")} title="Experimental W3C EPUB annotation set">Export .annotations</button>
+        <button ref={importButton} type="button" onClick={() => importRef.current?.click()}>Import</button>
       </div>
+      {exportError && <p className="panel-notice" role="alert">{exportError}</p>}
+      {parts.length > 0 && <>
+        <p className="panel-notice" role="status">This saved notebook exceeds the 10 MiB import limit. Download and import every part to transfer all entries.</p>
+        <div className="export-row" role="group" aria-label="Notebook parts">
+          {parts.map((part, index) => (
+            <button key={part.name} type="button" onClick={() => void downloadPart(part)}>
+              Download {part.name.endsWith(".json") ? "JSON" : ".annotations"} part {index + 1} of {parts.length}
+            </button>
+          ))}
+        </div>
+      </>}
       <input ref={importRef} className="visually-hidden" type="file" accept=".annotations,.json,application/json,application/zip" onChange={(event) => {
         const file = event.target.files?.[0];
         event.target.value = "";
         if (file) onImport(file);
       }} />
       {notice && <p className="panel-notice" role="status">{notice}</p>}
+      {!stale && (importFailures.recent.length > 0 || importFailures.more) && <div className="panel-notice">
+        <div role="alert">
+          {importFailures.recent.map(({ request, part }) => (
+            <div key={request}>Import failed for selection {request}{part && ` (${part.label})`}.</div>
+          ))}
+          {importFailures.more && <div>Other imports also failed. Check your earlier files.</div>}
+          Keep the originals. Use Import to try again with a complete copy.
+        </div>
+        <button type="button" className="text-button" onClick={() => {
+          onDismissFailures();
+          importButton.current?.focus();
+        }}>Dismiss import warnings</button>
+      </div>}
+      {!stale && review && <SkippedChanges key={review.request} differences={review.differences} onDismiss={() => {
+        onDismissReview();
+        importButton.current?.focus();
+      }} />}
+      {unsavedDrafts.map((draft) => (
+        <article key={draft.id} className={`annotation-card is-editing color-${draft.color}`}>
+          <p className="panel-notice" role="alert">{draft.reason} Your draft was not saved. Copy it before dismissing it or leaving the reader.</p>
+          <span className="annotation-type">Unsaved draft · {draft.color} highlight</span>
+          <textarea autoFocus readOnly value={draft.note} aria-label="Unsaved annotation note" />
+          <input readOnly value={draft.tags} aria-label="Unsaved annotation tags" />
+          <button className="secondary-button" type="button" onClick={() => onDismiss(draft.id)}>Dismiss draft</button>
+        </article>
+      ))}
       {annotations.length > 0 && <div className="annotation-filters">
         <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter notes or tags" aria-label="Filter notebook" />
         <select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)} aria-label="Filter annotation type"><option value="all">All types</option><option value="highlight">Highlights</option><option value="note">Notes</option><option value="bookmark">Bookmarks</option></select>
       </div>}
       {annotations.length === 0 ? <p className="empty-panel">Select text to highlight it, or press B to bookmark your location.</p> : filtered.length === 0 ? <p className="empty-panel">No notebook entries match this filter.</p> : (
         <div className="annotation-list">
-          {[...filtered].reverse().map((annotation) => <AnnotationCard key={annotation.id} book={book} annotation={annotation} onNavigate={onNavigate} onDelete={onDelete} onEdit={onEdit} />)}
+          {[...filtered].reverse().map((annotation) => (
+            <AnnotationCard key={annotation.id} book={book} annotation={annotation} onNavigate={onNavigate}
+              edit={edits.get(annotation.id)} onDraftChange={onDraftChange} onChange={onChange} />
+          ))}
         </div>
       )}
     </div>
   );
 }
 
-function AnnotationCard({ book, annotation, onNavigate, onDelete, onEdit }: {
+function DraftReview({ drafts, onDismiss }: {
+  drafts: InterruptedDraft[];
+  onDismiss: (entry: InterruptedDraft) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, [open]);
+
+  return (
+    <section className="panel-notice draft-review" aria-label="Interrupted edits">
+      <span role="status">A book changed in another tab. Unsaved drafts are available here.</span>
+      <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+        Review unsaved drafts ({drafts.length})
+      </button>
+      {open && (
+        <dialog className="restore-dialog" ref={dialog} aria-labelledby="draft-title"
+          onKeyDown={event => event.stopPropagation()} onCancel={() => setOpen(false)}>
+          <div className="restore-details" tabIndex={0} role="region" aria-label="Drafts from earlier copies">
+            <h2 id="draft-title">Unsaved drafts</h2>
+            <p>These drafts are only in this tab. Select and copy what you want to keep before dismissing a draft, reloading or closing the tab.</p>
+            {drafts.map(entry => (
+              <article className="comparison-copy" key={entry.id}>
+                <strong>Earlier copy of “<bdi>{entry.title}</bdi>” · {entry.draft.color ?? "yellow"} highlight</strong>
+                <label>Draft note<textarea readOnly value={entry.draft.note} placeholder="No note" /></label>
+                <label>Draft tags<textarea readOnly value={entry.draft.tags} placeholder="No tags" /></label>
+                <button className="secondary-button" type="button" onClick={() => onDismiss(entry)}>Dismiss draft</button>
+              </article>
+            ))}
+          </div>
+          <footer>
+            <button className="secondary-button" type="button" onClick={() => setOpen(false)}>Close review</button>
+          </footer>
+        </dialog>
+      )}
+    </section>
+  );
+}
+
+function SkippedChanges({ differences, onDismiss }: { differences: NotebookDifference[]; onDismiss: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const [index, setIndex] = useState(0);
+  const { saved, incoming } = differences[index];
+  return (
+    <section className="skipped-changes" aria-label="Skipped notebook changes">
+      <div className="export-row">
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? "Hide skipped changes" : "Review skipped changes"}
+        </button>
+        <button type="button" onClick={onDismiss}>Dismiss review</button>
+      </div>
+      {expanded && <>
+        <p>Select and copy any text you want to keep. Saved entries are shown as they were at import.</p>
+        <strong aria-live="polite">Change {index + 1} of {differences.length}</strong>
+        {differences.length > 1 && <div className="export-row">
+          <button type="button" disabled={index === 0} onClick={() => setIndex(index - 1)}>Previous change</button>
+          <button type="button" disabled={index === differences.length - 1} onClick={() => setIndex(index + 1)}>Next change</button>
+        </div>}
+        {(["Incoming", "Saved"] as const).map(label => {
+          const row = label === "Incoming" ? incoming : saved;
+          return <div className="comparison-copy" key={label + index}>
+            <strong>{label} · {row.type} · {row.color}</strong>
+            {(saved.note || incoming.note) && <label>{label} note
+              <textarea readOnly aria-label={`${label} note`} value={row.note} placeholder="No note" />
+            </label>}
+            {(saved.quote || incoming.quote) && <label>{label} quote
+              <textarea readOnly aria-label={`${label} quote`} value={row.quote} placeholder="No quote" />
+            </label>}
+            {(saved.tags.length > 0 || incoming.tags.length > 0) && <div className="tag-list">
+              {row.tags.length ? row.tags.map((tag, i) => <span key={i}>{tag}</span>) : "No tags"}
+            </div>}
+          </div>;
+        })}
+      </>}
+    </section>
+  );
+}
+
+function annotationDraft(annotation: AnnotationRecord): AnnotationDraft {
+  return { note: annotation.note ?? "", color: annotation.color, tags: (annotation.tags ?? []).join(", ") };
+}
+
+function AnnotationCard({ book, annotation, onNavigate, edit, onDraftChange, onChange }: {
   book: BookRecord;
   annotation: AnnotationRecord;
   onNavigate: (annotation: AnnotationRecord) => void;
-  onDelete: (id: string) => void;
-  onEdit: (id: string, patch: Pick<AnnotationRecord, "note" | "color" | "tags">) => void;
+  edit?: AnnotationEdit;
+  onDraftChange: ChangeAnnotation;
+  onChange: ChangeAnnotation;
 }) {
-  const [editing, setEditing] = useState(false);
-  const [note, setNote] = useState(annotation.note ?? "");
-  const [color, setColor] = useState<NonNullable<AnnotationRecord["color"]>>(annotation.color ?? "yellow");
-  const [tags, setTags] = useState((annotation.tags ?? []).join(", "));
+  const { expected = annotation, draft = null, pending = false } = edit ?? {};
+  const submit = () => onChange(expected, draft);
+  const setDraft = (value: AnnotationDraft | null) => onDraftChange(expected, value);
+  const startEdit = () => setDraft(annotationDraft(annotation));
   const locator = Locator.deserialize(annotation.locator);
-  const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${book.title}`, book.author, locator?.title].filter(Boolean).join(", ");
-  if (editing) return <article className="annotation-card is-editing">
+  const location = annotation.type === "bookmark" && locator && bookmarkLocation(book.manifest, locator);
+  const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${book.title}`, book.author, typeof locator?.title === "string" && locator.title].filter(Boolean).join(", ");
+  if (draft) return <article className="annotation-card is-editing">
     <span className="annotation-type">Edit {annotation.type}</span>
-    <textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Add a note" aria-label="Annotation note" />
-    <ColorPicker value={color} onChange={setColor} />
-    <input value={tags} onChange={(event) => setTags(event.target.value)} placeholder="Tags, separated by commas" aria-label="Annotation tags" />
-    <div className="annotation-edit-actions"><button className="primary-button" type="button" onClick={() => { onEdit(annotation.id, { note: note.trim() || undefined, color, tags: parseTags(tags) }); setEditing(false); }}>Save</button><button className="secondary-button" type="button" onClick={() => setEditing(false)}>Cancel</button></div>
+    <textarea disabled={pending} value={draft.note} onChange={(event) => setDraft({ ...draft, note: event.target.value })} placeholder="Add a note" aria-label="Annotation note" />
+    <ColorPicker disabled={pending} value={draft.color ?? "yellow"} onChange={(color) => setDraft({ ...draft, color })} />
+    <input disabled={pending} value={draft.tags} onChange={(event) => setDraft({ ...draft, tags: event.target.value })} placeholder="Tags, separated by commas" aria-label="Annotation tags" />
+    <div className="annotation-edit-actions">
+      <button className="primary-button" type="button" disabled={pending} onClick={submit}>Save</button>
+      <button className="secondary-button" type="button" disabled={pending} onClick={() => setDraft(null)}>Cancel</button>
+    </div>
   </article>;
   return (
     <article className={`annotation-card color-${annotation.color ?? "yellow"}`}>
       <button className="annotation-open" type="button" onClick={() => onNavigate(annotation)}>
         <span className="annotation-type">{annotation.type}</span>
+        {location && <span className="bookmark-location">
+          <bdi>{location.title}</bdi> {location.percentage && <span>{location.percentage}</span>}
+        </span>}
         {annotation.quote && <blockquote>{annotation.quote}</blockquote>}
         {annotation.note && <p>{annotation.note}</p>}
         {!!annotation.tags?.length && <span className="tag-list">{annotation.tags.map((tag) => <span key={tag}>{tag}</span>)}</span>}
         <small>{new Date(annotation.createdAt).toLocaleDateString()}</small>
       </button>
       <div className="annotation-actions">
-        <button className="icon-button" type="button" onClick={() => setEditing(true)} aria-label="Edit annotation"><Icon name="edit" /></button>
+        <button className="icon-button" type="button" disabled={pending} onClick={startEdit} aria-label="Edit annotation"><Icon name="edit" /></button>
         <button className="icon-button" type="button" onClick={() => void navigator.clipboard?.writeText(citation)} aria-label="Copy citation"><Icon name="copy" /></button>
-        <button className="icon-button" type="button" onClick={() => void onDelete(annotation.id)} aria-label="Delete annotation"><Icon name="trash" /></button>
+        <button className="icon-button" type="button" disabled={pending} onClick={submit} aria-label="Delete annotation"><Icon name="trash" /></button>
       </div>
     </article>
   );
 }
 
-function AnnotationExportLink({ book, annotations, format, label }: { book: BookRecord; annotations: AnnotationRecord[]; format: AnnotationExportFormat; label: string }) {
-  const exported = useMemo(() => createAnnotationExport(book, annotations, format), [book, annotations, format]);
-  const url = useMemo(() => URL.createObjectURL(new Blob([exported.content], { type: exported.type })), [exported]);
-  useEffect(() => () => URL.revokeObjectURL(url), [url]);
-  return <a href={url} download={exported.name}>{label}</a>;
-}
-
-function AnnotationArchiveLink({ book, annotations }: { book: BookRecord; annotations: AnnotationRecord[] }) {
-  const exported = useMemo(() => createAnnotationArchive(book, annotations), [book, annotations]);
-  const url = useMemo(() => URL.createObjectURL(new Blob([exported.content], { type: exported.type })), [exported]);
-  useEffect(() => () => URL.revokeObjectURL(url), [url]);
-  return <a href={url} download={exported.name} title="Experimental W3C EPUB annotation set">Export .annotations</a>;
-}
-
-function ColorPicker({ value, onChange }: { value: NonNullable<AnnotationRecord["color"]>; onChange: (color: NonNullable<AnnotationRecord["color"]>) => void }) {
-  return <div className="color-picker" role="group" aria-label="Highlight color">{(["yellow", "green", "blue", "pink"] as const).map((color) => <button key={color} className={`color-swatch color-${color}`} type="button" aria-label={`${color} highlight`} aria-pressed={value === color} onClick={() => onChange(color)} />)}</div>;
+function ColorPicker({ value, onChange, disabled }: { disabled?: boolean; value: NonNullable<AnnotationRecord["color"]>; onChange: (color: NonNullable<AnnotationRecord["color"]>) => void }) {
+  return <div className="color-picker" role="group" aria-label="Highlight color">{(["yellow", "green", "blue", "pink"] as const).map((color) => <button key={color} disabled={disabled} className={`color-swatch color-${color}`} type="button" aria-label={`${color} highlight`} aria-pressed={value === color} onClick={() => onChange(color)} />)}</div>;
 }
 
 function AppearancePanel({ preferences, onChange }: { preferences: ReaderPreferencesRecord; onChange: (patch: Partial<ReaderPreferencesRecord>) => void }) {
   return (
     <form className="appearance-form" onSubmit={(event) => event.preventDefault()}>
       <fieldset><legend>Reading preset</legend><div className="preset-grid">
-        <button type="button" onClick={() => void onChange({ fontFamily: "Charter, 'Iowan Old Style', Georgia, serif", fontSize: 100, lineHeight: 1.5, letterSpacing: 0, wordSpacing: 0, pageGutter: 24, textAlign: "start", screenReaderMode: false })}><strong>Book</strong><span>Balanced defaults</span></button>
+        <button type="button" onClick={() => void onChange({ fontFamily: "Charter, 'Iowan Old Style', Georgia, serif", fontSize: 100, lineHeight: 1.5, letterSpacing: 0, wordSpacing: 0, pageGutter: 24, textAlign: "start" })}><strong>Book</strong><span>Balanced defaults</span></button>
         <button type="button" onClick={() => void onChange({ fontFamily: "Atkinson Hyperlegible, system-ui, sans-serif", fontSize: 125, lineHeight: 1.75, letterSpacing: 0.04, wordSpacing: 0.12, pageGutter: 32, textAlign: "left", columnCount: 1 })}><strong>Focus</strong><span>Roomier, clearer text</span></button>
       </div></fieldset>
       <fieldset><legend>Theme</legend><div className="segmented-control">
         {(["paper", "sepia", "night", "contrast"] as const).map((theme) => <button key={theme} type="button" aria-pressed={preferences.theme === theme} onClick={() => void onChange({ theme })}>{theme}</button>)}
       </div></fieldset>
       <label>Typeface<select value={preferences.fontFamily} onChange={(event) => void onChange({ fontFamily: event.target.value })}>
-        <option value="Charter, 'Iowan Old Style', Georgia, serif">Book serif</option>
-        <option value="Inter, system-ui, sans-serif">Clean sans</option>
-        <option value="Atkinson Hyperlegible, system-ui, sans-serif">Accessible sans</option>
-        <option value="Georgia, serif">Georgia</option>
+        {Array.from(TYPEFACES, ([family, label]) => <option key={family} value={family}>{label}</option>)}
       </select></label>
       <RangeControl label="Text size" value={preferences.fontSize} min={75} max={200} step={5} suffix="%" onChange={(fontSize) => void onChange({ fontSize })} />
       <RangeControl label="Line height" value={preferences.lineHeight} min={1.1} max={2.2} step={0.1} onChange={(lineHeight) => void onChange({ lineHeight })} />
       <RangeControl label="Margins" value={preferences.pageGutter} min={0} max={64} step={4} suffix=" px" onChange={(pageGutter) => void onChange({ pageGutter })} />
       <RangeControl label="Letter spacing" value={preferences.letterSpacing} min={0} max={0.2} step={0.01} suffix=" em" onChange={(letterSpacing) => void onChange({ letterSpacing })} />
       <RangeControl label="Word spacing" value={preferences.wordSpacing} min={0} max={0.5} step={0.05} suffix=" em" onChange={(wordSpacing) => void onChange({ wordSpacing })} />
-      <fieldset><legend>Columns</legend><div className="segmented-control"><button type="button" aria-pressed={preferences.columnCount === 1} onClick={() => void onChange({ columnCount: 1 })}>One</button><button type="button" aria-pressed={preferences.columnCount === 2} onClick={() => void onChange({ columnCount: 2 })}>Two</button></div></fieldset>
+      <fieldset><legend>Columns</legend>
+        <div className="segmented-control">
+          <button type="button" aria-pressed={preferences.columnCount === 1} onClick={() => void onChange({ columnCount: 1 })}>One</button>
+          <button type="button" aria-pressed={preferences.columnCount === 2} disabled={preferences.screenReaderMode}
+            title={preferences.screenReaderMode ? layoutHint : undefined} onClick={() => void onChange({ columnCount: 2 })}>Two</button>
+        </div>
+      </fieldset>
       <label>Alignment<select value={preferences.textAlign} onChange={(event) => void onChange({ textAlign: event.target.value as ReaderPreferencesRecord["textAlign"] })}><option value="start">Book default</option><option value="left">Left</option><option value="justify">Justified</option><option value="right">Right</option></select></label>
       <fieldset className="accessibility-options"><legend>Accessibility</legend>
-        <ToggleControl label="Screen reader mode" detail="One continuous column with predictable navigation" checked={preferences.screenReaderMode} onChange={(screenReaderMode) => void onChange({ screenReaderMode })} />
+        <ToggleControl label="Screen reader mode" detail={preferences.screenReaderMode ? layoutHint : "One continuous column with predictable navigation"} checked={preferences.screenReaderMode} onChange={(screenReaderMode) => void onChange({ screenReaderMode })} />
         <ToggleControl label="Reading ruler" detail="Track the current line with the pointer" checked={preferences.readingRuler} onChange={(readingRuler) => void onChange({ readingRuler })} />
         <ToggleControl label="Reduce motion" detail="Turn pages without animated transitions" checked={preferences.reduceMotion} onChange={(reduceMotion) => void onChange({ reduceMotion })} />
       </fieldset>
@@ -1303,31 +2236,132 @@ function ToggleControl({ label, detail, checked, onChange }: { label: string; de
   return <label className="toggle-control"><span><strong>{label}</strong><small>{detail}</small></span><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /></label>;
 }
 
-function SearchPanel({ query, results, activeIndex, searching, onQuery, onSubmit, onNavigate }: { query: string; results: BookSearchResult[]; activeIndex: number; searching: boolean; onQuery: (value: string) => void; onSubmit: (event: React.FormEvent) => void; onNavigate: (index: number) => void }) {
+function useBookSearch(book: BookRecord, open: boolean, navigate: (locator: Locator) => void) {
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState<SearchPage>();
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [searching, setSearching] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const readPage = useRef<ReturnType<typeof createBookSearch> | null>(null);
+  const pending = useRef<AbortController | null>(null);
+
+  // Keep completed results when the panel closes, but never let a late read
+  // move the reader after they leave search or switch to another book.
+  useLayoutEffect(() => {
+    if (!open) setSearching(false);
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [open]);
+
+  const onQuery = (value: string) => {
+    pending.current?.abort();
+    pending.current = null;
+    readPage.current = null;
+    setQuery(value);
+    setPage(undefined);
+    setFailed(false);
+    setSearching(false);
+  };
+
+  const select = (target: SearchPage, index: number) => {
+    const locator = Locator.deserialize(target.results[index - target.offset].locator);
+    if (!locator) return;
+    setActiveIndex(index);
+    navigate(locator);
+  };
+
+  const load = async (index: number, jump: boolean) => {
+    if (!readPage.current || pending.current) return;
+    const request = new AbortController();
+    pending.current = request;
+    setSearching(true);
+    setFailed(false);
+    try {
+      const next = await readPage.current(Math.floor(index / SEARCH_PAGE_SIZE), request.signal);
+      if (request.signal.aborted) return;
+      setPage(next);
+      if (jump) select(next, index);
+      else setActiveIndex(0);
+    } catch {
+      if (!request.signal.aborted) setFailed(true);
+    } finally {
+      if (pending.current === request) {
+        pending.current = null;
+        setSearching(false);
+      }
+    }
+  };
+
+  const onSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (pending.current || query.trim().length < 2) return;
+    const order = book.manifest.readingOrder;
+    readPage.current = createBookSearch(query, order.length, async (index) => {
+      const item = order[index];
+      const href = item.href.split("#", 1)[0];
+      const body = await chapterBody(book.id, href);
+      const text = body?.textContent;
+      if (!body || !text) return;
+      return {
+        href, text, breaks: searchBreaks(body), type: item.type || "application/xhtml+xml",
+        title: item.title || chapterTitle(book, item.href, index),
+        spineIndex: index, spineLength: order.length,
+      };
+    });
+    setPage(undefined);
+    void load(0, false);
+  };
+
+  const onNavigate = (index: number) => {
+    if (!page?.results.length || pending.current) return;
+    if (page.complete) index = (index + page.count) % page.count;
+    if (index < 0) return;
+    if (index < page.offset || index >= page.offset + page.results.length) {
+      void load(index, true);
+    } else {
+      setFailed(false);
+      select(page, index);
+    }
+  };
+
+  return { query, page, activeIndex, searching, failed, onQuery, onSubmit, onNavigate };
+}
+
+function SearchPanel({ query, page, activeIndex, searching, failed, onQuery, onSubmit, onNavigate }: ReturnType<typeof useBookSearch>) {
+  const count = page && (page.complete ? String(page.count) : `${page.count}+`);
   return (
     <div className="search-panel">
-      <form onSubmit={onSubmit}><label className="search-input"><span className="visually-hidden">Search this book</span><Icon name="search" /><input autoFocus value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Search this book" /><button type="submit">Search</button></label></form>
-      <p className="result-count" role="status">{searching ? "Searching…" : results.length ? `${results.length} ${results.length === 1 ? "occurrence" : "occurrences"}` : query ? "No matches yet" : "Enter two or more characters."}</p>
-      {results.length > 0 && <div className="search-navigation" aria-label="Search result navigation">
-        <button type="button" onClick={() => onNavigate(activeIndex - 1)}><Icon name="chevron-left" /> Previous</button>
-        <span>{activeIndex + 1} of {results.length}</span>
-        <button type="button" onClick={() => onNavigate(activeIndex + 1)}>Next <Icon name="chevron-right" /></button>
-      </div>}
-      <div className="search-results">{results.map((result, index) => <button key={result.id} type="button" aria-current={index === activeIndex ? "true" : undefined} onClick={() => onNavigate(index)}><strong>{result.title}</strong><span>{result.snippet}</span></button>)}</div>
+      <form onSubmit={onSubmit}><label className="search-input"><span className="visually-hidden">Search this book</span><Icon name="search" /><input autoFocus value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Search this book" /><button type="submit" disabled={searching}>Search</button></label></form>
+      <p className="result-count" role="status">{searching ? "Searching…" : failed ? "Couldn’t load search results. Try again." : page?.count ? `${count} ${page.count === 1 ? "occurrence" : "occurrences"}` : query.trim().length < 2 ? "Enter two or more characters." : "No matches yet"}</p>
+      {page && page.results.length > 0 && <>
+        <div className="search-navigation" aria-label="Search result navigation">
+          <button type="button" disabled={searching || (!page.complete && activeIndex === 0)} onClick={() => onNavigate(activeIndex - 1)}><Icon name="chevron-left" /> Previous</button>
+          <span>{activeIndex + 1} of {count}</span>
+          <button type="button" disabled={searching} onClick={() => onNavigate(activeIndex + 1)}>Next <Icon name="chevron-right" /></button>
+        </div>
+        {(!page.complete || page.count > SEARCH_PAGE_SIZE) && <div className="search-pages">
+          <button type="button" disabled={searching || !page.offset} onClick={() => onNavigate(page.offset - SEARCH_PAGE_SIZE)}>Previous results</button>
+          <button type="button" disabled={searching || (page.complete && page.offset + page.results.length === page.count)} onClick={() => onNavigate(page.offset + SEARCH_PAGE_SIZE)}>Next results</button>
+        </div>}
+        <div className="search-results">{page.results.map((result, index) => <button key={result.id} type="button" disabled={searching} aria-current={index + page.offset === activeIndex ? "true" : undefined} onClick={() => onNavigate(index + page.offset)}><strong>{result.title}</strong><span>{result.snippet}</span></button>)}</div>
+      </>}
     </div>
   );
 }
 
-function ProgressScrubber({ progress, onSeek }: { progress: number; onSeek: (progress: number) => void }) {
-  const [value, setValue] = useState(progress);
-  const dragging = useRef(false);
-  useEffect(() => {
-    if (!dragging.current) setValue(progress);
-  }, [progress]);
-  const commit = (nextValue = value) => {
-    if (!dragging.current) return;
-    dragging.current = false;
-    onSeek(nextValue);
+export function ProgressScrubber({ progress, onSeek }: { progress: number; onSeek: (progress: number) => void }) {
+  const [preview, setPreview] = useState<number>();
+  const value = preview ?? progress;
+  // A range step can be smaller than a page. Let successive presses build on
+  // the last target, but show the actual position between presses.
+  const lastStep = useRef<{ key: string; target: number } | null>(null);
+  useEffect(() => { lastStep.current = null; }, [progress]);
+  const commit = () => {
+    if (preview === undefined) return;
+    setPreview(undefined);
+    onSeek(preview);
   };
   return (
     <label className="footer-progress">
@@ -1339,13 +2373,21 @@ function ProgressScrubber({ progress, onSeek }: { progress: number; onSeek: (pro
         step="0.001"
         value={value}
         aria-valuetext={`${Math.round(value * 100)}% complete`}
-        onPointerDown={() => { dragging.current = true; }}
-        onChange={(event) => setValue(Number(event.target.value))}
-        onPointerUp={(event) => commit(Number(event.currentTarget.value))}
-        onBlur={(event) => commit(Number(event.currentTarget.value))}
-        onKeyUp={(event) => {
-          if (["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
-            onSeek(Number(event.currentTarget.value));
+        onChange={(event) => setPreview(event.currentTarget.valueAsNumber)}
+        onPointerDown={() => { lastStep.current = null; }}
+        onPointerUp={commit}
+        onPointerCancel={() => setPreview(undefined)}
+        onBlur={() => {
+          lastStep.current = null;
+          commit();
+        }}
+        onKeyDown={({ key }) => {
+          if (preview === undefined && lastStep.current?.key === key) setPreview(lastStep.current.target);
+        }}
+        onKeyUp={({ key }) => {
+          if (preview !== undefined && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(key)) {
+            lastStep.current = { key, target: preview };
+            commit();
           }
         }}
       />
@@ -1359,9 +2401,9 @@ function RangeControl({ label, value, min, max, step, suffix = "", onChange }: {
 }
 
 function StorageBadge({ status, onPersist }: { status: StorageStatus; onPersist: () => void }) {
-  const usage = formatBytes(status.usage);
-  if (status.persisted) return <div className="storage-badge is-safe"><Icon name="shield" /><span><strong>Stored locally</strong><small>{usage} used · protected from automatic cleanup</small></span></div>;
-  return <button className="storage-badge" type="button" onClick={onPersist}><Icon name="shield" /><span><strong>Protect local library</strong><small>{usage} used · request persistent storage</small></span></button>;
+  const usage = status.usage === undefined ? "Usage unavailable" : `${formatBytes(status.usage)} used`;
+  if (status.persisted) return <div className="storage-badge is-safe"><Icon name="shield" /><span><strong>Stored locally</strong><small>{usage} · protected from automatic cleanup</small></span></div>;
+  return <button className="storage-badge" type="button" onClick={onPersist}><Icon name="shield" /><span><strong>Protect local library</strong><small aria-live="polite">{usage} · {status.notice ?? "request persistent storage"}</small></span></button>;
 }
 
 function ToolButton({ icon, label, active, onClick }: { icon: string; label: string; active: boolean; onClick: () => void }) {
@@ -1481,13 +2523,10 @@ function parseTags(value: string) {
   return tags.length ? tags : undefined;
 }
 
-function framePublicationPath(source: string, bookId: string) {
+function framePublicationPath(source: string, bookBase: string) {
+  if (!source.startsWith(bookBase)) return undefined;
   try {
-    const marker = `/__books/${encodeURIComponent(bookId)}/`;
-    const path = new URL(source).pathname;
-    const index = path.indexOf(marker);
-    if (index < 0) return undefined;
-    return decodeURIComponent(path.slice(index + marker.length));
+    return decodeURIComponent(source.slice(bookBase.length).split(/[?#]/, 1)[0]);
   } catch {
     return undefined;
   }
@@ -1510,12 +2549,47 @@ async function ensureServiceWorkerControl() {
   });
 }
 
+function openingLocator(book: BookRecord, publication: Publication) {
+  const saved = Locator.deserialize(book.lastLocator);
+  if (!book.restoreRevision) return saved;
+
+  // Readium cannot open a saved chapter absent from the rebuilt EPUB.
+  const index = saved ? publication.readingOrder.findIndexWithHref(saved.href) : -1;
+  if (!saved || index < 0) return book.progress > 0 ? locatorAtProgress(book, book.progress) : undefined;
+
+  // A chapter number alone cannot position Readium within a chapter.
+  // Only fill that gap when both totals and the rebuilt chapter agree.
+  const { position, progression, totalProgression, fragments, otherLocations } = saved.locations;
+  if (progression !== undefined || saved.text?.highlight || fragments.length || otherLocations?.size
+    || totalProgression !== book.progress || (position !== undefined && position !== index + 1)) return saved;
+
+  const estimate = locatorAtProgress(book, book.progress);
+  if (estimate?.locations.position !== index + 1) return saved;
+  // Keep the estimate out of storage until a deliberate page turn.
+  return saved.copyWithLocations({ position: index + 1, progression: estimate.locations.progression });
+}
+
+function locatorAtProgress(book: BookRecord, progress: number) {
+  const items = book.manifest.readingOrder;
+  if (!items.length || !Number.isFinite(progress)) return;
+  const bounded = Math.min(0.999999, Math.max(0, progress));
+  const exactIndex = bounded * items.length;
+  const index = Math.min(items.length - 1, Math.floor(exactIndex));
+  const item = items[index];
+  return Locator.deserialize({
+    href: item.href.split("#", 1)[0],
+    type: item.type || "application/xhtml+xml",
+    title: item.title || chapterTitle(book, item.href, index),
+    locations: { progression: exactIndex - index, totalProgression: bounded, position: index + 1 },
+  });
+}
+
 function chapterTitle(book: BookRecord, href?: string, index?: number) {
   const item = href ? flattenToc(book.manifest.toc).find((candidate) => href.startsWith(candidate.href.split("#", 1)[0])) : undefined;
   return item?.title || (index !== undefined ? `Chapter ${index + 1}` : "Reading");
 }
 
-function panelLabel(panel: NonNullable<Parameters<typeof ReaderView>[0]> extends never ? never : "toc" | "notes" | "appearance" | "search") {
+function panelLabel(panel: Exclude<ReaderPanel, null>) {
   return { toc: "Contents", notes: "Notebook", appearance: "Appearance", search: "Search" }[panel];
 }
 
@@ -1541,15 +2615,19 @@ function relativeTime(timestamp: number) {
   return `${years} ${years === 1 ? "year" : "years"} ago`;
 }
 
+async function chapterBody(bookId: string, path: string) {
+  const record = await db.resources.get([bookId, path]);
+  if (!record || !record.mediaType.includes("html")) return;
+  const document = new DOMParser().parseFromString(await record.blob.text(), record.mediaType as DOMParserSupportedType);
+  document.querySelectorAll("script, style, nav").forEach((element) => element.remove());
+  return document.body;
+}
+
 async function countBookWords(book: BookRecord) {
   let count = 0;
   for (const item of book.manifest.readingOrder) {
-    const path = item.href.split("#", 1)[0];
-    const record = await db.resources.get([book.id, path]);
-    if (!record || !record.mediaType.includes("html")) continue;
-    const document = new DOMParser().parseFromString(await record.blob.text(), record.mediaType as DOMParserSupportedType);
-    document.querySelectorAll("script, style, nav").forEach((element) => element.remove());
-    count += document.body?.textContent?.trim().split(/\s+/u).filter(Boolean).length ?? 0;
+    const body = await chapterBody(book.id, item.href.split("#", 1)[0]);
+    count += body?.textContent.trim().split(/\s+/u).filter(Boolean).length ?? 0;
   }
   return count;
 }

@@ -1,4 +1,5 @@
 import { strFromU8, unzipSync } from "fflate";
+import { isEpubCandidate } from "./epub-file";
 import type {
   ImportedBook,
   ManifestLinkJson,
@@ -21,7 +22,7 @@ interface PackageItem {
 }
 
 export async function importEpub(file: File): Promise<ImportedBook> {
-  if (!file.name.toLowerCase().endsWith(".epub") && file.type !== "application/epub+zip") {
+  if (!isEpubCandidate(file)) {
     throw new Error("Choose a DRM-free EPUB file.");
   }
   assertSecureImportSupport(globalThis.crypto);
@@ -32,7 +33,8 @@ export async function importEpub(file: File): Promise<ImportedBook> {
   let preflightCount = 0;
   let preflightExpandedBytes = 0;
   const preflightPaths = new Set<string>();
-  const archive = unzipSync(new Uint8Array(await file.arrayBuffer()), {
+  const source = await file.arrayBuffer();
+  const archive = unzipSync(new Uint8Array(source), {
     filter: (entry) => {
       preflightCount += 1;
       if (preflightCount > MAX_RESOURCE_COUNT) {
@@ -83,7 +85,9 @@ export async function importEpub(file: File): Promise<ImportedBook> {
   const metadataElement = firstByLocalName(packageDocument, "metadata");
   const title = textOf(metadataElement, "title") || file.name.replace(/\.epub$/i, "");
   const author = textOf(metadataElement, "creator") || "Unknown author";
-  const identifier = textOf(metadataElement, "identifier") || crypto.randomUUID();
+  const embeddedIdentifier = textOf(metadataElement, "identifier");
+  // Notebooks travel with the publication even when the file is renamed.
+  const identifier = embeddedIdentifier || `urn:sha256:${await sha256(source)}`;
   const language = textOf(metadataElement, "language") || "en";
   const description = textOf(metadataElement, "description") || undefined;
 
@@ -182,13 +186,16 @@ export async function importEpub(file: File): Promise<ImportedBook> {
     bookId: id,
     path: "__source__.epub",
     mediaType: "application/epub+zip",
-    blob: file.slice(0, file.size, "application/epub+zip"),
+    // File slices can become unreadable after the original is moved or replaced.
+    blob: new Blob([source], { type: "application/epub+zip" }),
   });
 
   const now = Date.now();
   return {
+    generatedIdentifier: !embeddedIdentifier,
     book: {
       id,
+      importRevision: crypto.randomUUID(),
       title,
       author,
       description,
@@ -323,8 +330,12 @@ function inferMediaType(path: string) {
   return types[extension || ""] || "application/octet-stream";
 }
 
+async function sha256(input: BufferSource) {
+  const digest = await crypto.subtle.digest("SHA-256", input);
+  return Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, "0")).join("");
+}
+
 async function stableBookId(identifier: string, file: File) {
   const input = new TextEncoder().encode(`${identifier}\0${file.name}\0${file.size}`);
-  const digest = await crypto.subtle.digest("SHA-256", input);
-  return [...new Uint8Array(digest)].slice(0, 16).map((value) => value.toString(16).padStart(2, "0")).join("");
+  return (await sha256(input)).slice(0, 32);
 }

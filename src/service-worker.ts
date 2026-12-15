@@ -1,7 +1,8 @@
 /// <reference lib="webworker" />
 
-import { cleanupOutdatedCaches, precacheAndRoute } from "workbox-precaching";
+import { cleanupOutdatedCaches, matchPrecache, precacheAndRoute } from "workbox-precaching";
 import { setCatchHandler } from "workbox-routing";
+import { isEpubCandidate, isEpubFileLaunch } from "./lib/epub-file";
 import {
   EPUB_DOCUMENT_CONTENT_SECURITY_POLICY,
   EPUB_DOCUMENT_PERMISSIONS_POLICY,
@@ -24,6 +25,11 @@ self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
 self.addEventListener("fetch", (event) => {
+  if (isEpubFileLaunch(event.request, self.registration.scope)) {
+    const shell = new URL("./index.html", self.registration.scope);
+    event.respondWith(matchPrecache(shell.href).then(cached => cached ?? fetch(event.request)));
+    return;
+  }
   const url = new URL(event.request.url);
   if (url.origin === self.location.origin && event.request.method === "POST" && url.searchParams.get("share-target") === "epub") {
     event.respondWith(receiveSharedEpubs(event.request));
@@ -38,7 +44,7 @@ async function receiveSharedEpubs(request: Request) {
   const files = form.getAll("epubs").filter((value): value is File => value instanceof File);
   const cache = await caches.open(SHARE_TARGET_CACHE);
   for (const file of files) {
-    if (!file.name.toLowerCase().endsWith(".epub") && file.type !== "application/epub+zip") continue;
+    if (!isEpubCandidate(file)) continue;
     const id = globalThis.crypto.randomUUID();
     const key = new URL(`./__shared_epub__/${id}`, self.registration.scope);
     await cache.put(key, new Response(file, {
