@@ -3273,3 +3273,45 @@ it.each(["removed", "restored", "replaced", "read error"])("stops a notebook exp
     .toHaveTextContent(change === "read error" ? "could not be exported" : change));
   expect(downloads).toHaveLength(0);
 });
+
+it("keeps the most recent unfinished read in the banner regardless of shelf filters", async () => {
+  await storage.db.books.bulkPut([
+    { ...book, lastOpenedAt: 3, progress: .42 },
+    { ...other, lastOpenedAt: 5, progress: 0 },
+    { ...book, id: "done", title: "Done", lastOpenedAt: 7, progress: 1 },
+  ]);
+  await act(refresh);
+  expect(button("Resume reading — First")).toBeVisible();
+  expect(document.querySelector(".banner-progress")).toHaveTextContent("42% read");
+  await act(async () => document.querySelectorAll<HTMLButtonElement>(".library-filter button")[1].click());
+  expect(button("Open First")).toBeNull();
+  expect(button("Open Other")).toBeVisible();
+  await act(async () => {
+    button("Resume reading — First")!.click();
+    await settleReader();
+  });
+  expect(reader()).toHaveTextContent("First");
+});
+
+it("keeps a web response out of the EPUB importer and offers the correct book page", async () => {
+  mockDialogs();
+  const importer = vi.spyOn(epub, "importEpub");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new NodeBlob(["<!doctype html>"]) }));
+  await act(async () => document.querySelector<HTMLButtonElement>(".library-actions button")!.click());
+  await act(async () => document.querySelector<HTMLButtonElement>("#discover-dracula")!.click());
+  const warning = document.querySelector(".catalog-warning");
+  expect(warning).toHaveTextContent("Import EPUB");
+  expect(warning?.querySelector("a")).toHaveAttribute("href", "https://standardebooks.org/ebooks/bram-stoker/dracula");
+  expect(importer).not.toHaveBeenCalled();
+  expect(await storage.db.books.count()).toBe(2);
+});
+
+it("shows a replacement cover when a saved cover image fails to decode", async () => {
+  await storage.db.resources.put({ bookId: book.id, path: "bad.jpg", mediaType: "image/jpeg", blob: new NodeBlob(["bad"]) as unknown as Blob });
+  await storage.db.books.put({ ...book, coverPath: "bad.jpg" });
+  captureDownloads();
+  await act(refresh);
+  await vi.waitFor(() => expect(button("Open First")!.querySelector("img")).not.toBeNull());
+  await act(async () => { button("Open First")!.querySelector("img")!.dispatchEvent(new Event("error")); });
+  expect(button("Open First")!.querySelector(".generated-cover")).toHaveTextContent("First");
+});

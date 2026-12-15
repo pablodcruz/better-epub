@@ -1,3 +1,5 @@
+import { downloadCatalogEpub } from "./lib/catalog-download";
+import { repairMissingCover } from "./lib/cover-fallback";
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   EpubNavigator,
@@ -236,11 +238,12 @@ export default function App() {
     if (candidates.length === 0) {
       const message = warning || "Choose an EPUB file to import.";
       setMessage(message);
-      return message;
+      return { message, invalidArchive: false };
     }
     setImporting(true);
     setMessage("");
     try {
+      let invalidArchive = false;
       const added: string[] = [];
       const existing: string[] = [];
       const failures: string[] = warning ? [warning] : [];
@@ -252,7 +255,9 @@ export default function App() {
         } catch (error) {
           const reason = error instanceof Error && !(error instanceof DOMException)
             ? error.message : "The EPUB could not be imported.";
-          failures.push(`${file.name} — ${reason}`);
+          const damaged = /invalid zip data/i.test(reason);
+          invalidArchive ||= damaged;
+          failures.push(`${file.name} — ${damaged ? "The EPUB is incomplete or damaged. Try downloading it again." : reason}`);
         }
       }
       if (added.length) void protectLibrary();
@@ -266,7 +271,7 @@ export default function App() {
       }
       const message = [...summary, ...failures].join(" ");
       setMessage(message);
-      return message;
+      return { message, invalidArchive };
     } finally {
       setImporting(false);
     }
@@ -617,7 +622,7 @@ function LibraryView({
   importing: boolean;
   message: LibraryMessage;
   storageStatus: StorageStatus;
-  onImport: (files: FileList | File[]) => Promise<string>;
+  onImport: (files: FileList | File[]) => Promise<{ message: string; invalidArchive: boolean }>;
   onOpen: (book: BookRecord) => void;
   onToggleFinish: (book: BookRecord) => Promise<void>;
   onDelete: (book: BookRecord) => void;
@@ -641,7 +646,8 @@ function LibraryView({
   const [libraryQuery, setLibraryQuery] = useState("");
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [librarySort, setLibrarySort] = useState<LibrarySort>("recent");
-  const [discovering, setDiscovering] = useState(false);
+  const discovery = useRef<HTMLDialogElement>(null);
+  const [failedDownload, setFailedDownload] = useState<CatalogBook>();
   const [catalogImporting, setCatalogImporting] = useState("");
   const [catalogMessage, setCatalogMessage] = useState("");
   // Derive the whole shelf from the same positions without migrating stored books.
@@ -672,18 +678,39 @@ function LibraryView({
   const inProgress = books.filter((book) => readingStatus(book) === "reading").length;
   const finished = books.filter((book) => readingStatus(book) === "finished").length;
 
+  // Filtering or sorting the shelf must not move the reader's place.
+  const latest = (status: ReturnType<typeof readingStatus>) => books.reduce<BookRecord | undefined>(
+    (recent, book) => readingStatus(book) === status && (!recent || book.lastOpenedAt > recent.lastOpenedAt) ? book : recent,
+    undefined,
+  );
+  const featured = latest("reading") ?? latest("unread") ?? latest("finished");
+  const readingAction = inProgress ? "Resume reading" : finished === books.length ? "Reopen book" : "Start reading";
+  const showDiscover = (id?: string) => {
+    setCatalogMessage("");
+    setFailedDownload(undefined);
+    const dialog = discovery.current!;
+    dialog.showModal();
+    dialog.scrollTop = 0;
+    if (id) dialog.querySelector<HTMLButtonElement>(`#discover-${id}`)?.focus();
+  };
+
   const importCatalogBook = async (catalogBook: CatalogBook) => {
     setCatalogImporting(catalogBook.id);
+    setFailedDownload(undefined);
     setCatalogMessage(`Downloading “${catalogBook.title}”…`);
     try {
-      const response = await fetch(catalogBook.downloadUrl);
-      if (!response.ok) throw new Error(`The provider returned ${response.status}.`);
-      const blob = await response.blob();
-      if (blob.size > 250 * 1024 * 1024) throw new Error("This EPUB exceeds the 250 MB import limit.");
+      const blob = await downloadCatalogEpub(catalogBook.downloadUrl);
+      if (blob.size > 250 * 1024 * 1024) {
+        setCatalogMessage("This EPUB exceeds the 250 MB import limit.");
+        return;
+      }
       const file = new File([blob], catalogBook.fileName, { type: "application/epub+zip" });
-      setCatalogMessage(await onImport([file]));
-    } catch (reason) {
-      setCatalogMessage(reason instanceof Error ? reason.message : "The free book could not be imported.");
+      const result = await onImport([file]);
+      if (result.invalidArchive) throw new Error();
+      setCatalogMessage(result.message);
+    } catch {
+      setFailedDownload(catalogBook);
+      setCatalogMessage(`Couldn’t download a readable copy of “${catalogBook.title}”. Download the EPUB from Standard Ebooks, then use Import EPUB.`);
     } finally {
       setCatalogImporting("");
     }
@@ -698,7 +725,7 @@ function LibraryView({
       <header className="library-header">
         <Brand />
         <div className="library-actions">
-          <button className="secondary-button" type="button" onClick={() => setDiscovering(true)}>
+          <button className="secondary-button" type="button" onClick={() => showDiscover()}>
             <Icon name="compass" /> Discover
           </button>
           {canInstall && (
@@ -746,52 +773,73 @@ function LibraryView({
       </header>
 
       <main className="library-main">
-        <section className="library-intro" aria-labelledby="library-heading">
-          <div>
-            <p className="eyebrow">YOUR PRIVATE READING SPACE</p>
-            <h1 id="library-heading">Your library</h1>
-            <p>Books stay in this browser. Nothing is uploaded.</p>
-          </div>
-          <StorageBadge status={storageStatus} onPersist={onPersist} />
-        </section>
-
-        <div role="status">
-          {noticeBook ? <span className="visually-hidden">{messageText(message)}</span> : notice}
-        </div>
-        {draftReview}
-
-        {books.length > 0 && <section className="reading-overview" aria-label="Reading overview">
-          <div><span>{inProgress}</span><small>In progress</small></div>
-          <div><span>{readingMinutes}</span><small>Minutes this week</small></div>
-          <div><span>{finished}</span><small>Finished</small></div>
-        </section>}
-
-        {books.length === 0 ? (
-          <section
-            className={`drop-zone ${dragging ? "is-dragging" : ""}`}
-            aria-label="Import an EPUB"
+        {featured ? (
+          <section className="reading-banner" aria-label="Featured book">
+            <div className="banner-copy">
+              <p className="eyebrow"><Icon name="open" />{inProgress ? "Currently reading" : finished === books.length ? "Read again" : "Up next"}</p>
+              <h1 title={featured.title}>{featured.title}</h1>
+              <p className="byline">{featured.author}</p>
+              {inProgress > 0 && <div className="banner-progress">
+                <div className="progress-track"><span style={{ width: `${featured.progress * 100}%` }} /></div>
+                <span>{Math.round(featured.progress * 100)}% read</span>
+              </div>}
+              <button className="primary-button" type="button" aria-label={`${readingAction} — ${featured.title}`} onClick={() => onOpen(featured)}>
+                {readingAction} <Icon name="arrow" />
+              </button>
+            </div>
+          </section>
+        ) : (
+          <section className={`reading-banner drop-zone ${dragging ? "is-dragging" : ""}`} aria-label="Import an EPUB"
             onDragEnter={(event) => { event.preventDefault(); setDragging(true); }}
             onDragOver={(event) => event.preventDefault()}
             onDragLeave={(event) => { if (event.currentTarget === event.target) setDragging(false); }}
             onDrop={(event) => {
               event.preventDefault();
               setDragging(false);
-              onImport(event.dataTransfer.files);
-            }}
-          >
-            <span className="drop-icon"><Icon name="book" /></span>
-            <h2>Bring your own books</h2>
-            <p>Drop DRM-free EPUB 2 or EPUB 3 files here.</p>
-            <button className="secondary-button" type="button" onClick={() => inputRef.current?.click()}>
-              Choose files
-            </button>
-            <button className="text-button" type="button" onClick={() => setDiscovering(true)}>Or discover a free classic</button>
+              if (!managingLibrary && !importing) void onImport(event.dataTransfer.files);
+            }}>
+            <div className="banner-copy">
+              <p className="eyebrow"><Icon name="open" />Your private library</p>
+              <h1>Bring your own books</h1>
+              <p className="byline">Drop a DRM-free EPUB here to start reading.<br />Your books stay in this browser.</p>
+              <button className="primary-button" type="button" onClick={() => inputRef.current?.click()} disabled={importing || managingLibrary}>
+                <Icon name="upload" /> Choose files
+              </button>
+            </div>
+          </section>
+        )}
+        <div role="status">
+          {noticeBook ? <span className="visually-hidden">{messageText(message)}</span> : notice}
+        </div>
+        {draftReview}
+
+        {!books.length ? (
+          <section aria-label="Starter shelf">
+            <div className="shelf-heading">
+              <h2>Discover a classic</h2>
+              <button className="text-button" type="button" onClick={() => showDiscover()}>Browse all <Icon name="arrow" /></button>
+            </div>
+            <div className="classic-shelf">
+              {FREE_BOOKS.map((item, index) => (
+                <button type="button" key={item.id} onClick={() => showDiscover(item.id)} aria-label={`Discover ${item.title}`}>
+                  <ClassicArt index={index} />
+                  <strong title={item.title}>{item.title}</strong><span>{item.author}</span>
+                </button>
+              ))}
+            </div>
           </section>
         ) : (
           <section aria-label="Imported books">
-            <div className="section-heading">
-              <h2>{LIBRARY_HEADINGS[libraryFilter]}</h2>
-              <span>{visibleBooks.length} {visibleBooks.length === 1 ? "book" : "books"}</span>
+            <div className="shelf-heading">
+              <div className="section-heading">
+                <h2>{LIBRARY_HEADINGS[libraryFilter]}</h2>
+                <span>{visibleBooks.length} {visibleBooks.length === 1 ? "book" : "books"}</span>
+              </div>
+              <section className="reading-overview" aria-label="Reading overview">
+                <div><Icon name="open" /><span>{inProgress}</span><small>In progress</small></div>
+                <div><Icon name="clock" /><span>{readingMinutes}</span><small>Minutes this week</small></div>
+                <div><Icon name="check" /><span>{finished}</span><small>Finished</small></div>
+              </section>
             </div>
             <div className="library-controls">
               <label className="library-search"><Icon name="search" /><span className="visually-hidden">Search your library</span><input value={libraryQuery} onChange={(event) => setLibraryQuery(event.target.value)} placeholder="Search title or author" /></label>
@@ -806,25 +854,76 @@ function LibraryView({
                   backupNotice={noticeBook === book && notice}
                   onToggleFinish={onToggleFinish} onDelete={() => onDelete(book)} />
               ))}
-              <button className="add-book-card" type="button" onClick={() => inputRef.current?.click()}>
+              <button className="add-book-card" disabled={importing || managingLibrary} type="button" onClick={() => inputRef.current?.click()}>
                 <Icon name="plus" />
                 <span>Add another book</span>
               </button>
             </div>}
           </section>
         )}
+        <footer className="library-footer">
+          <StorageBadge status={storageStatus} onPersist={onPersist} />
+          <span>Books stay in this browser. Nothing is uploaded.</span>
+        </footer>
       </main>
-      {discovering && <div className="modal-backdrop discovery-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !catalogImporting) setDiscovering(false); }}>
-        <section className="discovery-dialog" role="dialog" aria-modal="true" aria-labelledby="discovery-title">
-          <div className="discovery-heading"><div><p className="eyebrow">PUBLIC-DOMAIN STARTER SHELF</p><h2 id="discovery-title">Discover a classic</h2><p>Import a carefully produced EPUB directly into this browser.</p></div><button autoFocus className="icon-button" type="button" disabled={!!catalogImporting} onClick={() => setDiscovering(false)} aria-label="Close discovery"><Icon name="close" /></button></div>
-          {catalogMessage && <p className="status-message" role="status">{catalogMessage}</p>}
-          <div className="discovery-grid">{FREE_BOOKS.map((catalogBook, index) => <article key={catalogBook.id} className={`discovery-card discovery-tone-${index + 1}`}>
-            <div className="discovery-cover"><span>{catalogBook.title}</span></div>
-            <div><small>{catalogBook.category}</small><h3>{catalogBook.title}</h3><p className="discovery-author">{catalogBook.author}</p><p>{catalogBook.description}</p><div className="discovery-actions"><button className="primary-button" type="button" disabled={!!catalogImporting} onClick={() => void importCatalogBook(catalogBook)}>{catalogImporting === catalogBook.id ? "Importing…" : "Import free EPUB"}</button><a href={catalogBook.pageUrl} target="_blank" rel="noreferrer">Details</a></div></div>
-          </article>)}</div>
-          <p className="catalog-credit">Books are provided by <a href="https://standardebooks.org/" target="_blank" rel="noreferrer">Standard Ebooks</a>, which publishes free, carefully formatted public-domain editions. Copyright status can differ by country; check your local law before downloading.</p>
-        </section>
-      </div>}
+      <dialog className="discovery-dialog" ref={discovery} aria-labelledby="discovery-title"
+        onCancel={event => { if (catalogImporting) event.preventDefault(); }}
+        onClick={event => {
+          if (event.target === event.currentTarget && !catalogImporting) discovery.current?.close();
+        }}>
+        <div className="discovery-content">
+          <div className="discovery-heading">
+            <div>
+              <p className="eyebrow"><Icon name="compass" />Public domain</p>
+              <h2 id="discovery-title">Discover a classic</h2>
+            </div>
+            <button className="icon-button" type="button" disabled={!!catalogImporting} onClick={() => discovery.current?.close()} aria-label="Close discovery"><Icon name="close" /></button>
+          </div>
+          <div className="discovery-grid">
+            {FREE_BOOKS.map((item, index) => (
+              <article key={item.id} className="discovery-card">
+                <ClassicArt index={index} />
+                <div className="discovery-copy">
+                  <small>{item.category}</small>
+                  <h3>{item.title}</h3>
+                  <p className="discovery-author">{item.author}</p>
+                  <p>{item.description}</p>
+                  <div className="discovery-actions">
+                    <button className="primary-button" id={`discover-${item.id}`} type="button" aria-label={`Import free EPUB — ${item.title}`}
+                      disabled={!!catalogImporting || importing || managingLibrary} onClick={() => void importCatalogBook(item)}>
+                      {catalogImporting === item.id ? "Importing…" : "Import free EPUB"}
+                    </button>
+                    <a href={item.pageUrl} aria-label={`Details for ${item.title}`} target="_blank" rel="noreferrer">Details</a>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+          <p className="catalog-credit">Free editions from <a href="https://standardebooks.org/" target="_blank" rel="noreferrer">Standard Ebooks</a>. Check the copyright status in your country before downloading.</p>
+          <div aria-live="polite" className="catalog-result">
+            {catalogMessage && <p className={failedDownload ? "catalog-warning" : "status-message"}>
+              {catalogMessage} {failedDownload && <a href={failedDownload.pageUrl} target="_blank" rel="noreferrer">Get {failedDownload.title} ↗</a>}
+            </p>}
+          </div>
+        </div>
+      </dialog>
+    </div>
+  );
+}
+
+function ClassicArt({ index }: { index: number }) {
+  return <span aria-hidden="true" className="classic-art" style={{ backgroundPosition: `${index * 25}% center` }} />;
+}
+
+function ShelfCover({ book }: { book: BookRecord }) {
+  const coverUrl = useCoverUrl(book);
+  const [failedUrl, setFailedUrl] = useState<string>();
+  if (coverUrl && coverUrl !== failedUrl) return <img src={coverUrl} alt="" onError={() => setFailedUrl(coverUrl)} />;
+  const classic = FREE_BOOKS.findIndex(item => item.title === book.title && item.author === book.author);
+  if (classic !== -1) return <ClassicArt index={classic} />;
+  return (
+    <div aria-hidden="true" className={`generated-cover cloth-${book.title.length % 4}`}>
+      <Icon name="ornament" /><span>{book.title}</span><small>{book.author}</small>
     </div>
   );
 }
@@ -838,7 +937,6 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
   onToggleFinish: (book: BookRecord) => Promise<void>;
   onDelete: () => void;
 }) {
-  const coverUrl = useCoverUrl(book);
   const sourceUrl = useSourceUrl(book);
   const statusId = useId();
   const backupId = useId();
@@ -851,11 +949,11 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
     <article className="book-card">
       <button className="book-open" type="button" onClick={onOpen} aria-label={`Open ${book.title}`} aria-describedby={statusId}>
         <div className="book-cover">
-          {coverUrl ? <img src={coverUrl} alt="" /> : <div className="generated-cover"><span>{book.title}</span></div>}
+          <ShelfCover book={book} />
         </div>
         <div className="book-copy">
-          <strong>{book.title}</strong>
-          <span>{book.author}</span>
+          <strong title={book.title}>{book.title}</strong>
+          <span title={book.author}>{book.author}</span>
           <div className="progress-track" aria-hidden="true">
             <span style={{ width: `${percent}%` }} />
           </div>
@@ -864,20 +962,20 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
       </button>
       <div className="book-buttons">
         {(!finished || book.manuallyFinished) && (
-          <button className="secondary-button book-finish" type="button" aria-label={`${action} — ${book.title}`}
+          <button className="secondary-button book-finish" type="button" title={action} aria-label={`${action} — ${book.title}`}
             aria-disabled={saving} onClick={async () => {
               if (saving) return;
               setSaving(true);
               await onToggleFinish(book);
               setSaving(false);
             }}>
-            {action}
+            <Icon name={book.manuallyFinished ? "return" : "check"} /><span>{action}</span>
           </button>
         )}
-        <button className="secondary-button" type="button" aria-label={`Back up book — ${book.title}`}
+        <button className="secondary-button" type="button" title="Back up book" aria-label={`Back up book — ${book.title}`}
           aria-describedby={backupNotice ? backupId : undefined}
           aria-disabled={backupDisabled} onClick={() => { if (!backupDisabled) onBackup(); }}>
-          Back up book
+          <Icon name="backup" /><span className="visually-hidden">Back up book</span>
         </button>
       </div>
       {backupNotice && <div id={backupId}>{backupNotice}</div>}
@@ -1176,6 +1274,9 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
             const document = frame.contentDocument;
             if (!document || wiredDocuments.has(document)) return;
             wiredDocuments.add(document);
+            if (framePublicationPath(document.baseURI, bookBase) === book.manifest.readingOrder[0]?.href) {
+              repairMissingCover(document, book);
+            }
             // Readium handles native scrolling, touch swipes and links inside the
             // frame without going through our page or chapter controls.
             document.addEventListener("wheel", () => markNavigation("frame"), { passive: true });
@@ -1806,7 +1907,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
         {panel && (
           <aside className="reader-panel" aria-label={panelLabel(panel)}>
             <div className="panel-heading"><h2>{panelLabel(panel)}</h2><button className="icon-button" type="button" onClick={() => setPanel(null)} aria-label="Close panel"><Icon name="close" /></button></div>
-            {panel === "toc" && <TocPanel items={book.manifest.toc} readingOrder={book.manifest.readingOrder} onNavigate={goToHref} />}
+            {panel === "toc" && <TocPanel current={currentLocator?.href} items={book.manifest.toc} readingOrder={book.manifest.readingOrder} onNavigate={goToHref} />}
             {panel === "notes" && <NotesPanel annotations={annotations} stale={stale} notice={[deleteError, notice].filter(Boolean).join(" ")} onNavigate={(annotation) => {
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
@@ -1904,18 +2005,18 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   );
 }
 
-function TocPanel({ items, readingOrder, onNavigate }: { items: ManifestLinkJson[]; readingOrder: ManifestLinkJson[]; onNavigate: (href: string, title?: string) => void }) {
+function TocPanel({ items, readingOrder, current, onNavigate }: { current?: string; items: ManifestLinkJson[]; readingOrder: ManifestLinkJson[]; onNavigate: (href: string, title?: string) => void }) {
   const available = items.length ? items : readingOrder.map((item, index) => ({ ...item, title: item.title || `Chapter ${index + 1}` }));
-  return <nav className="toc-list" aria-label="Book contents"><TocItems items={available} onNavigate={onNavigate} /></nav>;
+  return <nav className="toc-list" aria-label="Book contents"><TocItems current={current} items={available} onNavigate={onNavigate} /></nav>;
 }
 
-function TocItems({ items, onNavigate }: { items: ManifestLinkJson[]; onNavigate: (href: string, title?: string) => void }) {
+function TocItems({ items, current, onNavigate }: { current?: string; items: ManifestLinkJson[]; onNavigate: (href: string, title?: string) => void }) {
   return (
     <ol>
       {items.map((item, index) => (
         <li key={`${item.href}-${index}`}>
-          <button type="button" onClick={() => onNavigate(item.href, item.title)}>{item.title || `Section ${index + 1}`}</button>
-          {item.children?.length ? <TocItems items={item.children} onNavigate={onNavigate} /> : null}
+          <button type="button" aria-current={item.href === current ? "location" : undefined} onClick={() => onNavigate(item.href, item.title)}>{item.title || `Section ${index + 1}`}</button>
+          {item.children?.length ? <TocItems current={current} items={item.children} onNavigate={onNavigate} /> : null}
         </li>
       ))}
     </ol>
@@ -2411,7 +2512,7 @@ function ToolButton({ icon, label, active, onClick }: { icon: string; label: str
 }
 
 function Brand() {
-  return <div className="brand"><span className="brand-mark"><Icon name="book" /></span><span><strong>Better ePub</strong><small>Read on your terms</small></span></div>;
+  return <div className="brand"><span className="brand-mark"><Icon name="sunbook" /></span><strong>Better ePub</strong></div>;
 }
 
 function LoadingScreen({ label, compact = false }: { label: string; compact?: boolean }) {
@@ -2420,6 +2521,13 @@ function LoadingScreen({ label, compact = false }: { label: string; compact?: bo
 
 function Icon({ name }: { name: string }) {
   const paths: Record<string, React.ReactNode> = {
+    sunbook: <><path d="M2 9q5-.4 10 3 5-3.4 10-3v10q-5-.4-10 2-5-2.4-10-2zM12 12v9M12 2v3M5 4l2 2M19 4l-2 2" /></>,
+    open: <path d="M2 5q5-1 10 2 5-3 10-2v14q-5-1-10 2-5-3-10-2zM12 7v14" />,
+    clock: <><circle cx="12" cy="12" r="9" /><path d="M12 6v6l4 2" /></>,
+    check: <><circle cx="12" cy="12" r="9" /><path d="m8 12 3 3 5-6" /></>,
+    backup: <path d="M3 5h18v4H3zM5 9v11h14V9M10 13h4" />,
+    arrow: <path d="M3 12h17m-6-6 6 6-6 6" />,
+    ornament: <><circle cx="12" cy="12" r="8" /><path d="m12 1 2 9 9 2-9 2-2 9-2-9-9-2 9-2z" /></>,
     plus: <><path d="M12 5v14M5 12h14" /></>,
     book: <><path d="M5 4h9a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3V4Z" /><path d="M8 7h9a3 3 0 0 1 3 3v10h-3" /></>,
     trash: <><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5" /></>,
@@ -2454,14 +2562,19 @@ function Icon({ name }: { name: string }) {
 function useCoverUrl(book: BookRecord) {
   const [url, setUrl] = useState<string>();
   useEffect(() => {
+    setUrl(undefined);
     if (!book.coverPath) return;
+    let disposed = false;
     let objectUrl: string | undefined;
     void db.resources.get([book.id, book.coverPath]).then((resource) => {
-      if (!resource) return;
+      if (disposed || !resource) return;
       objectUrl = URL.createObjectURL(resource.blob);
       setUrl(objectUrl);
-    });
-    return () => { if (objectUrl) URL.revokeObjectURL(objectUrl); };
+    }).catch(() => { /* Leave the generated cover visible. */ });
+    return () => {
+      disposed = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
   }, [book.id, book.coverPath]);
   return url;
 }

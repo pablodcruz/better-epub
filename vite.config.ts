@@ -16,8 +16,8 @@ export default defineConfig(({ mode }) => ({
         name: "Better ePub",
         short_name: "Better ePub",
         description: "A private, local-first EPUB reader.",
-        theme_color: "#f4f0e8",
-        background_color: "#f4f0e8",
+        theme_color: "#f8f7f2",
+        background_color: "#f8f7f2",
         display: "standalone",
         start_url: "./",
         scope: "./",
@@ -41,7 +41,7 @@ export default defineConfig(({ mode }) => ({
         }
       },
       injectManifest: {
-        globPatterns: ["**/*.{js,css,html,svg,woff2}"]
+        globPatterns: ["**/*.{js,css,html,svg,woff2,webp}"]
       },
       devOptions: {
         enabled: true,
