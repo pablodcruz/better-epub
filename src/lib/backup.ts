@@ -3,7 +3,7 @@ import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
 import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, sameSource, TYPEFACES, withScreenReaderLayout } from "./db";
-import { importEpub } from "./epub";
+import { bookTitleOrFallback, importEpub } from "./epub";
 import { decodeUtf8 } from "./import-text";
 import { legacyPageProgress } from "./navigation";
 import type { AnnotationRecord, BookRecord, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
@@ -79,6 +79,8 @@ export async function createLibraryBackup(selected?: BookRecord) {
     const entries: { state: BackupBookState; blob: Blob }[] = [];
 
     for (const { importRevision: _import, restoreRevision, lastTurnAt: _turn, ...book } of books) {
+      // Fix pre-existing blank titles only in the portable copy.
+      book.title = bookTitleOrFallback(book.title);
       const [source, annotations, storedPreferences, sessions] = await Promise.all([
         db.resources.get([book.id, "__source__.epub"]),
         db.annotations.where("bookId").equals(book.id).toArray(),
@@ -182,7 +184,7 @@ function copyProgress({ book, reviewedProgress }: Pick<BackupBookState, "book" |
 function describeCopy(state: Pick<BackupBookState, "book" | "reviewedProgress" | "annotations" | "sessions">) {
   const { book, annotations, sessions = [] } = state;
   return {
-    title: book.title,
+    title: bookTitleOrFallback(book.title),
     progress: copyProgress(state),
     ...(book.manuallyFinished && { manuallyFinished: true }),
     annotations: annotations.length,
@@ -569,7 +571,10 @@ function parseManifest(source: string): BackupManifest {
     const id = state.book.id;
     if (bookIds.has(id)) throw new Error("The backup contains a duplicate book.");
     bookIds.add(id);
-    if (typeof state.book.title !== "string" || !state.book.title.trim()) throw new Error("A backup book has no title.");
+    if (typeof state.book.title !== "string") throw new Error("A backup book has no title.");
+    // Older imports could save an empty filename stem. Review and confirmation
+    // must agree on the fallback, including the title check against the EPUB.
+    state.book.title = bookTitleOrFallback(state.book.title);
     if (state.book.manuallyFinished !== undefined && typeof state.book.manuallyFinished !== "boolean") {
       throw new Error(`The finish status for “${state.book.title}” is invalid. Nothing was restored.`);
     }

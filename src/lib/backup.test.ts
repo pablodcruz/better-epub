@@ -34,6 +34,53 @@ describe("library backup", () => {
     await db.open();
   });
 
+  it.each([
+    [".epub", "Untitled book"],
+    ["   .EPUB", "Untitled book"],
+    ["  My book  .epub", "  My book  "],
+  ])("uses a readable title for %j without trimming a usable filename", async (name, title) => {
+    const { book } = await importEpub(new File([makeEpub("no-title", "   ")], name));
+    expect(book.title).toBe(title);
+    expect(book.manifest.metadata.title).toBe(title);
+  });
+
+  it("exports a legacy untitled book alone or with a healthy book without changing the shelf", async () => {
+    const books = [];
+    for (const file of [makeEpub(), new File([makeEpub("untitled", "")], ".epub")]) {
+      const { book, resources } = await importEpub(file);
+      if (file.name === ".epub") {
+        book.title = book.manifest.metadata.title = "";
+        book.progress = 0.41;
+        book.manuallyFinished = true;
+      }
+      const bytes = await file.arrayBuffer();
+      resources.find(row => row.path === "__source__.epub")!.blob = new NodeBlob([bytes]) as unknown as Blob;
+      await saveImportedBook(book, resources);
+      books.push({ book, bytes });
+    }
+    const [healthy, untitled] = books;
+    const single = await createLibraryBackup(untitled.book);
+    const library = await createLibraryBackup();
+    expect(await db.books.get(untitled.book.id)).toEqual(untitled.book);
+    for (const backup of [single, library]) {
+      const files = unzipSync(new Uint8Array(backup.bytes));
+      const source = `books/${untitled.book.id}.epub`;
+      expect(files[source]).toEqual(new Uint8Array(untitled.bytes));
+      const states = JSON.parse(strFromU8(files["backup.json"])).books;
+      expect(states).toContainEqual(expect.objectContaining({
+        book: expect.objectContaining({ id: untitled.book.id, title: "Untitled book" }),
+      }));
+      await db.delete();
+      await db.open();
+      const review = await reviewLibraryBackup(new File([backup.bytes], backup.name));
+      expect(await review.confirm()).toBe(backup === single ? 1 : 2);
+      expect(await db.books.get(untitled.book.id)).toMatchObject({
+        title: "Untitled book", progress: 0.41, manuallyFinished: true,
+      });
+    }
+    expect(await db.books.get(healthy.book.id)).toMatchObject({ title: "Backup Book" });
+  });
+
   it("round-trips source books, reading state, notes, and preferences", async () => {
     const sourceFile = makeEpub();
     const sourceBytes = await sourceFile.arrayBuffer();
@@ -1052,6 +1099,27 @@ describe("library backup", () => {
       expect(await db.books.get("second")).toEqual(change === "addition" ? second : undefined);
     },
   );
+
+  it("reviews and restores an old archive containing a blank title", async () => {
+    const { archive, states } = await pair(false, makeEpub("second-book", ""));
+    states[1].book.title = "  ";
+    const review = await reviewLibraryBackup(archive());
+    expect(review.books[1].incoming.title).toBe("Untitled book");
+    expect(await review.confirm()).toBe(2);
+    expect(await db.books.get("second")).toMatchObject({ title: "Untitled book", progress: 0.11 });
+  });
+
+  it("rejects missing and non-string titles and rolls back a blank title with conflicting EPUB metadata", async () => {
+    const { archive, states, expectLocalIntact } = await pair();
+    for (const title of [undefined, null, 7]) {
+      const invalid = { ...states[1], book: { ...states[1].book, title } };
+      await expect(reviewLibraryBackup(archive(false, [states[0], invalid]))).rejects.toThrow(/no title/);
+    }
+    states[1].book.title = "";
+    const review = await reviewLibraryBackup(archive());
+    await expect(review.confirm()).rejects.toThrow(/title does not match/);
+    await expectLocalIntact();
+  });
 
   it("rolls back if an EPUB does not match the title that was reviewed", async () => {
     const { archive, states, expectLocalIntact } = await pair();

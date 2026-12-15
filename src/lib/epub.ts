@@ -21,6 +21,11 @@ interface PackageItem {
   properties: Set<string>;
 }
 
+// Filename-derived titles are compared verbatim when restoring a backup.
+export function bookTitleOrFallback(title: string) {
+  return title.trim() ? title : "Untitled book";
+}
+
 export async function importEpub(file: File): Promise<ImportedBook> {
   if (!isEpubCandidate(file)) {
     throw new Error("Choose a DRM-free EPUB file.");
@@ -83,7 +88,7 @@ export async function importEpub(file: File): Promise<ImportedBook> {
   const packageDocument = readXml(files, packagePath);
 
   const metadataElement = firstByLocalName(packageDocument, "metadata");
-  const title = textOf(metadataElement, "title") || file.name.replace(/\.epub$/i, "");
+  const title = textOf(metadataElement, "title") || bookTitleOrFallback(file.name.replace(/\.epub$/i, ""));
   const author = textOf(metadataElement, "creator") || "Unknown author";
   const embeddedIdentifier = textOf(metadataElement, "identifier");
   // Notebooks travel with the publication even when the file is renamed.
