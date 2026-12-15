@@ -96,6 +96,56 @@ describe("confirmed book removal", () => {
   });
 });
 
+describe("manual finish", () => {
+  beforeEach(async () => {
+    await db.delete();
+    await db.open();
+    await db.books.add(book);
+  });
+
+  it("changes only the mark on the latest copy, including when a reader keeps turning pages", async () => {
+    const locator = Locator.deserialize({ href: "two.xhtml", type: "application/xhtml+xml" })!;
+    await storage.saveReadingPosition(book, locator, 0.5);
+    const before = (await db.books.get(book.id))!;
+    expect(await storage.toggleManualFinish(book)).toBe(true);
+    const marked = (await db.books.get(book.id))!;
+    expect(marked).toEqual({ ...before, manuallyFinished: true });
+
+    const page = Locator.deserialize({ href: "three.xhtml", type: "application/xhtml+xml" })!;
+    await storage.saveReadingPosition(book, page, 0.75);
+    const latest = (await db.books.get(book.id))!;
+    expect(latest).toMatchObject({ manuallyFinished: true, lastLocator: page.serialize(), progress: 0.75 });
+    expect(await storage.toggleManualFinish(marked)).toBe(true);
+    expect(await db.books.get(book.id)).toEqual({ ...before, lastLocator: page.serialize(), progress: 0.75, lastOpenedAt: latest.lastOpenedAt });
+  });
+
+  it("accepts only one simultaneous mark or undo from the same snapshot", async () => {
+    for (const snapshot of [book, { ...book, manuallyFinished: true }]) {
+      const results = await Promise.all([storage.toggleManualFinish(snapshot), storage.toggleManualFinish(snapshot)]);
+      expect(results.sort()).toEqual([false, true]);
+      expect((await db.books.get(book.id))?.manuallyFinished).toBe(snapshot.manuallyFinished ? undefined : true);
+    }
+  });
+
+  it("rejects missing, restored, reimported and newly automatic copies", async () => {
+    await db.books.delete(book.id);
+    expect(await storage.toggleManualFinish(book)).toBe(false);
+    expect(await db.books.count()).toBe(0);
+    const chapter = { href: "one.xhtml", type: "application/xhtml+xml" };
+    const legacy = {
+      ...book, progress: 0, manifest: { ...book.manifest, readingOrder: [chapter] },
+      lastLocator: { ...chapter, locations: { progression: 0.99, position: 1, totalProgression: 0 } },
+    };
+    for (const current of [
+      { ...book, restoreRevision: "restore" }, { ...book, importRevision: "fresh" }, { ...book, progress: 0.98 }, legacy,
+    ]) {
+      await db.books.put(current);
+      expect(await storage.toggleManualFinish(book)).toBe(false);
+      expect(await db.books.get(book.id)).toEqual(current);
+    }
+  });
+});
+
 describe("annotation changes from open readers", () => {
   const original: AnnotationRecord = {
     id: "a", bookId: book.id, type: "note", note: "Original", tags: ["first"], color: "blue",

@@ -3,6 +3,11 @@ import type { BookRecord } from "./types";
 
 export type PageTurn = "forward" | "backward";
 
+export function readingStatus({ progress, manuallyFinished }: Pick<BookRecord, "progress" | "manuallyFinished">) {
+  if (manuallyFinished || progress >= 0.98) return "finished";
+  return progress > 0 ? "reading" : "unread";
+}
+
 export function pageTurnForKey(key: string, rightToLeft: boolean): PageTurn | undefined {
   if (key === "PageDown" || key === " ") return "forward";
   if (key === "PageUp") return "backward";

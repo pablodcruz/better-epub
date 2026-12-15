@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   EpubNavigator,
   EpubPreferences,
@@ -20,6 +20,7 @@ import {
   saveImportedBook,
   subscribeLibraryChanges,
   saveReaderChange,
+  toggleManualFinish,
   updateBook,
 } from "./lib/db";
 import { importEpub } from "./lib/epub";
@@ -33,7 +34,7 @@ import {
 } from "./lib/annotations";
 import { createLibraryBackup, reviewLibraryBackup, type RestoreReview } from "./lib/backup";
 import { extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
-import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, type PageTurn } from "./lib/navigation";
+import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, readingStatus, type PageTurn } from "./lib/navigation";
 import { adjacentResourceLocator, loadSpeechSegments, type SpeechSegment } from "./lib/read-aloud";
 import { findResourceMatches, type BookSearchResult } from "./lib/search";
 import type {
@@ -63,6 +64,7 @@ type InstallPromptEvent = Event & {
 };
 type ReadAloudStatus = "idle" | "loading" | "playing" | "paused";
 type LibraryFilter = "all" | "unread" | "reading" | "finished";
+const LIBRARY_HEADINGS = { all: "All books", unread: "Unread books", reading: "Continue reading", finished: "Finished books" };
 type LibrarySort = "recent" | "title" | "author" | "progress";
 interface CatalogBook {
   id: string;
@@ -285,6 +287,21 @@ export default function App() {
     }
   }, [refresh]);
 
+  const handleToggleFinish = async (book: BookRecord) => {
+    let message: string;
+    try {
+      const saved = await toggleManualFinish(book);
+      if (!saved) message = `“${book.title}” changed or was removed in another tab. Finish status was not updated.`;
+      else if (book.manuallyFinished) message = `Removed the finish mark from “${book.title}”.`;
+      else message = `“${book.title}” marked as finished.`;
+    } catch {
+      setMessage(`Could not save the finish status for “${book.title}”. Try again.`);
+      return;
+    }
+    await refresh().catch(() => { message += " Reload to see the latest library."; });
+    setMessage(message);
+  };
+
   const handleDelete = useCallback(async (book: BookRecord) => {
     if (!window.confirm(`Remove “${book.title}” and its local notes?`)) return;
     const result = await removeBook(book);
@@ -318,6 +335,7 @@ export default function App() {
       storageStatus={storageStatus}
       onImport={handleImport}
       onOpen={openBook}
+      onToggleFinish={handleToggleFinish}
       onDelete={handleDelete}
       canInstall={installPrompt !== null}
       onInstall={async () => {
@@ -338,10 +356,12 @@ export default function App() {
 }
 
 function CopyDetails({ copy }: { copy: RestoreReview["books"][number]["incoming"] }) {
+  const labels = { unread: "Unread", reading: "In progress", finished: "Finished automatically" };
   return (
     <span>
       {Math.round(copy.progress * 100)}% read · {copy.annotations} {copy.annotations === 1 ? "annotation" : "annotations"}
       {" "}({copy.notes} {copy.notes === 1 ? "note" : "notes"}) · {copy.sessions} {copy.sessions === 1 ? "session" : "sessions"}
+      {" · "}{copy.manuallyFinished ? "Marked as finished" : labels[readingStatus(copy)]}
     </span>
   );
 }
@@ -374,7 +394,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
         <strong>{review.books.length - replacements} to add · {replacements} to replace</strong>
         <p id="restore-effects">
           {replacements
-            ? "For matching books, the backup will replace your local progress, reading history, preferences, notes, highlights and bookmarks."
+            ? "For matching books, the backup will replace your local progress, finish status, reading history, preferences, notes, highlights and bookmarks."
             : "New books will include their saved progress, reading history, preferences and annotations."}
           {" "}Other books stay unchanged.
         </p>
@@ -406,6 +426,7 @@ function LibraryView({
   storageStatus,
   onImport,
   onOpen,
+  onToggleFinish,
   onDelete,
   canInstall,
   onInstall,
@@ -424,6 +445,7 @@ function LibraryView({
   storageStatus: StorageStatus;
   onImport: (files: FileList | File[]) => Promise<string>;
   onOpen: (book: BookRecord) => void;
+  onToggleFinish: (book: BookRecord) => Promise<void>;
   onDelete: (book: BookRecord) => void;
   canInstall: boolean;
   onInstall: () => void;
@@ -457,10 +479,7 @@ function LibraryView({
     const needle = libraryQuery.trim().toLocaleLowerCase();
     const filtered = books.filter((book) => {
       if (needle && !`${book.title} ${book.author}`.toLocaleLowerCase().includes(needle)) return false;
-      if (libraryFilter === "unread") return book.progress <= 0;
-      if (libraryFilter === "reading") return book.progress > 0 && book.progress < 0.98;
-      if (libraryFilter === "finished") return book.progress >= 0.98;
-      return true;
+      return libraryFilter === "all" || readingStatus(book) === libraryFilter;
     });
     return [...filtered].sort((left, right) => {
       if (librarySort === "title") return left.title.localeCompare(right.title);
@@ -475,8 +494,8 @@ function LibraryView({
     const duration = session.activeMs ?? (session.endedAt - session.startedAt);
     return total + Math.min(6 * 60 * 60 * 1_000, Math.max(0, duration));
   }, 0) / 60_000);
-  const inProgress = books.filter((book) => book.progress > 0 && book.progress < 0.98).length;
-  const finished = books.filter((book) => book.progress >= 0.98).length;
+  const inProgress = books.filter((book) => readingStatus(book) === "reading").length;
+  const finished = books.filter((book) => readingStatus(book) === "finished").length;
 
   const importCatalogBook = async (catalogBook: CatalogBook) => {
     setCatalogImporting(catalogBook.id);
@@ -593,8 +612,8 @@ function LibraryView({
         ) : (
           <section aria-label="Imported books">
             <div className="section-heading">
-              <h2>Continue reading</h2>
-              <span>{books.length} {books.length === 1 ? "book" : "books"}</span>
+              <h2>{LIBRARY_HEADINGS[libraryFilter]}</h2>
+              <span>{visibleBooks.length} {visibleBooks.length === 1 ? "book" : "books"}</span>
             </div>
             <div className="library-controls">
               <label className="library-search"><Icon name="search" /><span className="visually-hidden">Search your library</span><input value={libraryQuery} onChange={(event) => setLibraryQuery(event.target.value)} placeholder="Search title or author" /></label>
@@ -604,7 +623,8 @@ function LibraryView({
             {visibleBooks.length === 0 ? <div className="empty-library-filter"><h3>No books found</h3><p>Try a different search or reading status.</p><button className="secondary-button" type="button" onClick={() => { setLibraryQuery(""); setLibraryFilter("all"); }}>Clear filters</button></div> :
             <div className="book-grid">
               {visibleBooks.map((book) => (
-                <BookCard key={bookCopyKey(book)} book={book} onOpen={() => onOpen(book)} onDelete={() => onDelete(book)} />
+                <BookCard key={bookCopyKey(book)} book={book} onOpen={() => onOpen(book)}
+                  onToggleFinish={onToggleFinish} onDelete={() => onDelete(book)} />
               ))}
               <button className="add-book-card" type="button" onClick={() => inputRef.current?.click()}>
                 <Icon name="plus" />
@@ -629,24 +649,46 @@ function LibraryView({
   );
 }
 
-function BookCard({ book, onOpen, onDelete }: { book: BookRecord; onOpen: () => void; onDelete: () => void }) {
+function BookCard({ book, onOpen, onToggleFinish, onDelete }: {
+  book: BookRecord;
+  onOpen: () => void;
+  onToggleFinish: (book: BookRecord) => Promise<void>;
+  onDelete: () => void;
+}) {
   const coverUrl = useCoverUrl(book);
   const sourceUrl = useSourceUrl(book);
+  const statusId = useId();
+  const [saving, setSaving] = useState(false);
+  const finished = readingStatus(book) === "finished";
+  const action = book.manuallyFinished ? "Undo finish" : "Mark as finished";
+  const percent = Math.round(book.progress * 100);
+  const position = book.manuallyFinished ? `Saved at ${percent}%` : book.progress ? `${percent}% complete` : "Ready to read";
   return (
     <article className="book-card">
-      <button className="book-open" type="button" onClick={onOpen} aria-label={`Open ${book.title}`}>
+      <button className="book-open" type="button" onClick={onOpen} aria-label={`Open ${book.title}`} aria-describedby={statusId}>
         <div className="book-cover">
           {coverUrl ? <img src={coverUrl} alt="" /> : <div className="generated-cover"><span>{book.title}</span></div>}
         </div>
         <div className="book-copy">
           <strong>{book.title}</strong>
           <span>{book.author}</span>
-          <div className="progress-track" aria-label={`${Math.round(book.progress * 100)}% complete`}>
-            <span style={{ width: `${Math.round(book.progress * 100)}%` }} />
+          <div className="progress-track" aria-hidden="true">
+            <span style={{ width: `${percent}%` }} />
           </div>
-          <small>{book.progress ? `${Math.round(book.progress * 100)}% complete` : "Ready to read"} · {relativeTime(book.lastOpenedAt)}</small>
+          <small id={statusId}>{finished && "Finished · "}{position} · {relativeTime(book.lastOpenedAt)}</small>
         </div>
       </button>
+      {(!finished || book.manuallyFinished) && (
+        <button className="secondary-button book-finish" type="button" aria-label={`${action} — ${book.title}`}
+          aria-disabled={saving} onClick={async () => {
+            if (saving) return;
+            setSaving(true);
+            await onToggleFinish(book);
+            setSaving(false);
+          }}>
+          {action}
+        </button>
+      )}
       <div className="card-actions">
         {sourceUrl && (
           <a className="icon-button" href={sourceUrl} download={`${safeFileName(book.title)}.epub`} aria-label={`Download original ${book.title}`}>

@@ -164,6 +164,7 @@ function describeCopy(book: BookRecord, annotations: AnnotationRecord[], session
   return {
     title: book.title,
     progress: copyProgress(book),
+    ...(book.manuallyFinished && { manuallyFinished: true }),
     annotations: annotations.length,
     notes: annotations.filter(row => row.type === "note" || row.note).length,
     sessions: sessions.length,
@@ -271,6 +272,7 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
     importedAt: finiteNumber(state.book.importedAt, imported.book.importedAt),
     lastOpenedAt: finiteNumber(state.book.lastOpenedAt, imported.book.lastOpenedAt),
     progress: copyProgress(state.book, imported.book),
+    ...(state.book.manuallyFinished && { manuallyFinished: true }),
     lastLocator,
   };
   if (imported.generatedIdentifier) {
@@ -344,6 +346,9 @@ function parseManifest(source: string): BackupManifest {
     if (bookIds.has(id)) throw new Error("The backup contains a duplicate book.");
     bookIds.add(id);
     if (typeof state.book.title !== "string" || !state.book.title.trim()) throw new Error("A backup book has no title.");
+    if (state.book.manuallyFinished !== undefined && typeof state.book.manuallyFinished !== "boolean") {
+      throw new Error(`The finish status for “${state.book.title}” is invalid. Nothing was restored.`);
+    }
     // Only the local database can identify an imported or restored copy.
     delete state.book.importRevision;
     delete state.book.restoreRevision;

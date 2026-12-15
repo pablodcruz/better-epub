@@ -1,5 +1,6 @@
 import Dexie, { type EntityTable, type Table } from "dexie";
 import { Locator } from "@readium/shared";
+import { legacyPageProgress, readingStatus } from "./navigation";
 import type {
   AnnotationRecord,
   BookRecord,
@@ -124,6 +125,22 @@ export async function removeBook(book: BookRecord) {
 
 export function updateBook(book: BookRecord, patch: Partial<Pick<BookRecord, "lastOpenedAt" | "lastLocator" | "progress">>) {
   return saveReaderChange(book, "books", current => db.books.put({ ...current, ...patch }));
+}
+
+export function toggleManualFinish(book: BookRecord) {
+  return saveReaderChange(book, "books", async current => {
+    // Apply only the action shown on this card. Another tab may have marked
+    // the same copy or reached the automatic threshold since it was rendered.
+    if (current.manuallyFinished !== book.manuallyFinished) return false;
+    if (book.manuallyFinished) {
+      delete current.manuallyFinished;
+    } else {
+      if (readingStatus({ progress: legacyPageProgress(current) ?? current.progress }) === "finished") return false;
+      current.manuallyFinished = true;
+    }
+    await db.books.put(current);
+    return true;
+  });
 }
 
 type ReaderStore = "books" | "sessions" | "annotations" | "preferences";

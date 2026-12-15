@@ -45,6 +45,8 @@ export interface BookRecord {
   importedAt: number;
   lastOpenedAt: number;
   progress: number;
+  // A shelf override only. The saved reading position remains independent.
+  manuallyFinished?: boolean;
   size: number;
   coverPath?: string;
   manifest: StoredManifest;

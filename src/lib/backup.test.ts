@@ -46,6 +46,7 @@ describe("library backup", () => {
     });
     const lastLocator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml", locations: { progression: 0.42 } };
     await updateBook(imported.book, { progress: 0.42, lastLocator });
+    expect(await storage.toggleManualFinish(imported.book)).toBe(true);
     await db.annotations.put({
       id: "note-1", sourceId: "from-notebook",
       bookId: imported.book.id,
@@ -70,7 +71,7 @@ describe("library backup", () => {
 
     const restored = await restoreLibraryBackup(new File([backup.bytes], backup.name, { type: backup.blob.type }));
     expect(restored).toBe(1);
-    expect(await db.books.get(imported.book.id)).toMatchObject({ title: "Backup Book", progress: 0.42, lastLocator });
+    expect(await db.books.get(imported.book.id)).toMatchObject({ title: "Backup Book", progress: 0.42, lastLocator, manuallyFinished: true });
     const note = (await db.annotations.get("note-1"))!;
     expect(note).toMatchObject({ note: "Important", bookId: imported.book.id, sourceId: "from-notebook" });
     const current = (await db.books.get(imported.book.id))!;
@@ -366,6 +367,8 @@ describe("library backup", () => {
       [{ sessions: [validSession, { ...badSession, endedAt: 9 }] }, invalidTime],
       [{ annotations: undefined }, /annotation list.*Second Book/i],
       [{ sessions: null }, /reading session list.*Second Book/i],
+      [{ book: { ...states[1].book, manuallyFinished: "true" } }, /finish status.*Second Book/i],
+      [{ book: { ...states[1].book, manuallyFinished: null } }, /finish status.*Second Book/i],
     ] as const) {
       const file = archive(false, [states[0], { ...states[1], ...entries }]);
       const result = read(file);
@@ -395,6 +398,25 @@ describe("library backup", () => {
     await review.confirm();
     const rows = await db.sessions.bulkGet(sessions.map(row => row.id));
     expect(rows.map(row => row?.activeMs)).toEqual([undefined, 0, 0, 0, 60_000]);
+  });
+
+  it("reviews each finish mark, detects a concurrent change and clears the mark with a legacy restore", async () => {
+    const { archive, states, note } = await pair();
+    const [first] = states;
+    const marked = { ...first, book: { ...first.book, manuallyFinished: true } };
+    const review = await reviewLibraryBackup(archive(false, [marked]));
+    expect(review.books[0].local?.manuallyFinished).toBeUndefined();
+    expect(review.books[0].incoming).toMatchObject({ manuallyFinished: true, progress: 0.11 });
+    expect(await storage.toggleManualFinish(first.book)).toBe(true);
+    await expect(review.confirm()).rejects.toThrow(/library changed/i);
+    expect(await db.annotations.get(note.id)).toEqual(note);
+    expect(await db.sessions.get("local-session")).toMatchObject({ endProgress: 0.73 });
+
+    const legacy = await reviewLibraryBackup(archive(false, [first]));
+    expect(legacy.books[0].local).toMatchObject({ manuallyFinished: true, progress: 0.73 });
+    expect(legacy.books[0].incoming.manuallyFinished).toBeUndefined();
+    expect(await legacy.confirm()).toBe(1);
+    expect((await db.books.get("first"))?.manuallyFinished).toBeUndefined();
   });
 
   it("reviews both copies and restores within-chapter progress without changing the saved session", async () => {

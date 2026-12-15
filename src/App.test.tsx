@@ -227,6 +227,7 @@ it("uses legacy page positions for the whole shelf without rewriting the library
 
   expect(button("Open First")).toHaveTextContent("3% complete");
   expect(button("Open Done")).toHaveTextContent("99% complete");
+  expect(button("Mark as finished — Done")).toBeNull();
   expect(button("Open Other")).toHaveTextContent("1% complete");
   expect(document.querySelector(".reading-overview")).toHaveTextContent(/2In progress.*1Finished/);
   const sort = document.querySelector<HTMLSelectElement>(".library-sort select")!;
@@ -243,6 +244,71 @@ it("uses legacy page positions for the whole shelf without rewriting the library
   }
   expect(await storage.db.books.bulkGet(entries.map(entry => entry.id))).toEqual(entries);
   expect(await storage.db.sessions.count()).toBe(0);
+});
+
+it("marks zero and half progress books, keeps their positions on reopen and undoes from Finished", async () => {
+  await storage.db.books.put({ ...other, progress: 0 });
+  await act(refresh);
+  const filter = async (name: string) => {
+    const filters = Array.from(document.querySelectorAll<HTMLButtonElement>(".library-filter button"));
+    await act(async () => filters.find(el => el.textContent === name)!.click());
+  };
+  for (const [title, percent] of [["First", 50], ["Other", 0]] as const) {
+    const mark = button(`Mark as finished — ${title}`)!;
+    expect(mark).toHaveTextContent("Mark as finished");
+    await act(async () => mark.click());
+    await vi.waitFor(() => expect(button(`Undo finish — ${title}`)).toBeVisible());
+    expect(button(`Open ${title}`)).toHaveAccessibleDescription(new RegExp(`Finished · Saved at ${percent}%`));
+  }
+  expect(document.querySelector(".reading-overview")).toHaveTextContent(/0In progress.*2Finished/);
+  for (const name of ["unread", "reading"]) {
+    await filter(name);
+    expect(shelf()).toHaveTextContent("No books found");
+  }
+  await filter("finished");
+  expect(document.querySelector(".section-heading")).toHaveTextContent("Finished books2 books");
+  expect(button("Open Other")).toBeVisible();
+  await openFirst();
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(button("Undo finish — First")).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toMatchObject({ manuallyFinished: true, progress: 0.5 });
+
+  await filter("finished");
+  for (const title of ["First", "Other"]) {
+    await act(async () => button(`Undo finish — ${title}`)!.click());
+    await vi.waitFor(() => expect(button(`Open ${title}`)).toBeNull());
+  }
+  expect(document.querySelector(".reading-overview")).toHaveTextContent(/1In progress.*0Finished/);
+  await filter("unread");
+  expect(document.querySelector(".section-heading")).toHaveTextContent("Unread books1 book");
+  expect(button("Open Other")).toHaveTextContent("Ready to read");
+  await filter("reading");
+  expect(button("Open First")).toHaveTextContent("50% complete");
+  expect(await storage.db.books.get(other.id)).toEqual({ ...other, progress: 0 });
+});
+
+it("returns to automatic completion when undoing a mark after further reading", async () => {
+  await storage.db.books.put({ ...book, progress: 0.98, manuallyFinished: true });
+  await act(refresh);
+  await act(async () => button("Undo finish — First")!.click());
+  await vi.waitFor(() => expect(button("Undo finish — First")).toBeNull());
+  expect(button("Mark as finished — First")).toBeNull();
+  expect(button("Open First")).toHaveTextContent("Finished · 98% complete");
+  expect(document.querySelector(".reading-overview")).toHaveTextContent(/1In progress.*1Finished/);
+});
+
+it("explains failed finish writes and refreshes a stale card without marking a replacement", async () => {
+  vi.spyOn(storage, "toggleManualFinish").mockRejectedValueOnce(new Error("write failed"));
+  await act(async () => button("Mark as finished — First")!.click());
+  expect(shelf()).toHaveTextContent(/could not save the finish status.*First/i);
+  expect(button("Mark as finished — First")).toBeVisible();
+  expect(await storage.db.books.get(book.id)).toEqual(book);
+
+  await storage.db.books.put(replacement);
+  await act(async () => button("Mark as finished — First")!.click());
+  await vi.waitFor(() => expect(button("Open Replacement")).toBeVisible());
+  expect(shelf()).toHaveTextContent(/changed or was removed.*finish status was not updated/i);
+  expect(await storage.db.books.get(book.id)).toEqual(replacement);
 });
 
 it("refreshes a stale shelf and requires a new confirmation to remove a replacement", async () => {
