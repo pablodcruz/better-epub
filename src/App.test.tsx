@@ -543,6 +543,59 @@ it("keeps the success message with a reload warning if the post-restore read fai
   expect(await storage.db.books.get(book.id)).toEqual(replacement);
 });
 
+it("confirms a restore only when the latest notification has refreshed the shelf", async () => {
+  const confirm = vi.fn(async () => {
+    await storage.db.books.put({ ...replacement, progress: 0.75 });
+    return 1;
+  });
+  let release!: () => void;
+  const history = vi.spyOn(reading, "getWeeklyReadingMinutes")
+    .mockReturnValueOnce(new Promise<number>(resolve => { release = () => resolve(2); }))
+    .mockResolvedValueOnce(42);
+  await withBackup({ books: [matchingBook], confirm }, async dialog => {
+    await clickConfirm(dialog);
+    await vi.waitFor(() => expect(history).toHaveBeenCalledOnce());
+    const unblock = delayNextBookRead();
+    const notification = refresh();
+    await act(async () => release());
+    expect(dialog).toBeInTheDocument();
+    expect(shelf()).not.toHaveTextContent("1 book restored");
+
+    // A second notification wins while the first one is still pending.
+    await storage.db.books.put({ ...replacement, progress: 0.9 });
+    await act(refresh);
+    expect(dialog).not.toBeInTheDocument();
+    expect(shelf()).toHaveTextContent("1 book restored");
+    unblock();
+    await act(async () => notification);
+  });
+  expect(confirm).toHaveBeenCalledExactlyOnceWith("all");
+  expect(button("Open Replacement")).toHaveTextContent("90% complete");
+  expect(document.querySelector(".reading-overview")).toHaveTextContent("42Minutes this week");
+  expect(shelf()).not.toHaveTextContent("Reload");
+});
+
+it("reports a committed restore with a reload warning if the winning notification fails", async () => {
+  const confirm = vi.fn(async () => {
+    await storage.db.books.put(replacement);
+    return 1;
+  });
+  let release!: () => void;
+  await withBackup({ books: [matchingBook], confirm }, async dialog => {
+    release = delayNextBookRead();
+    await clickConfirm(dialog);
+    await vi.waitFor(() => expect(storage.db.books.orderBy).toHaveBeenCalledOnce());
+    vi.spyOn(reading, "getWeeklyReadingMinutes").mockRejectedValueOnce(new Error("read failed"));
+    await act(refresh);
+    expect(dialog).not.toBeInTheDocument();
+    expect(shelf()).toHaveTextContent(/1 book restored.*Reload/);
+    await act(async () => release());
+  });
+  expect(confirm).toHaveBeenCalledExactlyOnceWith("all");
+  expect(shelf()).toHaveTextContent(/1 book restored.*Reload/);
+  expect(await storage.db.books.get(book.id)).toEqual(replacement);
+});
+
 it("reports a real restore failure and leaves the original book alone", async () => {
   await confirmBackup(async () => { throw new Error("The backup changed"); });
   expect(shelf()).toHaveTextContent("The backup changed");

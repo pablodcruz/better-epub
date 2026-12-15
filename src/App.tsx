@@ -103,8 +103,7 @@ export default function App() {
   const protectionRequest = useRef(0);
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
 
-  const refresh = useCallback(async (reader?: BookRecord) => {
-    const id = ++refreshId.current;
+  const loadLibrary = useCallback(async (id: number, reader?: BookRecord) => {
     const nextBooks = await db.books.orderBy("lastOpenedAt").reverse().toArray();
     if (id !== refreshId.current) return;
     // Page turns also notify the library. Defer the history scan until we
@@ -130,6 +129,20 @@ export default function App() {
     });
     if (nextMinutes !== undefined) setReadingMinutes(nextMinutes);
   }, []);
+
+  // A restore broadcasts a change even to this tab. Keep the dialog open
+  // until the latest shelf read settles, whichever request started it.
+  const restoreDisplay = useRef<((success: boolean) => void) | null>(null);
+  const refresh = useCallback(async (reader?: BookRecord) => {
+    const id = ++refreshId.current;
+    const finish = restoreDisplay.current;
+    const result = loadLibrary(id, reader);
+    if (!finish) return result;
+    const success = await result.then(() => true, () => false);
+    if (id !== refreshId.current) return;
+    restoreDisplay.current = null;
+    finish(success);
+  }, [loadLibrary]);
 
   useEffect(() => {
     void refresh();
@@ -284,7 +297,11 @@ export default function App() {
       const count = await restoreReview.confirm(mode);
       // The restore has committed. Report later display problems separately.
       void protectLibrary();
-      const warning = await refresh().then(() => "", () => " Reload to see the latest library.");
+      const displayed = await new Promise<boolean>(resolve => {
+        restoreDisplay.current = resolve;
+        void refresh();
+      });
+      const warning = displayed ? "" : " Reload to see the latest library.";
       const action = mode === "missing" ? "added" : "restored";
       const kept = mode === "missing" ? " Existing books were left unchanged." : "";
       setMessage(`${count} ${count === 1 ? "book" : "books"} ${action} with reading progress, history, preferences, and notes.${kept}${warning}`);
