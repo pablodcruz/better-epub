@@ -1475,13 +1475,24 @@ it("still tracks native keyboard scrolling in the book frame", async () => {
   expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.9, lastLocator: next.serialize() });
 });
 
-it.each(["frame", "stage"])("bookmarks and toggles read aloud once per keypress in the %s", async surface => {
+function mockSpeech() {
   const voice = {
-    getVoices: () => [], addEventListener() {}, removeEventListener() {}, cancel() {},
-    speak: vi.fn(), pause: vi.fn(), resume: vi.fn(),
+    getVoices: () => [], addEventListener() {}, removeEventListener() {}, cancel: vi.fn(),
+    speak: vi.fn<(utterance: SpeechSynthesisUtterance) => void>(), pause: vi.fn(), resume: vi.fn(),
   };
   vi.stubGlobal("speechSynthesis", voice);
   vi.stubGlobal("SpeechSynthesisUtterance", class {});
+  const utterance = (index: number) => voice.speak.mock.calls[index][0];
+  return {
+    ...voice,
+    start: (index = 0) => utterance(index).onstart!(new Event("start") as SpeechSynthesisEvent),
+    end: (index = 0) => utterance(index).onend!(new Event("end") as SpeechSynthesisEvent),
+    fail: (error: SpeechSynthesisErrorCode, index = 0) => utterance(index).onerror!({ error } as SpeechSynthesisErrorEvent),
+  };
+}
+
+it.each(["frame", "stage"])("bookmarks and toggles read aloud once per keypress in the %s", async surface => {
+  const voice = mockSpeech();
   const { target, initial } = await openReaderSurface(surface);
   vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
 
@@ -1505,6 +1516,141 @@ it.each(["frame", "stage"])("bookmarks and toggles read aloud once per keypress 
   expect(voice.resume).not.toHaveBeenCalled();
   await act(async () => { keyDown(target, "l"); });
   expect(voice.resume).toHaveBeenCalledOnce();
+});
+
+it("reports unsupported Listen in the reader without opening Notes or moving focus", async () => {
+  await openReaderSurface("stage");
+  const listen = button("Listen")!;
+  listen.focus();
+  await act(async () => listen.click());
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/read aloud is not supported/i);
+  expect(listen).toHaveFocus();
+  expect(listen).toHaveAttribute("aria-pressed", "false");
+  expect(button("Contents")).toHaveAttribute("aria-pressed", "true");
+  expect(document.querySelector(".notes-panel")).toBeNull();
+});
+
+it("clears only the empty-section alert on retry, preserving Notes and bookmark failures", async () => {
+  const voice = mockSpeech();
+  const { target, initial } = await openReaderSurface("stage");
+  await act(async () => button("Notes")!.click());
+  await importFile(new File(["{"], "broken.json"));
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("not valid JSON"));
+  vi.spyOn(storage, "saveReaderChange").mockRejectedValueOnce(new Error("Storage unavailable"));
+  await act(async () => button("Bookmark")!.click());
+  const load = vi.spyOn(speech, "loadSpeechSegments").mockResolvedValueOnce([]);
+  await act(async () => { expect(keyDown(target, "l")).toBe(true); });
+  const alert = document.querySelector(".reader-header p[role=alert]");
+  expect(alert).toHaveTextContent(/no readable text/i);
+  expect(voice.speak).not.toHaveBeenCalled();
+  expect(button("Stop read aloud")).toBeNull();
+  expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("not valid JSON");
+  expect(document.querySelector(".bookmark-errors [role=alert]")).toBeVisible();
+
+  load.mockResolvedValueOnce([{ id: "1", text: "Hello.", locator: initial! }]);
+  await act(async () => button("Listen")!.click());
+  expect(alert).not.toBeInTheDocument();
+  expect(voice.speak).toHaveBeenCalledOnce();
+  expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("not valid JSON");
+  expect(document.querySelector(".bookmark-errors [role=alert]")).toBeVisible();
+});
+
+it.each(["throw", "event"])("reveals an immersive frame shortcut voice failure (%s) and clears playback", async failure => {
+  const voice = mockSpeech();
+  const { target, listeners, initial, navigator } = await openReaderSurface("frame");
+  const decorations = vi.spyOn(navigator, "applyDecorations");
+  await act(async () => listeners.miscPointer(1));
+  expect(document.querySelector(".reader-app")).toHaveClass("is-immersive");
+  const earlier = initial!.copyWithLocations({ progression: 0 });
+  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([{ id: "1", text: "Hello.", locator: earlier }]);
+  if (failure === "throw") voice.speak.mockImplementationOnce(() => { throw new Error("Voice unavailable"); });
+  await act(async () => { expect(keyDown(target, "L")).toBe(true); });
+  if (failure === "event") await act(async () => voice.fail("synthesis-failed"));
+  expect(document.querySelector(".reader-app")).not.toHaveClass("is-immersive");
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/system voice could not continue/i);
+  expect(document.querySelector(".reader-panel")).toBeNull();
+  expect(button("Listen")).toHaveAttribute("aria-pressed", "false");
+  expect(button("Stop read aloud")).toBeNull();
+  expect(navigator.go).not.toHaveBeenCalled();
+  expect(decorations).toHaveBeenCalledExactlyOnceWith([], "read-aloud");
+});
+
+it("moves and highlights only when the current sentence actually starts", async () => {
+  const voice = mockSpeech();
+  const { initial, navigator } = await openReaderSurface("stage");
+  const decorations = vi.spyOn(navigator, "applyDecorations");
+  const next = initial!.copyWithLocations({ progression: 0.8 });
+  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([
+    { id: "1", text: "Hello.", locator: initial! },
+    { id: "2", text: "Goodbye.", locator: next },
+  ]);
+  await act(async () => button("Listen")!.click());
+  await act(async () => button("Next sentence")!.click());
+  await act(async () => voice.start(0));
+  expect(navigator.go).not.toHaveBeenCalled();
+  expect(decorations).not.toHaveBeenCalled();
+  await act(async () => voice.start(1));
+  expect(navigator.go).toHaveBeenCalledExactlyOnceWith(next, expect.any(Boolean), expect.any(Function));
+  expect(decorations).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ locator: next })], "read-aloud");
+});
+
+it.each(["startup", "advance"])("recovers from a rejected read-aloud load at %s", async phase => {
+  const voice = mockSpeech();
+  const { initial } = await openRestoredReader(0.25);
+  const queue = [{ id: "1", text: "Hello.", locator: initial! }];
+  const load = vi.spyOn(speech, "loadSpeechSegments");
+  if (phase === "advance") load.mockResolvedValueOnce(queue);
+  load.mockRejectedValueOnce(new Error("Private filename")).mockResolvedValueOnce(queue);
+  await act(async () => button("Listen")!.click());
+  if (phase === "advance") await act(async () => voice.end());
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/read aloud could not load this section/i);
+  expect(document.body).not.toHaveTextContent("Private filename");
+  expect(button("Stop read aloud")).toBeNull();
+  await act(async () => button("Listen")!.click());
+  expect(document.querySelector(".reader-header [role=alert]")).toBeNull();
+  expect(button("Stop read aloud")).toBeVisible();
+});
+
+it.each(["resolve", "reject"])("ignores stale voice callbacks and chapter loads that %s after a restart", async result => {
+  const voice = mockSpeech();
+  const { initial } = await openRestoredReader(0.25);
+  const queue = [{ id: "1", text: "Hello.", locator: initial! }];
+  let finish!: () => void;
+  const held = new Promise<speech.SpeechSegment[]>((resolve, reject) => {
+    finish = () => result === "resolve" ? resolve([]) : reject(new Error("Old section"));
+  });
+  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValueOnce(queue).mockReturnValueOnce(held).mockResolvedValueOnce(queue);
+  await act(async () => button("Listen")!.click());
+  await act(async () => voice.end());
+  expect(document.querySelector(".read-aloud-play")).toBeDisabled();
+  await act(async () => button("Stop read aloud")!.click());
+  await act(async () => button("Listen")!.click());
+  voice.cancel.mockClear();
+  await act(async () => {
+    voice.fail("synthesis-failed");
+    voice.end();
+    finish();
+  });
+  expect(voice.cancel).not.toHaveBeenCalled();
+  expect(voice.speak).toHaveBeenCalledTimes(2);
+  expect(document.querySelector(".reader-header [role=alert]")).toBeNull();
+  expect(document.querySelector(".read-aloud-play")).toHaveTextContent("Pause");
+});
+
+it.each(["stop", "canceled", "interrupted", "finish"] as const)("ends read aloud quietly on %s", async reason => {
+  const voice = mockSpeech();
+  const { initial } = await openReaderSurface("stage");
+  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
+  await act(async () => button("Listen")!.click());
+  await act(async () => {
+    if (reason === "stop") {
+      button("Stop read aloud")!.click();
+      voice.fail("synthesis-failed");
+    } else if (reason === "finish") voice.end();
+    else voice.fail(reason);
+  });
+  expect(button("Stop read aloud")).toBeNull();
+  expect(document.querySelector(".reader-header [role=alert]")).toBeNull();
 });
 
 it("reveals a failed immersive shortcut and retries the original bookmark after a page turn", async () => {

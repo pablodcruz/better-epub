@@ -71,6 +71,7 @@ type InstallPromptEvent = Event & {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 };
+const VOICE_ERROR = "Read aloud stopped because the system voice could not continue.";
 type ReadAloudStatus = "idle" | "loading" | "playing" | "paused";
 type LibraryFilter = "all" | "unread" | "reading" | "finished";
 const LIBRARY_HEADINGS = { all: "All books", unread: "Unread books", reading: "Continue reading", finished: "Finished books" };
@@ -880,6 +881,16 @@ function ReaderView(props: ReaderViewProps) {
 
 type SwipePointer = Pick<PointerEvent, "pointerId" | "isPrimary" | "clientX" | "clientY">;
 
+// Invalidate callbacks before calling cancel. Some voices report an error synchronously.
+function cancelSpeech() {
+  try {
+    window.speechSynthesis?.cancel();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPanel }: ReaderViewProps & {
   panel: ReaderPanel;
   setPanel: (panel: ReaderPanel) => void;
@@ -957,6 +968,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   };
   const [rulerY, setRulerY] = useState(0);
   const [readAloudStatus, setReadAloudStatus] = useState<ReadAloudStatus>("idle");
+  const [speechError, setSpeechError] = useState("");
   const [speechSegment, setSpeechSegment] = useState<SpeechSegment | null>(null);
   const [speechRate, setSpeechRate] = useState(1);
   const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -1033,20 +1045,27 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   }, [book.id]);
 
   useEffect(() => {
-    if (!("speechSynthesis" in window)) return;
+    const synthesis = window.speechSynthesis;
+    if (!synthesis) return;
     const refreshVoices = () => {
-      const voices = window.speechSynthesis.getVoices();
+      let voices: SpeechSynthesisVoice[];
+      try {
+        voices = synthesis.getVoices();
+      } catch {
+        // The default voice can still work when the voice list is unavailable.
+        voices = [];
+      }
       setSpeechVoices(voices);
       setSpeechVoiceUri((current) => current || voices.find((voice) => voice.default)?.voiceURI || voices[0]?.voiceURI || "");
     };
     refreshVoices();
-    window.speechSynthesis.addEventListener("voiceschanged", refreshVoices);
-    return () => window.speechSynthesis.removeEventListener("voiceschanged", refreshVoices);
+    synthesis.addEventListener("voiceschanged", refreshVoices);
+    return () => synthesis.removeEventListener("voiceschanged", refreshVoices);
   }, []);
 
   useEffect(() => () => {
     speechSessionRef.current += 1;
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    cancelSpeech();
   }, [book.id]);
 
   useEffect(() => {
@@ -1299,7 +1318,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         setPanel("search");
       } else if (key === "l" && !event.repeat) {
         event.preventDefault();
-        void startReadAloud();
+        startReadAloud();
       } else if (event.key === "Escape") {
         setImmersive(false);
         dismissSelection();
@@ -1469,102 +1488,107 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
 
   const clearSpeechHighlight = () => navigatorRef.current?.applyDecorations([], "read-aloud");
 
-  const stopReadAloud = () => {
+  const stopReadAloud = (message = "") => {
     speechSessionRef.current += 1;
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    cancelSpeech();
     speechQueueRef.current = [];
     speechIndexRef.current = 0;
     setReadAloudStatus("idle");
     setSpeechSegment(null);
     clearSpeechHighlight();
+    if (message) {
+      setSpeechError(message);
+      setImmersive(false);
+    }
   };
 
-  const speakAt = async (index: number, session: number): Promise<void> => {
-    if (session !== speechSessionRef.current || !("speechSynthesis" in window)) return;
-    let queue = speechQueueRef.current;
-    if (index >= queue.length) {
-      const currentHref = queue.at(-1)?.locator.href ?? navigatorRef.current?.currentLocator?.href;
-      const publication = publicationRef.current;
-      const nextLocator = currentHref ? adjacentResourceLocator(book, currentHref, 1) : undefined;
-      if (!publication || !nextLocator) {
-        stopReadAloud();
-        return;
-      }
-      setReadAloudStatus("loading");
-      queue = await loadSpeechSegments(publication, book, nextLocator);
-      if (session !== speechSessionRef.current || !queue.length) {
-        stopReadAloud();
-        return;
-      }
-      speechQueueRef.current = queue;
-      index = 0;
+  const loadSpeechQueue = async (locator: Locator, session: number) => {
+    const publication = publicationRef.current;
+    if (!publication) return stopReadAloud();
+    setReadAloudStatus("loading");
+    let queue: SpeechSegment[];
+    try {
+      queue = await loadSpeechSegments(publication, book, locator);
+    } catch {
+      if (session === speechSessionRef.current) stopReadAloud("Read aloud could not load this section. Please try again.");
+      return;
     }
-    const segment = queue[Math.max(0, index)];
-    if (!segment) return;
-    speechIndexRef.current = Math.max(0, index);
+    if (session !== speechSessionRef.current) return;
+    if (!queue.length) return stopReadAloud("No readable text was found in this section.");
+    speechQueueRef.current = queue;
+    speakAt(0, session);
+  };
+
+  const speakAt = (index: number, session: number) => {
+    const queue = speechQueueRef.current;
+    const segment = queue[index];
+    if (!segment) {
+      const currentHref = queue.at(-1)?.locator.href ?? navigatorRef.current?.currentLocator?.href;
+      const nextLocator = currentHref ? adjacentResourceLocator(book, currentHref, 1) : undefined;
+      if (!nextLocator) return stopReadAloud();
+      void loadSpeechQueue(nextLocator, session);
+      return;
+    }
+    speechIndexRef.current = index;
     setSpeechSegment(segment);
     setReadAloudStatus("playing");
-    navigateToLocator(segment.locator, false);
-    navigatorRef.current?.applyDecorations([{
-      id: segment.id,
-      locator: segment.locator,
-      style: { type: DecorationStyleType.HighlightUnderline, tint: "#e28c3a", enforceContrast: true },
-    }], "read-aloud");
-    const utterance = new SpeechSynthesisUtterance(segment.text);
-    utterance.rate = speechRate;
-    utterance.lang = segment.language || book.language || "";
-    utterance.voice = speechVoices.find((voice) => voice.voiceURI === speechVoiceUri) ?? null;
-    utterance.onend = () => {
-      if (session === speechSessionRef.current) void speakAt(speechIndexRef.current + 1, session);
-    };
-    utterance.onerror = (event) => {
-      if (session === speechSessionRef.current && event.error !== "canceled" && event.error !== "interrupted") {
-        setNotice("Read aloud stopped because the system voice could not continue.");
-        stopReadAloud();
-      }
-    };
-    window.speechSynthesis.speak(utterance);
+    try {
+      const utterance = new SpeechSynthesisUtterance(segment.text);
+      utterance.rate = speechRate;
+      utterance.lang = segment.language || book.language || "";
+      utterance.voice = speechVoices.find((voice) => voice.voiceURI === speechVoiceUri) ?? null;
+      utterance.onstart = () => {
+        // Queuing a sentence can fail before speech starts. Keep the saved page until then.
+        if (session !== speechSessionRef.current) return;
+        navigateToLocator(segment.locator, false);
+        navigatorRef.current?.applyDecorations([{
+          id: segment.id,
+          locator: segment.locator,
+          style: { type: DecorationStyleType.HighlightUnderline, tint: "#e28c3a", enforceContrast: true },
+        }], "read-aloud");
+      };
+      utterance.onend = () => {
+        // A late event from this sentence must not affect its successor.
+        if (session === speechSessionRef.current) speakAt(index + 1, ++speechSessionRef.current);
+      };
+      utterance.onerror = (event) => {
+        if (session !== speechSessionRef.current) return;
+        stopReadAloud(event.error === "canceled" || event.error === "interrupted" ? "" : VOICE_ERROR);
+      };
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      if (session === speechSessionRef.current) stopReadAloud(VOICE_ERROR);
+    }
   };
 
-  const startReadAloud = async () => {
-    if (!("speechSynthesis" in window)) {
-      setNotice("Read aloud is not supported by this browser.");
+  const startReadAloud = () => {
+    setSpeechError("");
+    if (!window.speechSynthesis || typeof SpeechSynthesisUtterance !== "function") {
+      return stopReadAloud("Read aloud is not supported by this browser.");
+    }
+    if (readAloudStatus === "playing" || readAloudStatus === "paused") {
+      try {
+        const pause = readAloudStatus === "playing";
+        setReadAloudStatus(pause ? "paused" : "playing");
+        if (pause) window.speechSynthesis.pause();
+        else window.speechSynthesis.resume();
+      } catch {
+        stopReadAloud(VOICE_ERROR);
+      }
       return;
     }
-    if (readAloudStatus === "playing") {
-      window.speechSynthesis.pause();
-      setReadAloudStatus("paused");
-      return;
-    }
-    if (readAloudStatus === "paused") {
-      window.speechSynthesis.resume();
-      setReadAloudStatus("playing");
-      return;
-    }
-    const publication = publicationRef.current;
     const locator = navigatorRef.current?.currentLocator ?? currentLocator;
-    if (!publication || !locator) return;
-    const session = speechSessionRef.current + 1;
-    speechSessionRef.current = session;
-    window.speechSynthesis.cancel();
-    setReadAloudStatus("loading");
-    const queue = await loadSpeechSegments(publication, book, locator);
-    if (session !== speechSessionRef.current) return;
-    if (!queue.length) {
-      setNotice("No readable text was found in this section.");
-      stopReadAloud();
-      return;
-    }
-    speechQueueRef.current = queue;
-    await speakAt(0, session);
+    if (!locator) return;
+    const session = ++speechSessionRef.current;
+    if (!cancelSpeech()) return stopReadAloud(VOICE_ERROR);
+    void loadSpeechQueue(locator, session);
   };
 
   const skipSpeech = (delta: -1 | 1) => {
     if (!speechQueueRef.current.length) return;
-    const session = speechSessionRef.current + 1;
-    speechSessionRef.current = session;
-    window.speechSynthesis.cancel();
-    void speakAt(Math.max(0, speechIndexRef.current + delta), session);
+    const session = ++speechSessionRef.current;
+    if (!cancelSpeech()) return stopReadAloud(VOICE_ERROR);
+    speakAt(Math.max(0, speechIndexRef.current + delta), session);
   };
 
   const navigateToLocator = (locator: Locator, remember = true) => {
@@ -1677,10 +1701,11 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
           <ToolButton icon="list" label="Contents" active={panel === "toc"} onClick={() => setPanel(panel === "toc" ? null : "toc")} />
           <ToolButton icon="search" label="Search" active={panel === "search"} onClick={() => setPanel(panel === "search" ? null : "search")} />
           <ToolButton icon="note" label="Notes" active={panel === "notes"} onClick={() => setPanel(panel === "notes" ? null : "notes")} />
-          <ToolButton icon="speaker" label="Listen" active={readAloudStatus !== "idle"} onClick={() => void startReadAloud()} />
+          <ToolButton icon="speaker" label="Listen" active={readAloudStatus !== "idle"} onClick={startReadAloud} />
           <ToolButton icon="text" label="Appearance" active={panel === "appearance"} onClick={() => setPanel(panel === "appearance" ? null : "appearance")} />
           <ToolButton icon="bookmark" label="Bookmark" active={false} onClick={() => void addBookmark()} />
         </div>
+        {speechError && <p className="panel-notice" role="alert">{speechError}</p>}
         {stale && <p className="panel-notice" role="alert">{STALE_BOOK} Changes here won’t be saved. You can review unsaved drafts in the library.</p>}
         {!stale && failedBookmarks.length > 0 && (
           <div className="panel-notice bookmark-errors">
@@ -1754,14 +1779,14 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
       {readAloudStatus !== "idle" && (
         <div className="read-aloud-bar" role="region" aria-label="Read aloud controls">
           <button className="icon-button" type="button" onClick={() => skipSpeech(-1)} aria-label="Previous sentence"><Icon name="previous" /></button>
-          <button className="read-aloud-play" type="button" onClick={() => void startReadAloud()} disabled={readAloudStatus === "loading"}>
+          <button className="read-aloud-play" type="button" onClick={startReadAloud} disabled={readAloudStatus === "loading"}>
             <Icon name={readAloudStatus === "playing" ? "pause" : "play"} /> {readAloudStatus === "loading" ? "Preparing…" : readAloudStatus === "playing" ? "Pause" : "Resume"}
           </button>
           <button className="icon-button" type="button" onClick={() => skipSpeech(1)} aria-label="Next sentence"><Icon name="next" /></button>
           <span className="speech-preview">{speechSegment?.text}</span>
           <label>Speed<select value={speechRate} onChange={(event) => setSpeechRate(Number(event.target.value))}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
           <label>Voice<select value={speechVoiceUri} onChange={(event) => setSpeechVoiceUri(event.target.value)}>{speechVoices.map((voice) => <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name}</option>)}</select></label>
-          <button className="icon-button" type="button" onClick={stopReadAloud} aria-label="Stop read aloud"><Icon name="stop" /></button>
+          <button className="icon-button" type="button" onClick={() => stopReadAloud()} aria-label="Stop read aloud"><Icon name="stop" /></button>
         </div>
       )}
 
