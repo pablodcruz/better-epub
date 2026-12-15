@@ -2,6 +2,7 @@ import type { AnnotationRecord, BookRecord } from "./types";
 import { Locator } from "@readium/shared";
 import { zipSync } from "fflate";
 import { isAnnotationType, isReadableLocator, readAnnotationLocator } from "./annotation-validation";
+import { bookTitleOrFallback } from "./epub";
 import { decodeUtf8 } from "./import-text";
 import { bookmarkLocation } from "./readium";
 import { unzipChecked } from "./zip-integrity";
@@ -44,9 +45,10 @@ export function createAnnotationExport(
   annotations: AnnotationRecord[],
   format: AnnotationExportFormat,
 ) {
-  const safeName = safeBookName(book.title);
+  const title = bookTitleOrFallback(book.title);
+  const safeName = safeBookName(title);
   if (format === "json") {
-    const metadata = { title: book.title, author: book.author, identifier: book.manifest?.metadata.identifier };
+    const metadata = { title, author: book.author, identifier: book.manifest?.metadata.identifier };
     // Older libraries can still use a generated UUID until a backup is restored.
     const generator = metadata.identifier && UUID.test(metadata.identifier) ? GENERATOR : undefined;
     const entries = annotations.map(({ sourceId, ...entry }) => ({ ...entry, id: exportId(entry.id, sourceId) }));
@@ -67,7 +69,7 @@ export function createAnnotationExport(
   }).join("\n\n---\n\n");
   return {
     name: `${safeName}-annotations.md`,
-    content: `# ${book.title}\n\n${book.author}\n\n${body}`,
+    content: `# ${title}\n\n${book.author}\n\n${body}`,
     type: "text/markdown",
   };
 }
@@ -118,7 +120,7 @@ function annotationSetBytes(book: BookRecord, annotations: AnnotationRecord[]) {
     about: {
       "dc:identifier": book.manifest.metadata.identifier ? [book.manifest.metadata.identifier] : [],
       "dc:format": "application/epub+zip",
-      "dc:title": book.title,
+      "dc:title": bookTitleOrFallback(book.title),
       "dc:creator": [book.author],
     },
     items,
@@ -130,7 +132,7 @@ function zipAnnotationSet(book: BookRecord, json: Uint8Array) {
   const zipBytes = compatibleBytes(json);
   const archive = zipSync({ "annotations.json": zipBytes }, { level: 6 });
   return {
-    name: `${safeBookName(book.title)}.annotations`,
+    name: `${safeBookName(bookTitleOrFallback(book.title))}.annotations`,
     content: copyArrayBuffer(archive),
     type: "application/zip;profile=https://www.w3.org/TR/epub-anno-10/",
   };
@@ -244,7 +246,7 @@ function checkPublication(book: BookRecord, title: unknown, author: unknown) {
   const sourceTitle = normalized(title);
   const sourceAuthor = normalized(author);
   const localAuthor = normalized(book.author);
-  if (sourceTitle && sourceTitle !== normalized(book.title)) {
+  if (sourceTitle && sourceTitle !== normalized(bookTitleOrFallback(book.title))) {
     throw new Error("These annotations belong to a different EPUB. Open the book with the matching title and try again.");
   }
   if (sourceAuthor && localAuthor && sourceAuthor !== "unknown author" && localAuthor !== "unknown author"

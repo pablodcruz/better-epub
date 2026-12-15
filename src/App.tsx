@@ -30,7 +30,7 @@ import {
   updateBook,
   withScreenReaderLayout,
 } from "./lib/db";
-import { importEpub } from "./lib/epub";
+import { bookTitleOrFallback, importEpub } from "./lib/epub";
 import { isEpubCandidate } from "./lib/epub-file";
 import { getWeeklyReadingMinutes, startReadingSession } from "./lib/reading-session";
 import { bookmarkLocation, createPositions, createPublication, flattenToc, selectionWithContext } from "./lib/readium";
@@ -145,7 +145,7 @@ export default function App() {
         // removal notification was missed, never auto-open a fresh import.
         if (previous && bookCopyKey(next) !== bookCopyKey(previous)
           && (!next.restoreRevision || next.restoreRevision === previous.restoreRevision)) {
-          return { books: nextBooks, message: `“${previous.title}” was replaced in another tab. Choose a book to open.` };
+          return { books: nextBooks, message: `“${bookTitleOrFallback(previous.title)}” was replaced in another tab. Choose a book to open.` };
         }
       }
       return { ...state, books: nextBooks };
@@ -320,17 +320,18 @@ export default function App() {
   }, [handleImport]);
 
   const handleBackup = useCallback(async (book?: BookRecord) => {
+    const title = book && bookTitleOrFallback(book.title);
     const report = (text: string) => setMessage(book ? { bookKey: bookCopyKey(book), text } : text);
     setManagingLibrary(true);
     setMessage("");
     try {
       const backup = await createLibraryBackup(book);
       downloadBlob(backup.blob, backup.name);
-      const subject = book ? `“${book.title}”` : `${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"}`;
+      const subject = book ? `“${title}”` : `${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"}`;
       report(`Backup download requested for ${subject} with reading progress, history, preferences, and notes. Check that the file was saved before removing any original copies.`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : "The backup could not be created.";
-      if (book && !reason.includes(`“${book.title}”`)) report(`Could not back up “${book.title}”. ${reason}`);
+      if (book && !reason.includes(`“${title}”`)) report(`Could not back up “${title}”. ${reason}`);
       else if (!book && books.length > 1) report(`${reason} To save individual titles with their reading data, choose “Back up book” on each card.`);
       else report(reason);
     } finally {
@@ -402,14 +403,15 @@ export default function App() {
   }, [refresh]);
 
   const handleToggleFinish = async (book: BookRecord) => {
+    const title = bookTitleOrFallback(book.title);
     let message: string;
     try {
       const saved = await toggleManualFinish(book);
-      if (!saved) message = `“${book.title}” changed or was removed in another tab. Finish status was not updated.`;
-      else if (book.manuallyFinished) message = `Removed the finish mark from “${book.title}”.`;
-      else message = `“${book.title}” marked as finished.`;
+      if (!saved) message = `“${title}” changed or was removed in another tab. Finish status was not updated.`;
+      else if (book.manuallyFinished) message = `Removed the finish mark from “${title}”.`;
+      else message = `“${title}” marked as finished.`;
     } catch {
-      setMessage(`Could not save the finish status for “${book.title}”. Try again.`);
+      setMessage(`Could not save the finish status for “${title}”. Try again.`);
       return;
     }
     await refresh().catch(() => { message += " Reload to see the latest library."; });
@@ -417,10 +419,11 @@ export default function App() {
   };
 
   const handleDelete = useCallback(async (book: BookRecord) => {
-    if (!window.confirm(`Remove “${book.title}” and its local notes?`)) return;
+    const title = bookTitleOrFallback(book.title);
+    if (!window.confirm(`Remove “${title}” and its local notes?`)) return;
     const result = await removeBook(book);
     if (result === "missing") setMessage(REMOVED_BOOK);
-    else if (result === "replaced") setMessage(`“${book.title}” was replaced in another tab. Nothing was deleted.`);
+    else if (result === "replaced") setMessage(`“${title}” was replaced in another tab. Nothing was deleted.`);
     else setMessage("");
     await refresh();
   }, [refresh, setMessage]);
@@ -439,7 +442,7 @@ export default function App() {
         book={book}
         draftReview={draftReview}
         onInterrupted={changes => {
-          const copies = changes.map(draft => ({ id: crypto.randomUUID(), title: book.title, selection, draft }));
+          const copies = changes.map(draft => ({ id: crypto.randomUUID(), title: bookTitleOrFallback(book.title), selection, draft }));
           setInterrupted(rows => [...copies, ...rows]);
         }}
         onBack={(message) => {
@@ -659,14 +662,16 @@ function LibraryView({
     const progress = legacyPageProgress(book);
     return progress === undefined ? book : { ...book, progress };
   }), [storedBooks]);
+  // The stored title is part of bookCopyKey. Use a label for legacy blanks
+  // without changing the records passed back to storage.
   const visibleBooks = useMemo(() => {
     const needle = libraryQuery.trim().toLocaleLowerCase();
     const filtered = books.filter((book) => {
-      if (needle && !`${book.title} ${book.author}`.toLocaleLowerCase().includes(needle)) return false;
+      if (needle && !`${bookTitleOrFallback(book.title)} ${book.author}`.toLocaleLowerCase().includes(needle)) return false;
       return libraryFilter === "all" || readingStatus(book) === libraryFilter;
     });
     return [...filtered].sort((left, right) => {
-      if (librarySort === "title") return left.title.localeCompare(right.title);
+      if (librarySort === "title") return bookTitleOrFallback(left.title).localeCompare(bookTitleOrFallback(right.title));
       if (librarySort === "author") return left.author.localeCompare(right.author);
       if (librarySort === "progress") return right.progress - left.progress;
       return right.lastOpenedAt - left.lastOpenedAt;
@@ -688,6 +693,7 @@ function LibraryView({
     undefined,
   );
   const featured = latest("reading") ?? latest("unread") ?? latest("finished");
+  const featuredTitle = featured && bookTitleOrFallback(featured.title);
   const readingAction = inProgress ? "Resume reading" : finished === books.length ? "Reopen book" : "Start reading";
 
   useLayoutEffect(() => {
@@ -792,13 +798,13 @@ function LibraryView({
           <section className="reading-banner" aria-label="Featured book">
             <div className="banner-copy">
               <p className="eyebrow"><Icon name="open" />{inProgress ? "Currently reading" : finished === books.length ? "Read again" : "Up next"}</p>
-              <h1 title={featured.title}>{featured.title}</h1>
+              <h1 title={featuredTitle}>{featuredTitle}</h1>
               <p className="byline">{featured.author}</p>
               {inProgress > 0 && <div className="banner-progress">
                 <div className="progress-track"><span style={{ width: `${featured.progress * 100}%` }} /></div>
                 <span>{Math.round(featured.progress * 100)}% read</span>
               </div>}
-              <button className="primary-button" type="button" aria-label={`${readingAction} — ${featured.title}`} onClick={() => onOpen(featured)}>
+              <button className="primary-button" type="button" aria-label={`${readingAction} — ${featuredTitle}`} onClick={() => onOpen(featured)}>
                 {readingAction} <Icon name="arrow" />
               </button>
             </div>
@@ -941,11 +947,12 @@ function ShelfCover({ book }: { book: BookRecord }) {
   const coverUrl = useCoverUrl(book);
   const [failedUrl, setFailedUrl] = useState<string>();
   if (coverUrl && coverUrl !== failedUrl) return <img src={coverUrl} alt="" onError={() => setFailedUrl(coverUrl)} />;
-  const classic = FREE_BOOKS.findIndex(item => item.title === book.title && item.author === book.author);
+  const title = bookTitleOrFallback(book.title);
+  const classic = FREE_BOOKS.findIndex(item => item.title === title && item.author === book.author);
   if (classic !== -1) return <ClassicArt index={classic} />;
   return (
-    <div aria-hidden="true" className={`generated-cover cloth-${book.title.length % 4}`}>
-      <Icon name="ornament" /><span>{book.title}</span><small>{book.author}</small>
+    <div aria-hidden="true" className={`generated-cover cloth-${title.length % 4}`}>
+      <Icon name="ornament" /><span>{title}</span><small>{book.author}</small>
     </div>
   );
 }
@@ -959,6 +966,7 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
   onToggleFinish: (book: BookRecord) => Promise<void>;
   onDelete: () => void;
 }) {
+  const title = bookTitleOrFallback(book.title);
   const sourceUrl = useSourceUrl(book);
   const statusId = useId();
   const backupId = useId();
@@ -969,12 +977,12 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
   const position = book.manuallyFinished ? `Saved at ${percent}%` : book.progress ? `${percent}% complete` : "Ready to read";
   return (
     <article className="book-card">
-      <button className="book-open" type="button" onClick={onOpen} aria-label={`Open ${book.title}`} aria-describedby={statusId}>
+      <button className="book-open" type="button" onClick={onOpen} aria-label={`Open ${title}`} aria-describedby={statusId}>
         <div className="book-cover">
           <ShelfCover book={book} />
         </div>
         <div className="book-copy">
-          <strong title={book.title}>{book.title}</strong>
+          <strong title={title}>{title}</strong>
           <span title={book.author}>{book.author}</span>
           <div className="progress-track" aria-hidden="true">
             <span style={{ width: `${percent}%` }} />
@@ -984,7 +992,7 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
       </button>
       <div className="book-buttons">
         {(!finished || book.manuallyFinished) && (
-          <button className="secondary-button book-finish" type="button" title={action} aria-label={`${action} — ${book.title}`}
+          <button className="secondary-button book-finish" type="button" title={action} aria-label={`${action} — ${title}`}
             aria-disabled={saving} onClick={async () => {
               if (saving) return;
               setSaving(true);
@@ -994,7 +1002,7 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
             <Icon name={book.manuallyFinished ? "return" : "check"} /><span>{action}</span>
           </button>
         )}
-        <button className="secondary-button" type="button" title="Back up book" aria-label={`Back up book — ${book.title}`}
+        <button className="secondary-button" type="button" title="Back up book" aria-label={`Back up book — ${title}`}
           aria-describedby={backupNotice ? backupId : undefined}
           aria-disabled={backupDisabled} onClick={() => { if (!backupDisabled) onBackup(); }}>
           <Icon name="backup" /><span className="visually-hidden">Back up book</span>
@@ -1003,11 +1011,11 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
       {backupNotice && <div id={backupId}>{backupNotice}</div>}
       <div className="card-actions">
         {sourceUrl && (
-          <a className="icon-button" href={sourceUrl} download={`${safeFileName(book.title)}.epub`} aria-label={`Download original ${book.title}`}>
+          <a className="icon-button" href={sourceUrl} download={`${safeFileName(title)}.epub`} aria-label={`Download original ${title}`}>
             <Icon name="download" />
           </a>
         )}
-        <button className="icon-button" type="button" onClick={onDelete} aria-label={`Remove ${book.title}`}><Icon name="trash" /></button>
+        <button className="icon-button" type="button" onClick={onDelete} aria-label={`Remove ${title}`}><Icon name="trash" /></button>
       </div>
     </article>
   );
@@ -1067,6 +1075,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   // The session starts before Readium loads preferences. Use the same page for
   // both even if another window turns a page in between. Restores remount us.
   const [book] = useState(opened);
+  const bookTitle = bookTitleOrFallback(book.title);
   const contentsButton = useRef<HTMLButtonElement>(null);
   const navigatorContainer = useRef<HTMLDivElement>(null);
   const navigatorRef = useRef<EpubNavigator | null>(null);
@@ -1296,7 +1305,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
         };
         const labelFrames = () => {
           navigatorContainer.current?.querySelectorAll("iframe").forEach((frame, index) => {
-            frame.title = `${book.title} — reading frame ${index + 1}`;
+            frame.title = `${bookTitle} — reading frame ${index + 1}`;
             const document = frame.contentDocument;
             if (!document || wiredDocuments.has(document)) return;
             wiredDocuments.add(document);
@@ -1909,7 +1918,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
       <header className="reader-header">
         <button className="icon-button" type="button" {...libraryButton} aria-label="Back to library"><Icon name="back" /></button>
         <div className="reader-title">
-          <strong>{book.title}</strong>
+          <strong>{bookTitle}</strong>
           <span hidden={writingNotebook}>{book.author}</span>
           <span id={notebookStatus} role="status">{writingNotebook && "Saving notebook changes…"}</span>
         </div>
@@ -1968,7 +1977,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
         >
           {loading && <LoadingScreen label="Preparing your book…" compact />}
           {error && <div className="reader-error" role="alert"><h2>This book could not be opened</h2><p>{error}</p><button className="secondary-button" type="button" {...libraryButton}>Return to library</button></div>}
-          <div ref={navigatorContainer} className="readium-container" role="region" aria-label={`Reading ${book.title}`} />
+          <div ref={navigatorContainer} className="readium-container" role="region" aria-label={`Reading ${bookTitle}`} />
           {preferences?.readingRuler && rulerY > 0 && <div className="reading-ruler" style={{ top: rulerY }} aria-hidden="true" />}
           {!loading && !error && (
             <>
@@ -2301,7 +2310,7 @@ function AnnotationCard({ book, annotation, onNavigate, edit, onDraftChange, onC
   const startEdit = () => setDraft(annotationDraft(annotation));
   const locator = Locator.deserialize(annotation.locator);
   const location = annotation.type === "bookmark" && locator && bookmarkLocation(book.manifest, locator);
-  const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${book.title}`, book.author, typeof locator?.title === "string" && locator.title].filter(Boolean).join(", ");
+  const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${bookTitleOrFallback(book.title)}`, book.author, typeof locator?.title === "string" && locator.title].filter(Boolean).join(", ");
   if (draft) return <article className="annotation-card is-editing">
     <span className="annotation-type">Edit {annotation.type}</span>
     <textarea disabled={pending} value={draft.note} onChange={(event) => setDraft({ ...draft, note: event.target.value })} placeholder="Add a note" aria-label="Annotation note" />

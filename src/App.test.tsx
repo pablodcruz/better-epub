@@ -1341,6 +1341,34 @@ function mockReaderNavigator() {
   });
 }
 
+it("opens an existing untitled book without replacing the stored title or losing its page", async () => {
+  const navigator = mockReaderNavigator();
+  const chapter = { href: "one.xhtml", type: "application/xhtml+xml" };
+  const page = Locator.deserialize({ ...chapter, locations: { position: 1, progression: 0.5 } })!;
+  const legacy = {
+    ...book, title: "", lastOpenedAt: 10, lastLocator: page.serialize(),
+    manifest: { ...book.manifest, metadata: { ...book.manifest.metadata, title: "" }, readingOrder: [chapter] },
+  };
+  await storage.db.books.put(legacy);
+  await act(refresh);
+  expect(button("Open Untitled book")).toHaveTextContent("Untitled book");
+  expect(button("Resume reading — Untitled book")).toBeVisible();
+  expect(await storage.db.books.get(legacy.id)).toEqual(legacy);
+
+  await act(async () => {
+    button("Open Untitled book")!.click();
+    await settleReader();
+  });
+  await vi.waitFor(() => expect(navigator).toHaveBeenCalledOnce());
+  const [, publication, , , initial] = navigator.mock.calls[0];
+  expect(publication.metadata.title.getTranslation()).toBe("Untitled book");
+  expect(initial).toEqual(page);
+  expect(reader()).toHaveTextContent("Untitled book");
+  const stored = await storage.db.books.get(legacy.id);
+  expect(stored).toEqual({ ...legacy, lastOpenedAt: expect.any(Number) });
+  expect(stored!.lastOpenedAt).toBeGreaterThan(legacy.lastOpenedAt);
+});
+
 it("opens a stale card at the page saved in another window and starts history there", async () => {
   const navigator = mockReaderNavigator();
   const readingOrder = ["one.xhtml", "two.xhtml"].map(href => ({ href, type: "application/xhtml+xml" }));
