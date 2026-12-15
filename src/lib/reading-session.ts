@@ -19,6 +19,8 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
   let savedProgress = startProgress;
   let history: Promise<boolean> | undefined;
   let navigated = false;
+  const saved = book.lastLocator && Locator.deserialize(book.lastLocator);
+  let observed = saved;
   let pending: Locator | undefined;
   let timer: number | undefined;
   let saving: Promise<boolean> | undefined;
@@ -33,6 +35,15 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
 
   function positionChanged(locator: Locator, source: "navigation" | "layout" = "navigation") {
     if (closing) return false;
+    // Readium can report the same page when a turn hits the end of the book.
+    // Compare against this window's last frame, even after a passive reflow.
+    // A repeated report must not replace another window's page or delay a save.
+    const previous = observed;
+    observed = locator;
+    if (source === "navigation" && previous?.href === locator.href
+      && previous.locations.position === locator.locations.position
+      && previous.locations.progression !== undefined
+      && previous.locations.progression === locator.locations.progression) return false;
     // A layout report must never displace a deliberate turn, even one still
     // waiting for the debounce on a new book with no initial locator.
     if (source === "navigation") navigated = true;
@@ -40,7 +51,6 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
     // A remount can report several new page boundaries before any input.
     // Only an exact echo can repair an older chapter-start percentage.
     if (source === "layout" && (book.lastLocator || book.restoreRevision)) {
-      const saved = book.lastLocator && Locator.deserialize(book.lastLocator);
       if (!saved || book.progress !== saved.locations.totalProgression || !saved.locations.progression
         || JSON.stringify(saved.serialize()) !== JSON.stringify(locator.serialize())) return false;
     }

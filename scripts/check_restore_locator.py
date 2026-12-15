@@ -67,6 +67,29 @@ def wait_move(page, lower):
         page.wait_for_timeout(80)
     raise AssertionError(f'Reading did not advance from {lower}; final stored locator was {loc}')
 
+def check_saved_position(shelf, latest):
+    with shelf.expect_download() as download:
+        shelf.get_by_role('button', name='Backup', exact=True).click()
+    with ZipFile(download.value.path()) as archive:
+        [entry] = json.loads(archive.read('backup.json'))['books']
+    stored = shelf.evaluate(READ_JS)
+    for key in ('lastLocator', 'lastOpenedAt', 'progress'):
+        assert stored[key] == entry['book'][key] == latest[key], key
+
+def check_stationary_turn(shelf, parked, latest):
+    progress = parked.locator('.footer-progress output')
+    expect(progress).to_have_text('0%')
+    for action in ('PageUp', 'Previous page'):
+        if action == 'PageUp':
+            parked.keyboard.press(action)
+        else:
+            parked.get_by_role('button', name=action).click()
+        parked.wait_for_timeout(900)  # Readium's edge feedback and the save debounce.
+        expect(progress).to_have_text('0%')
+        check_saved_position(shelf, latest)
+    parked.close()
+    print('PASS first-page PageUp and Previous page preserved the newer location and backup')
+
 def check_passive_resize(ctx, base, shelf, reader, previous):
     # Both windows must have navigated since opening the same copy.
     reader.get_by_role('button', name='Next page').click()
@@ -84,13 +107,7 @@ def check_passive_resize(ctx, base, shelf, reader, previous):
 
     reader.set_viewport_size({'width': 1040, 'height': 645})
     reader.wait_for_timeout(1500)  # Allow Readium's reflow and the debounced write.
-    with shelf.expect_download() as download:
-        shelf.get_by_role('button', name='Backup', exact=True).click()
-    with ZipFile(download.value.path()) as archive:
-        [entry] = json.loads(archive.read('backup.json'))['books']
-    stored = shelf.evaluate(READ_JS)
-    for key in ('lastLocator', 'lastOpenedAt', 'progress'):
-        assert stored[key] == entry['book'][key] == latest[key], key
+    check_saved_position(shelf, latest)
 
     # The older reader can still deliberately go back and immediately exit.
     progress = reader.locator('.footer-progress output')
@@ -117,6 +134,10 @@ def locator_flow(browser, base):
     reader.wait_for_function('Boolean(navigator.serviceWorker.controller)')
     reader.get_by_role('button',name='Open Starting Copy').click()
     nxt=reader.get_by_role('button',name='Next page'); expect(nxt).to_be_visible(timeout=15000)
+    parked = ctx.new_page()
+    parked.goto(base)
+    parked.get_by_role('button', name='Open Starting Copy').click()
+    expect(parked.get_by_role('button', name='Previous page')).to_be_visible(timeout=15000)
     reader.get_by_role('button', name='Chapter 2', exact=True).click()
     reader.wait_for_function("""() => Array.from(document.querySelectorAll('.readium-container iframe')).some(
         f => f.contentDocument?.querySelector('#p0') && f.getBoundingClientRect().width > 0)""")
@@ -139,6 +160,7 @@ def locator_flow(browser, base):
         expect(reader.locator('.footer-progress output')).to_have_text(f'{int(100 * expected + 0.5)}%')
         print('Progress matches navigator, IndexedDB and display', expected)
     assert_progress(moved)
+    check_stationary_turn(sender, parked, moved)
     exact=moved['lastLocator']
     part=exact['locations']['progression']
     stamp=1234567890000

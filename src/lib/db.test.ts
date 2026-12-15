@@ -365,6 +365,60 @@ describe("reader save timing", () => {
     expect(await db.books.get(opened.id)).toEqual(saved);
   });
 
+  it("keeps the other window's page on a failed turn, then saves a real chapter change on exit", async () => {
+    const first = Locator.deserialize({
+      href: "one.xhtml", type: "application/xhtml+xml",
+      locations: { position: 1, progression: 0, totalProgression: 0 },
+    })!;
+    const restored = { ...opened, restoreRevision: "restored", lastLocator: undefined, progress: 0 };
+    await db.books.put(restored);
+    const older = startReadingSession(restored);
+    expect(older.positionChanged(first, "layout")).toBe(false);
+    const newer = startReadingSession(restored);
+    newer.positionChanged(latest);
+    await newer.finish();
+    const saved = await db.books.get(opened.id);
+    vi.advanceTimersByTime(1_000);
+    expect(older.positionChanged(Locator.deserialize(first.serialize())!)).toBe(false);
+    await older.persist();
+    expect(await db.books.get(opened.id)).toEqual(saved);
+
+    // Both chapters start at progression zero.
+    expect(older.positionChanged(location(0))).toBe(true);
+    await older.finish();
+    expect(await db.books.get(opened.id)).toMatchObject({ progress: 0.5, lastLocator: location(0).serialize() });
+  });
+
+  it("tracks ignored reflow positions without promoting a pending layout write to navigation", async () => {
+    const fresh = { ...opened, lastLocator: undefined, progress: 0 };
+    await db.books.put(fresh);
+    const first = startReadingSession(fresh);
+    first.positionChanged(location(0.02), "layout");
+    await storage.saveReadingPosition(fresh, latest, 0.53);
+    const saved = await db.books.get(opened.id);
+    expect(first.positionChanged(location(0.02))).toBe(false);
+    await first.persist();
+    expect(await db.books.get(opened.id)).toEqual(saved);
+    expect(first.positionChanged(location(0.01))).toBe(true);
+    expect(first.positionChanged(location(0.012), "layout")).toBe(false);
+    expect(first.positionChanged(location(0.012))).toBe(false);
+    await first.finish();
+    expect(await db.books.get(opened.id)).toMatchObject({ lastLocator: location(0.01).serialize() });
+  });
+
+  it("does not restart the debounce for a repeated page or discard a nearby backward turn", async () => {
+    const session = startReadingSession(opened);
+    using writes = vi.spyOn(storage, "saveReadingPosition");
+    session.positionChanged(latest);
+    vi.advanceTimersByTime(200);
+    expect(session.positionChanged(location(0.06))).toBe(false);
+    vi.advanceTimersByTime(50);
+    expect(writes).toHaveBeenCalledOnce();
+    expect(session.positionChanged(location(0.059))).toBe(true);
+    await session.finish();
+    expect(await db.books.get(opened.id)).toMatchObject({ lastLocator: location(0.059).serialize() });
+  });
+
   it("repairs a legacy chapter-start total on an exact layout echo only", async () => {
     const restored = { ...opened, restoreRevision: "legacy", progress: 0.5 };
     await db.books.put(restored);
