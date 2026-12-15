@@ -118,6 +118,37 @@ it("counts two visible minutes across a half-hour in the background", async () =
   }]);
 });
 
+it("shows saved minutes when a notification overtakes the return to the library", async () => {
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  await openFirst();
+  clock.mockReturnValue(start + 15 * 60_000);
+
+  // Deliver the notification after the return query starts, while React
+  // still has the reader mounted. The notification wins the refresh race.
+  const books = storage.db.books;
+  const query = books.orderBy("lastOpenedAt");
+  const returning = new Promise<void>(resolve => {
+    vi.spyOn(books, "orderBy").mockImplementationOnce(() => {
+      resolve();
+      return query;
+    });
+  });
+  await act(async () => {
+    button("Back to library")!.click();
+    await returning;
+    await refresh();
+  });
+  expect(await reading.getWeeklyReadingMinutes()).toBe(15);
+  expect(document.querySelector(".reading-overview")).toHaveTextContent("In progress15Minutes this week");
+
+  // Opening the same title again must still defer scans on page turns.
+  await openFirst();
+  const history = vi.spyOn(reading, "getWeeklyReadingMinutes");
+  await act(refresh);
+  expect(history).not.toHaveBeenCalled();
+});
+
 it.each([
   { first: 20, away: 8, last: 1, expected: 1 },
   { first: 12, away: 4, last: 3, expected: 15 },

@@ -138,7 +138,10 @@ export default function App() {
   }, [refresh]);
 
   const book = books.find(candidate => candidate.id === selection?.bookId);
-  const refreshOnChange = useEffectEvent(() => refresh(book));
+  // A notification can supersede the return refresh before React renders
+  // the shelf. Only that exact selection has closed, even on a quick reopen.
+  const closedSelection = useRef<LibraryState["selection"]>(undefined);
+  const refreshOnChange = useEffectEvent(() => refresh(selection === closedSelection.current ? undefined : book));
   useEffect(() => subscribeLibraryChanges(refreshOnChange), []);
 
   useEffect(() => {
@@ -356,6 +359,7 @@ export default function App() {
           setInterrupted(rows => [...copies, ...rows]);
         }}
         onBack={(message) => {
+          closedSelection.current = selection;
           setLibrary((state) => ({ ...state, selection: undefined, message }));
           void refresh();
         }}
