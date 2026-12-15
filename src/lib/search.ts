@@ -12,8 +12,41 @@ interface SearchableResource {
   type: string;
   title: string;
   text: string;
+  breaks?: ReadonlySet<number>;
   spineIndex: number;
   spineLength: number;
+}
+
+const wordBreaks = new Set([
+  "br", "hr", "p", "h1", "h2", "h3", "h4", "h5", "h6", "div", "section", "article", "aside", "main",
+  "header", "footer", "address", "blockquote", "pre", "figure", "figcaption", "ol", "ul", "li", "dl", "dt", "dd",
+  "table", "caption", "tr", "td", "th", "details", "summary",
+]);
+
+// Readium anchors quotes against body.textContent. Record where layout adds
+// separation without inserting characters into that text or its locators.
+export function searchBreaks(body: HTMLElement) {
+  const breaks = new Set<number>();
+  let offset = 0;
+  const mark = (node: Node) => {
+    if (node.nodeType === Node.ELEMENT_NODE && wordBreaks.has((node as Element).localName)) breaks.add(offset);
+  };
+  // Walk both edges of each block iteratively, including deeply nested XHTML.
+  let node: Node | null = body.firstChild;
+  while (node) {
+    if (node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE) offset += node.nodeValue!.length;
+    else mark(node);
+    if (node.firstChild) {
+      node = node.firstChild;
+      continue;
+    }
+    while (node !== body && !node.nextSibling) {
+      node = node.parentNode!;
+      mark(node);
+    }
+    node = node === body ? null : node.nextSibling;
+  }
+  return breaks;
 }
 
 // Pass the locale explicitly so engines use the same casing rules for a
@@ -69,7 +102,7 @@ export function findResourceMatches(resource: SearchableResource, query: string,
 
 function prepareResource(resource: SearchableResource, query: string, locale: string) {
   const normalizedQuery = normalizeWhitespace(query).trim();
-  const searchable = normalizeWithSourceMap(resource.text);
+  const searchable = normalizeWithSourceMap(resource.text, resource.breaks);
   const haystack = searchable.text.toLocaleLowerCase(locale);
   const needle = normalizedQuery.length < 2 ? "" : normalizedQuery.toLocaleLowerCase(locale);
   return { resource, searchable, haystack, needle, locale };
@@ -144,26 +177,23 @@ function normalizeWhitespace(value: string) {
   return value.replace(/\s+/g, " ");
 }
 
-function normalizeWithSourceMap(source: string) {
+function normalizeWithSourceMap(source: string, breaks?: ReadonlySet<number>) {
   let text = "";
   const sourceIndexes: number[] = [];
   let inWhitespace = false;
   for (let index = 0; index < source.length; index += 1) {
     const character = source[index];
     if (/\s/u.test(character)) {
-      if (inWhitespace || text.length === 0) continue;
-      text += " ";
-      sourceIndexes.push(index);
       inWhitespace = true;
-    } else {
-      text += character;
-      sourceIndexes.push(index);
-      inWhitespace = false;
+      continue;
     }
-  }
-  if (text.endsWith(" ")) {
-    text = text.slice(0, -1);
-    sourceIndexes.pop();
+    if (text.length && (inWhitespace || breaks?.has(index))) {
+      text += " ";
+      sourceIndexes.push(index - 1);
+    }
+    text += character;
+    sourceIndexes.push(index);
+    inWhitespace = false;
   }
   return { text, sourceIndexes };
 }

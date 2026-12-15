@@ -41,7 +41,7 @@ import { createLibraryBackup, reviewLibraryBackup, type RestoreMode, type Restor
 import { documentFootnote, extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
 import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, readingStatus, type PageTurn } from "./lib/navigation";
 import { adjacentResourceLocator, loadSpeechSegments, SPEECH_BATCH_SIZE, speechInView, SpeechPositionError, type SpeechSegment } from "./lib/read-aloud";
-import { createBookSearch, SEARCH_PAGE_SIZE, type SearchPage } from "./lib/search";
+import { createBookSearch, SEARCH_PAGE_SIZE, searchBreaks, type SearchPage } from "./lib/search";
 import type {
   AnnotationRecord,
   BookRecord,
@@ -2310,10 +2310,11 @@ function useBookSearch(book: BookRecord, open: boolean, navigate: (locator: Loca
     readPage.current = createBookSearch(query, order.length, async (index) => {
       const item = order[index];
       const href = item.href.split("#", 1)[0];
-      const text = await chapterText(book.id, href);
-      if (!text) return;
+      const body = await chapterBody(book.id, href);
+      const text = body?.textContent;
+      if (!body || !text) return;
       return {
-        href, text, type: item.type || "application/xhtml+xml",
+        href, text, breaks: searchBreaks(body), type: item.type || "application/xhtml+xml",
         title: item.title || chapterTitle(book, item.href, index),
         spineIndex: index, spineLength: order.length,
       };
@@ -2603,19 +2604,19 @@ function relativeTime(timestamp: number) {
   return `${years} ${years === 1 ? "year" : "years"} ago`;
 }
 
-async function chapterText(bookId: string, path: string) {
+async function chapterBody(bookId: string, path: string) {
   const record = await db.resources.get([bookId, path]);
   if (!record || !record.mediaType.includes("html")) return;
   const document = new DOMParser().parseFromString(await record.blob.text(), record.mediaType as DOMParserSupportedType);
   document.querySelectorAll("script, style, nav").forEach((element) => element.remove());
-  return document.body?.textContent;
+  return document.body;
 }
 
 async function countBookWords(book: BookRecord) {
   let count = 0;
   for (const item of book.manifest.readingOrder) {
-    const text = await chapterText(book.id, item.href.split("#", 1)[0]);
-    count += text?.trim().split(/\s+/u).filter(Boolean).length ?? 0;
+    const body = await chapterBody(book.id, item.href.split("#", 1)[0]);
+    count += body?.textContent.trim().split(/\s+/u).filter(Boolean).length ?? 0;
   }
   return count;
 }

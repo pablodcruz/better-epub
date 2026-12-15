@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createBookSearch, findResourceMatches } from "./search";
+import { createBookSearch, findResourceMatches, searchBreaks } from "./search";
 
 describe("book search", () => {
   it("returns every occurrence with a precise text locator", () => {
@@ -23,6 +23,44 @@ describe("book search", () => {
   });
 
   const chapter = { href: "chapter.xhtml", type: "application/xhtml+xml", title: "Opening", spineIndex: 1, spineLength: 4 };
+
+  function fromMarkup(html: string) {
+    const { body } = new DOMParser().parseFromString(
+      `<html xmlns="http://www.w3.org/1999/xhtml"><body>${html}</body></html>`, "application/xhtml+xml",
+    );
+    return { ...chapter, text: body.textContent, breaks: searchBreaks(body) };
+  }
+
+  it("separates blocks on both sides without splitting inline words or altering raw locator text", () => {
+    const resource = fromMarkup("İ📖<h2>Blue</h2>sky<div>op<em>en</em><br/><br/>s<span>ky</span></div>now");
+    const [result] = findResourceMatches(resource, "open sky", 100, "en-US");
+    expect(result.snippet).toBe("İ📖 Blue sky open sky now");
+    expect(result.id).toBe("chapter.xhtml:10:17");
+    expect(result.locator.text).toEqual({ before: "İ📖Bluesky", highlight: "opensky", after: "now" });
+    expect(result.locator.locations.progression).toBeCloseTo(10 / 20);
+    expect(findResourceMatches(resource, "opensky")).toHaveLength(0);
+    expect(findResourceMatches(resource, "blue sky")).toHaveLength(1);
+    expect(findResourceMatches(resource, "sky now")).toHaveLength(1);
+    expect(findResourceMatches(resource, "op en")).toHaveLength(0);
+  });
+
+  it("collapses block boundaries with existing whitespace, including across lists and table cells", () => {
+    const resource = fromMarkup("<ul><li>one </li><li>\n two</li></ul><table><tr><td>three</td><td>four</td></tr></table>");
+    const [result] = findResourceMatches(resource, "one two three four");
+    expect(result.snippet).toBe("one two three four");
+    expect(result.locator.text.highlight).toBe("one \n twothreefour");
+  });
+
+  it("keeps the source offsets of a phrase across a paragraph break on the next page of results", async () => {
+    const resource = fromMarkup("<p>open sky.</p>".repeat(50) + "<p>open</p><p>sky.</p>");
+    const read = createBookSearch("open sky", 1, async () => resource);
+    const { signal } = new AbortController();
+    expect(await read(0, signal)).toMatchObject({ complete: false, count: 50 });
+    const page = await read(1, signal);
+    expect(page).toMatchObject({ complete: true, count: 51, offset: 50 });
+    expect(page.results[0].id).toBe("chapter.xhtml:450:457");
+    expect(page.results[0].locator.text.highlight).toBe("opensky");
+  });
 
   it("keeps the exact locators and final hit after a capital dotted I", () => {
     const text = "İstanbul. River bends. River";

@@ -1635,6 +1635,23 @@ async function openBookSearch(first: string, second: string) {
   return { navigator, decorations, submit, click, status };
 }
 
+it("finds phrases across line and paragraph breaks and navigates with the original chapter text", async () => {
+  const { navigator, submit, click, status } = await openBookSearch(
+    "<p>open sky</p><p>open<br>sky</p><p>open</p><p>sky</p><p>op<em>en</em> sky</p>",
+    "<nav>open sky</nav><script>open sky</script><style>open sky</style>",
+  );
+  await submit("open sky");
+  expect(status).toHaveTextContent("4 occurrences");
+  await click(".search-results button:nth-child(3)");
+  expect(navigator.go).toHaveBeenLastCalledWith(expect.objectContaining({
+    href: "one.xhtml",
+    text: expect.objectContaining({ before: "open skyopensky", highlight: "opensky", after: "open sky" }),
+  }), expect.any(Boolean), expect.any(Function));
+  await submit("opensky");
+  expect(document.querySelectorAll(".search-results button")).toHaveLength(0);
+  expect(status).toHaveTextContent("No matches");
+});
+
 it.each([50, 51])("wraps only after the true final search result in a book with %i matches", async count => {
   const { navigator, decorations, submit, click, status } = await openBookSearch("River ".repeat(50), count === 51 ? "The last RIVER." : "Sea.");
   await submit("river");
