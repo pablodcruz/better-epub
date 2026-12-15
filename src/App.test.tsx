@@ -1234,8 +1234,32 @@ it.each([
   expect(await storage.db.books.get(book.id)).toEqual(saved);
 });
 
-it("saves the first deliberate turn after opening from a restored percentage", async () => {
-  const { listeners, initial } = await openRestoredReader(0.75);
+const missingChapter = { href: "OPS/gone.xhtml", type: "application/xhtml+xml", locations: { position: 1, progression: 0.25 } };
+
+it.each([
+  { progress: 0, href: "one.xhtml", part: 0 },
+  { progress: 0.75, href: "two.xhtml", part: 0.5 },
+])("uses restored progress $progress when the saved chapter is missing without overwriting it", async ({ progress, href, part }) => {
+  const { listeners, initial } = await openRestoredReader(progress, missingChapter);
+  expect(initial?.href).toBe(href);
+  expect(initial?.locations.progression).toBe(part);
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent(`${progress * 100}%`);
+
+  await act(async () => listeners.positionChanged(initial!.copyWithLocations({ progression: 0.4 })));
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toMatchObject({ progress, lastLocator: missingChapter });
+});
+
+it("prefers a restored chapter with a fragment over conflicting progress", async () => {
+  const { initial } = await openRestoredReader(0.75, { ...missingChapter, href: "one.xhtml#heading" });
+  expect(initial?.href).toBe("one.xhtml");
+  expect(initial?.locations.fragments).toEqual(["heading"]);
+  expect(initial?.locations.progression).toBe(0.25);
+});
+
+it.each([undefined, missingChapter])("saves the first deliberate turn after opening from a restored percentage with locator %j", async lastLocator => {
+  const { listeners, initial } = await openRestoredReader(0.75, lastLocator);
   const next = initial!.copyWithLocations({ progression: 0.6 });
   await act(async () => {
     button("Next page")!.click();

@@ -993,7 +993,11 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         const positions = createPositions(book);
         // A restored percentage is only a starting estimate. Keep it out
         // of storage until the reader deliberately changes pages.
-        const saved = book.lastLocator && Locator.deserialize(book.lastLocator);
+        let saved = book.lastLocator && Locator.deserialize(book.lastLocator);
+        // Readium cannot open a saved chapter absent from the rebuilt EPUB.
+        if (book.restoreRevision && saved && publication.readingOrder.findIndexWithHref(saved.href) < 0) {
+          saved = undefined;
+        }
         const initialPosition = saved
           ?? (book.restoreRevision && book.progress > 0 ? locatorAtProgress(book, book.progress) : undefined)
           ?? positions[0];

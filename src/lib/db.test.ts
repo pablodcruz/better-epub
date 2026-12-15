@@ -519,6 +519,28 @@ describe("reader save timing", () => {
     expect(await db.books.get(opened.id)).toMatchObject({ lastLocator: location(0.059).serialize() });
   });
 
+  it.each([
+    { href: "two.xhtml#p24", progress: 0.75 },
+    { href: "two.xhtml", progress: 0.75 },
+    { href: "one.xhtml", progress: 0.5 }, // Position 2 does not identify this chapter.
+  ])("keeps the restored total for $href on an exact layout echo until a real turn", async ({ href, progress }) => {
+    const lastLocator = {
+      href, type: "application/xhtml+xml",
+      locations: { position: 2, progression: 0.25, totalProgression: progress },
+    };
+    const restored = { ...opened, restoreRevision: "restored", progress, lastLocator };
+    await db.books.put(restored);
+    const session = startReadingSession(restored);
+    session.positionChanged(Locator.deserialize(lastLocator)!, "layout");
+    await session.persist();
+    expect(await db.books.get(restored.id)).toEqual(restored);
+
+    const next = location(0.6);
+    session.positionChanged(next, "navigation");
+    await session.finish();
+    expect(await db.books.get(restored.id)).toMatchObject({ progress: 0.8, lastLocator: next.serialize() });
+  });
+
   it("repairs a legacy chapter-start total on an exact layout echo only", async () => {
     const restored = { ...opened, restoreRevision: "legacy", progress: 0.5 };
     await db.books.put(restored);

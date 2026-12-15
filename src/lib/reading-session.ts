@@ -98,7 +98,12 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
     // A remount can report several new page boundaries before any input.
     // Only an exact echo can repair an older chapter-start percentage.
     if (source === "layout" && (book.lastLocator || book.restoreRevision)) {
-      if (!saved || book.progress !== saved.locations.totalProgression || !saved.locations.progression
+      if (!saved) return false;
+      const order = book.manifest.readingOrder;
+      const { position, progression, totalProgression } = saved.locations;
+      if (!position || !Number.isInteger(position) || order[position - 1]?.href !== saved.href
+        || !progression || progression < 0 || progression > 1
+        || totalProgression !== (position - 1) / order.length || book.progress !== totalProgression
         || JSON.stringify(saved.serialize()) !== JSON.stringify(locator.serialize())) return false;
     }
     // Debounce storage only. The session must already know the displayed page.
