@@ -43,6 +43,8 @@ If another tab restores, replaces or removes a book while you edit a note, choos
 
 To move just one title with its saved reading data, choose **Back up book** on its shelf card. This also lets you save books separately when their combined metadata, notes, and history exceed the 10 MiB limit. The same limits apply to each backup. Use **Restore** to review either kind of `.betterepub-backup` file. The original EPUB download contains only the book itself.
 
+When a restored book has a saved percentage but no exact page, the reader estimates where to open using the progress slider’s chapter scale. A saved page takes priority. Turning a page saves your new position.
+
 Before replacing books, check the restore review for differences in the EPUB files and for local notebook entries or reading sessions that would change or disappear. Even when both copies show the same session count, an older backup can replace a longer session with a shorter one. The review compares the files on this device, even when titles and file sizes match. It warns you if a comparison is unavailable, for example when the ZIP compresses the EPUB or the original is missing. Cancel to back up the current copy first. If the backup also contains missing titles, **Keep existing books** adds only those titles.
 
 The optional discovery shelf is the only feature that fetches from another origin. A selected public-domain EPUB is downloaded directly from Standard Ebooks into the browser and then follows the same local import path as a file selected from disk. Better ePub does not send the local library or reading activity to that provider.

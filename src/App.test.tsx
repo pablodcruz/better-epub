@@ -1022,12 +1022,66 @@ it("keeps a pending save once when a restore wins the write lock", async () => {
   expect(await storage.db.annotations.toArray()).toEqual([note]);
 });
 
+function mockReaderNavigator() {
+  vi.stubGlobal("navigator", { serviceWorker: { ready: Promise.resolve(), controller: {} } });
+  return vi.spyOn(readium, "EpubNavigator").mockImplementation(function () {
+    return { load: async () => {}, applyDecorations: () => {}, goForward: () => {}, destroy: () => {} } as unknown as readium.EpubNavigator;
+  });
+}
+
+async function openRestoredReader(progress: number, lastLocator?: BookRecord["lastLocator"], chapters = ["one.xhtml", "two.xhtml"]) {
+  const navigator = mockReaderNavigator();
+  const readingOrder = chapters.map(href => ({ href, type: "application/xhtml+xml" }));
+  await storage.db.books.put({ ...book, manifest: { ...book.manifest, readingOrder }, progress, lastLocator, restoreRevision: "reviewed" });
+  await act(refresh);
+  await openFirst();
+  await act(settleReader);
+  const [, , listeners, , initial] = navigator.mock.calls[0];
+  return { listeners, initial, readingOrder };
+}
+
+it.each([
+  { progress: 0, chapter: 1, part: 0 },
+  { progress: 0.5, chapter: 2, part: 0 },
+  { progress: 0.75, chapter: 2, part: 0.5 },
+  { progress: 1, chapter: 2, part: 0.999998 },
+  { progress: 0.75, chapter: 1, part: 0.25, exact: true },
+])("opens a restored book at $progress with chapter $chapter and part $part", async ({ progress, chapter, part, exact }) => {
+  const lastLocator = exact ? { href: "one.xhtml", type: "application/xhtml+xml", locations: { position: 1, progression: part } } : undefined;
+  const { listeners, initial, readingOrder } = await openRestoredReader(progress, lastLocator);
+  expect(initial?.href).toBe(readingOrder[chapter - 1].href);
+  expect(initial?.locations.position).toBe(chapter);
+  expect(initial?.locations.progression).toBeCloseTo(part, 7);
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent(exact ? "13%" : `${progress * 100}%`);
+
+  // Layout changes must never promote an estimate into an exact page.
+  const saved = await storage.db.books.get(book.id);
+  await act(async () => listeners.positionChanged(initial!.copyWithLocations({ progression: 0.4 })));
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toEqual(saved);
+});
+
+it("saves the first deliberate turn after opening from a restored percentage", async () => {
+  const { listeners, initial } = await openRestoredReader(0.75);
+  const next = initial!.copyWithLocations({ progression: 0.6 });
+  await act(async () => {
+    button("Next page")!.click();
+    listeners.positionChanged(next);
+  });
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.8, lastLocator: next.serialize() });
+});
+
+it("does not invent a location for a restored percentage with no chapters", async () => {
+  const { initial } = await openRestoredReader(0.75, undefined, []);
+  expect(initial).toBeUndefined();
+});
+
 it("keeps a changed optional note on selected text after removal", async () => {
   mockDialogs();
-  vi.stubGlobal("navigator", { serviceWorker: { ready: Promise.resolve(), controller: {} } });
-  const navigator = vi.spyOn(readium, "EpubNavigator").mockImplementation(function () {
-    return { load: async () => {}, applyDecorations: () => {}, destroy: () => {} } as unknown as readium.EpubNavigator;
-  });
+  const navigator = mockReaderNavigator();
   await storage.db.books.put({ ...book, manifest: { ...book.manifest, readingOrder: [note.locator] } });
   await act(refresh);
   await openFirst();

@@ -960,7 +960,12 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         const publication = createPublication(book);
         publicationRef.current = publication;
         const positions = createPositions(book);
-        const initialPosition = book.lastLocator ? Locator.deserialize(book.lastLocator) : positions[0];
+        // A restored percentage is only a starting estimate. Keep it out
+        // of storage until the reader deliberately changes pages.
+        const saved = book.lastLocator && Locator.deserialize(book.lastLocator);
+        const initialPosition = saved
+          ?? (book.restoreRevision && book.progress > 0 ? locatorAtProgress(book, book.progress) : undefined)
+          ?? positions[0];
         const wiredDocuments = new WeakSet<Document>();
         const labelFrames = () => {
           navigatorContainer.current?.querySelectorAll("iframe").forEach((frame, index) => {
@@ -1474,18 +1479,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   const rightToLeft = book.manifest.metadata.readingProgression === "rtl";
   const remainingMinutes = wordCount > 0 ? Math.max(1, Math.ceil((wordCount * (1 - progress)) / 225)) : 0;
   const seekToProgress = (nextProgress: number) => {
-    const items = book.manifest.readingOrder;
-    if (!items.length) return;
-    const bounded = Math.min(0.999999, Math.max(0, nextProgress));
-    const exactIndex = bounded * items.length;
-    const index = Math.min(items.length - 1, Math.floor(exactIndex));
-    const item = items[index];
-    const locator = Locator.deserialize({
-      href: item.href.split("#", 1)[0],
-      type: item.type || "application/xhtml+xml",
-      title: item.title || chapterTitle(book, item.href, index),
-      locations: { progression: exactIndex - index, totalProgression: bounded, position: index + 1 },
-    });
+    const locator = locatorAtProgress(book, nextProgress);
     if (locator) navigateToLocator(locator);
   };
   const turnPage = (direction: PageTurn) => {
@@ -2143,6 +2137,21 @@ async function ensureServiceWorkerControl() {
       window.clearTimeout(timeout);
       resolve();
     }, { once: true });
+  });
+}
+
+function locatorAtProgress(book: BookRecord, progress: number) {
+  const items = book.manifest.readingOrder;
+  if (!items.length || !Number.isFinite(progress)) return;
+  const bounded = Math.min(0.999999, Math.max(0, progress));
+  const exactIndex = bounded * items.length;
+  const index = Math.min(items.length - 1, Math.floor(exactIndex));
+  const item = items[index];
+  return Locator.deserialize({
+    href: item.href.split("#", 1)[0],
+    type: item.type || "application/xhtml+xml",
+    title: item.title || chapterTitle(book, item.href, index),
+    locations: { progression: exactIndex - index, totalProgression: bounded, position: index + 1 },
   });
 }
 
