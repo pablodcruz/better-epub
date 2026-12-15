@@ -2621,6 +2621,132 @@ it("keeps additions from overlapping imports but only shows the last selected fi
   expect(reviewButton("Review skipped changes")).toBeUndefined();
 });
 
+function notebookFile(name: string, entries: typeof note[]) {
+  const data = name.endsWith(".annotations")
+    ? notebooks.createAnnotationArchive(book, entries)
+    : notebooks.createAnnotationExport(book, entries, "json");
+  return new File([data.content], name);
+}
+
+async function delayRead(file: File) {
+  const bytes = await file.arrayBuffer();
+  let release!: () => void;
+  vi.spyOn(file, "arrayBuffer").mockReturnValueOnce(new Promise(resolve => { release = () => resolve(bytes); }));
+  return () => act(async () => {
+    release();
+    await settleReader();
+  });
+}
+
+const importWarning = () => document.querySelector(".notes-panel [role=alert]");
+const importStatus = () => document.querySelector(".notes-panel [role=status]");
+
+it.each([
+  ["json", "JSON", "last"],
+  ["annotations", ".annotations", "first"],
+])("reports a damaged %s part that finishes %s without disturbing the latest review", async (extension, label, order) => {
+  await openNotes();
+  const first = notebookFile(`private-part-1-of-2.${extension}`, [{ ...note, id: "first", note: "Private first" }]);
+  const broken = new File([first.slice(0, -1)], first.name);
+  const second = notebookFile(`private-part-2-of-2.${extension}`, [
+    { ...note, note: "Latest change" }, { ...note, id: "second", note: "Second part" },
+  ]);
+  const finishFailure = await delayRead(broken);
+  const finishSuccess = order === "first" && await delayRead(second);
+  await importFile(broken);
+  await importFile(second);
+  if (finishSuccess) {
+    await finishFailure();
+    expect(importWarning()).toHaveTextContent("selection 1");
+    await finishSuccess();
+  }
+  await vi.waitFor(() => expect(reviewButton("Review skipped changes")).toBeVisible());
+  await act(async () => reviewButton("Review skipped changes")!.click());
+  if (!finishSuccess) await finishFailure();
+
+  expect(importStatus()).toHaveTextContent("1 annotation imported. 1 skipped.");
+  expect(document.querySelector('[aria-label="Incoming note"]')).toHaveValue("Latest change");
+  expect(importWarning()).toHaveTextContent(`Import failed for selection 1 (${label} part 1 of 2)`);
+  expect(importWarning()).toHaveTextContent("Use Import to try again");
+  expect(document.querySelector(".notes-panel")).not.toHaveTextContent(/private|part 2 of 2/i);
+  expect(await storage.db.annotations.count()).toBe(2);
+
+  await importFile(first);
+  await vi.waitFor(() => expect(importStatus()).toHaveTextContent("1 annotation imported."));
+  expect(importWarning()).toBeNull();
+  expect(reviewButton("Review skipped changes")).toBeUndefined();
+  await importFile(first);
+  await vi.waitFor(() => expect(importStatus()).toHaveTextContent("0 annotations imported. 1 skipped."));
+  expect(document.querySelectorAll(".annotation-card")).toHaveLength(3);
+  expect(await storage.db.annotations.count()).toBe(3);
+});
+
+it("resolves only matching part failures on a skipped retry, even before a slow failure arrives", async () => {
+  await openNotes();
+  const names = ["a-part-1-of-2.json", "b-part-1-of-2.json", "a-part-1-of-2.annotations"];
+  const failures = names.map(name => new File(["{"], name));
+  const finish = await Promise.all(failures.map(delayRead));
+  for (const file of failures) await importFile(file);
+  await importFile(notebookFile(names[0], [note]));
+  await vi.waitFor(() => expect(importStatus()).toHaveTextContent("0 annotations imported. 1 skipped."));
+  for (const release of finish) await release();
+  expect(importWarning()).not.toHaveTextContent("selection 1");
+  expect(importWarning()).toHaveTextContent("selection 2 (JSON part 1 of 2)");
+  expect(importWarning()).toHaveTextContent("selection 3 (.annotations part 1 of 2)");
+
+  await importFile(new File(["{"], names[1]));
+  await vi.waitFor(() => expect(importStatus()).toHaveTextContent("not valid JSON"));
+  expect(importWarning()).toHaveTextContent("selection 2");
+  await importFile(notebookFile(names[1], [note]));
+  await vi.waitFor(() => expect(importWarning()).not.toHaveTextContent("selection 2"));
+  expect(importWarning()).toHaveTextContent("selection 3");
+  expect(await storage.db.annotations.toArray()).toEqual([note]);
+
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(button("Open Other")).toBeVisible());
+  await act(async () => button("Open Other")!.click());
+  await vi.waitFor(() => expect(reader()).toHaveTextContent("Other"));
+  await act(async () => button("Notes")!.click());
+  expect(document.querySelector(".notes-panel")).toBeVisible();
+  expect(importWarning()).toBeNull();
+});
+
+it("keeps ambiguous same-name failures private and dismissible", async () => {
+  await openNotes();
+  const slow = new File([], "notes.json");
+  let fail!: () => void;
+  vi.spyOn(slow, "arrayBuffer").mockReturnValueOnce(new Promise((_, reject) => {
+    fail = () => reject(new Error("Private read error"));
+  }));
+  await importFile(slow);
+  await importFile(notebookFile("notes.json", [note]));
+  await vi.waitFor(() => expect(importStatus()).toHaveTextContent("0 annotations imported. 1 skipped."));
+  await act(async () => fail());
+  expect(importWarning()).toHaveTextContent("Import failed for selection 1.");
+  expect(document.querySelector(".notes-panel")).not.toHaveTextContent(/private|notes.json/i);
+  await act(async () => reviewButton("Dismiss import warnings")!.click());
+  expect(importWarning()).toBeNull();
+  expect(reviewButton("Import")).toHaveFocus();
+  expect(importStatus()).toHaveTextContent("0 annotations imported. 1 skipped.");
+});
+
+it("keeps the latest error actionable when an earlier success arrives with private changes", async () => {
+  await openNotes();
+  const slow = notebookFile("notes.json", [
+    { ...note, note: "Private difference" }, { ...note, id: "new", note: "Added" },
+  ]);
+  const finish = await delayRead(slow);
+  await importFile(slow);
+  await importFile(new File(["bad"], "part.annotations"));
+  await vi.waitFor(() => expect(importStatus()).toHaveTextContent(/damaged.*Nothing was imported.*Try another copy/));
+  await finish();
+  await vi.waitFor(() => expect(document.querySelectorAll(".annotation-card")).toHaveLength(2));
+  expect(importStatus()).toHaveTextContent(/damaged.*Try another copy/);
+  expect(reviewButton("Review skipped changes")).toBeUndefined();
+  expect(document.querySelector(".notes-panel")).not.toHaveTextContent("Private difference");
+  expect(importWarning()).toBeNull();
+});
+
 async function clickExport(format: string) {
   const actions = document.querySelectorAll<HTMLElement>(".export-row > *");
   await act(async () => {

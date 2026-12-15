@@ -889,6 +889,19 @@ type UnsavedDraft = AnnotationDraft & { id: string; reason: string };
 type InterruptedDraft = { id: string; title: string; selection: LibraryState["selection"]; draft: AnnotationDraft };
 type AnnotationEdit = { expected: AnnotationRecord; draft: AnnotationDraft | null; pending: boolean };
 type NotebookReview = { request: number; differences: NotebookDifference[] };
+type ImportFailure = { request: number; part?: { name: string; label: string } };
+type ImportFailures = { recent: ImportFailure[]; more?: boolean };
+const MAX_IMPORT_FAILURES = 5;
+
+// Only use the numeric suffix from createAnnotationDownloads in the UI.
+// Different exports can have the same part number, so match the full name on retry.
+function notebookPart(name: string) {
+  const match = /-part-([1-9]\d{0,5})-of-([1-9]\d{0,5})\.(json|annotations)$/i.exec(name);
+  if (!match || Number(match[2]) < 2 || Number(match[1]) > Number(match[2])) return;
+  const format = match[3].toLowerCase() === "json" ? "JSON" : ".annotations";
+  return { name, label: `${format} part ${match[1]} of ${match[2]}` };
+}
+
 type ChangeAnnotation = (expected: AnnotationRecord, draft: AnnotationDraft | null) => void;
 type ReaderViewProps = {
   book: BookRecord;
@@ -986,6 +999,8 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const importRequest = useRef(0);
+  const pendingParts = useRef(new Map<string, number>());
+  const [importFailures, setImportFailures] = useState<ImportFailures>({ recent: [] });
   const [notebookReview, setNotebookReview] = useState<NotebookReview>();
   const [stale, setStale] = useState(false);
   const reportStale = () => {
@@ -1503,11 +1518,32 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
 
   const handleAnnotationImport = async (file: File) => {
     const request = ++importRequest.current;
+    const part = notebookPart(file.name);
+    if (part) pendingParts.current.set(part.name, request);
+    // Keep reminders separate from the latest result. Never retain earlier
+    // errors, file contents or comparisons, even when an import fails to save.
+    const finishImport = (failed: boolean) => {
+      if (part) {
+        // A newer attempt for this part owns its outcome, even if already finished.
+        if (pendingParts.current.get(part.name) !== request) return;
+        pendingParts.current.delete(part.name);
+      }
+      // The latest error has its own actionable notice. Only a successful
+      // retry (including an all-skipped import) resolves an existing reminder.
+      if (failed && request === importRequest.current) return;
+      if (!failed && !part) return;
+      setImportFailures(current => {
+        const recent = current.recent.filter(entry => !part || entry.part?.name !== part.name);
+        if (failed) recent.push({ request, part });
+        return { recent: recent.slice(-MAX_IMPORT_FAILURES), more: current.more || recent.length > MAX_IMPORT_FAILURES };
+      });
+    };
     setNotebookReview(undefined);
     setNotice("");
     try {
       const imported = await importAnnotations(file, book);
       const result = await saveImportedAnnotations(book, imported);
+      finishImport(false);
       if (!result) return reportStale();
       const { annotations, added, skipped, differences } = result;
       setAnnotations(current => {
@@ -1515,8 +1551,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         const visible = new Set(current.map(row => row.id));
         return [...current, ...annotations.filter(row => !visible.has(row.id))];
       });
-      // Multiple parts may finish out of order. Only the last selection
-      // can show a notice or make private comparison text available.
+      // Only the last selection can make private comparison text available.
       if (request !== importRequest.current) return;
       let summary = `${added} ${added === 1 ? "annotation" : "annotations"} imported.`;
       if (skipped) summary += ` ${skipped} skipped. Existing entries kept.`;
@@ -1526,6 +1561,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
       }
       setNotice(summary);
     } catch (reason) {
+      finishImport(true);
       if (request !== importRequest.current) return;
       setNotice(reason instanceof Error ? reason.message : "The annotations could not be imported.");
     }
@@ -1796,6 +1832,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
             }} edits={edits} onDraftChange={changeDraft} onChange={updateAnnotation} onImport={handleAnnotationImport} book={book}
+              importFailures={importFailures} onDismissFailures={() => setImportFailures({ recent: [] })}
               review={notebookReview} onDismissReview={() => setNotebookReview(undefined)}
               unsavedDrafts={unsavedDrafts} onDismiss={(id) => setUnsavedDrafts((drafts) => drafts.filter((draft) => draft.id !== id))} />}
             {panel === "appearance" && preferences && <AppearancePanel preferences={preferences} onChange={updatePreferences} />}
@@ -1906,7 +1943,7 @@ function TocItems({ items, onNavigate }: { items: ManifestLinkJson[]; onNavigate
   );
 }
 
-function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDraftChange, onChange, onImport, review, onDismissReview, unsavedDrafts, onDismiss }: {
+function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDraftChange, onChange, onImport, importFailures, onDismissFailures, review, onDismissReview, unsavedDrafts, onDismiss }: {
   book: BookRecord;
   annotations: AnnotationRecord[];
   stale: boolean;
@@ -1916,6 +1953,8 @@ function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDra
   onDraftChange: ChangeAnnotation;
   onChange: ChangeAnnotation;
   onImport: (file: File) => void;
+  importFailures: ImportFailures;
+  onDismissFailures: () => void;
   review?: NotebookReview;
   onDismissReview: () => void;
   unsavedDrafts: UnsavedDraft[];
@@ -2001,6 +2040,19 @@ function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDra
         if (file) onImport(file);
       }} />
       {notice && <p className="panel-notice" role="status">{notice}</p>}
+      {!stale && (importFailures.recent.length > 0 || importFailures.more) && <div className="panel-notice">
+        <div role="alert">
+          {importFailures.recent.map(({ request, part }) => (
+            <div key={request}>Import failed for selection {request}{part && ` (${part.label})`}.</div>
+          ))}
+          {importFailures.more && <div>Other imports also failed. Check your earlier files.</div>}
+          Keep the originals. Use Import to try again with a complete copy.
+        </div>
+        <button type="button" className="text-button" onClick={() => {
+          onDismissFailures();
+          importButton.current?.focus();
+        }}>Dismiss import warnings</button>
+      </div>}
       {!stale && review && <SkippedChanges key={review.request} differences={review.differences} onDismiss={() => {
         onDismissReview();
         importButton.current?.focus();
