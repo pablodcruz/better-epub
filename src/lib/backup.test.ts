@@ -589,6 +589,53 @@ describe("library backup", () => {
     expect(review.books[0].incoming.progress).toBe(0.625);
   });
 
+  it.each(["library", "single book"])("keeps reviewed progress across transfers with a %s backup", async scope => {
+    const { archive, states } = await pair(true);
+    const lastLocator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml",
+      locations: { position: 2, progression: 0.98, totalProgression: 0.5 } };
+    const book = { ...states[0].book, manifest: undefined, progress: 0.5, lastLocator };
+    const first = await reviewLibraryBackup(archive(false, [{ ...states[0], book }]));
+    expect(first.books[0].incoming.progress).toBe(0.5);
+    await first.confirm();
+    const local = (await db.books.get("first"))!;
+    expect(local).toMatchObject({ progress: 0.5, lastLocator });
+    const bytes = await makeEpub("backup-book", "Backup Book", true).arrayBuffer();
+    await db.resources.update([local.id, "__source__.epub"], { blob: new NodeBlob([bytes]) as unknown as Blob });
+    const backup = await createLibraryBackup(scope === "library" ? undefined : local);
+    const [entry] = JSON.parse(strFromU8(unzipSync(new Uint8Array(backup.bytes))["backup.json"])).books;
+    expect(entry.book).toMatchObject({ progress: 0.5, lastLocator });
+    expect(entry.book.manifest).toEqual(local.manifest);
+    expect(entry.book).not.toHaveProperty("importRevision");
+    expect(entry.book).not.toHaveProperty("restoreRevision");
+    expect(JSON.stringify(entry)).not.toContain(local.restoreRevision!);
+
+    const review = await reviewLibraryBackup(new File([backup.bytes], backup.name));
+    expect(review.books[0].local?.progress).toBe(0.5);
+    expect(review.books[0].incoming.progress).toBe(0.5);
+    expect(await db.books.get("first")).toEqual(local);
+
+    // The prior review is no reason to trust an order that differs from the EPUB.
+    entry.book.manifest.readingOrder[0].href = "other.xhtml";
+    await expect(restoreLibraryBackup(archive(false, [states[1], entry]))).rejects.toThrow(/reading order/);
+    expect(await db.books.get("second")).toBeUndefined();
+    expect(await db.books.get("first")).toEqual(local);
+
+    await review.confirm();
+    const restored = (await db.books.get("first"))!;
+    expect(restored).toMatchObject({ progress: 0.5, lastLocator });
+    const next = Locator.deserialize(lastLocator)!.copyWithLocations({ progression: 0.4, totalProgression: 0.7 });
+    expect(await saveReadingPosition(restored, next, 0.7)).toBe(true);
+    expect(await db.books.get("first")).toMatchObject({ progress: 0.7, lastLocator: next.serialize() });
+  });
+
+  it("rejects malformed flags for reviewed progress across transfers before changing any book", async () => {
+    const { archive, states, expectLocalIntact } = await pair();
+    const file = archive(false, [states[0], { ...states[1], reviewedProgress: "true" }]);
+    await expect(reviewLibraryBackup(file)).rejects.toThrow(/reviewed progress/i);
+    await expect(restoreLibraryBackup(file)).rejects.toThrow(/reviewed progress/i);
+    await expectLocalIntact();
+  });
+
   it("rolls back when the reviewed correction depends on a different EPUB reading order", async () => {
     const { archive, states, expectLocalIntact } = await pair();
     const book = states[1].book;

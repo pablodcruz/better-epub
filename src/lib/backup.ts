@@ -18,6 +18,7 @@ const MAX_EPUB_BYTES = 250 * 1024 * 1024;
 interface BackupBookState {
   source: string;
   book: BookRecord;
+  reviewedProgress?: boolean;
   annotations: AnnotationRecord[];
   preferences: ReaderPreferencesRecord;
   sessions?: ReadingSessionRecord[];
@@ -76,7 +77,7 @@ export async function createLibraryBackup(selected?: BookRecord) {
     }
     const entries: { state: BackupBookState; blob: Blob }[] = [];
 
-    for (const { importRevision: _import, restoreRevision: _restore, ...book } of books) {
+    for (const { importRevision: _import, restoreRevision, ...book } of books) {
       const [source, annotations, storedPreferences, sessions] = await Promise.all([
         db.resources.get([book.id, "__source__.epub"]),
         db.annotations.where("bookId").equals(book.id).toArray(),
@@ -88,6 +89,9 @@ export async function createLibraryBackup(selected?: BookRecord) {
         state: {
           source: `books/${book.id}.epub`,
           book,
+          // A rebuilt reading order can make previously uncertain progress look
+          // correctable. Preserve the prior decision without exporting local IDs.
+          reviewedProgress: restoreRevision && legacyPageProgress(book) !== undefined ? true : undefined,
           annotations,
           preferences: withScreenReaderLayout(storedPreferences ?? { bookId: book.id, ...DEFAULT_PREFERENCES }),
           sessions,
@@ -157,7 +161,7 @@ async function readBackup(file: File, metadataOnly: boolean) {
   return { archive, manifest, text };
 }
 
-function copyProgress(book: BookRecord, imported?: BookRecord) {
+function copyProgress({ book, reviewedProgress }: Pick<BackupBookState, "book" | "reviewedProgress">, imported?: BookRecord) {
   const corrected = legacyPageProgress(book);
   if (corrected === undefined) return clamp(finiteNumber(book.progress, 0), 0, 1);
 
@@ -169,13 +173,14 @@ function copyProgress(book: BookRecord, imported?: BookRecord) {
     link.href !== actual[i].href || link.type !== actual[i].type))) {
     throw new Error("The EPUB reading order does not match the backup, so the saved position is uncertain. Nothing was restored.");
   }
-  return corrected;
+  return reviewedProgress === true ? book.progress : corrected;
 }
 
-function describeCopy(book: BookRecord, annotations: AnnotationRecord[], sessions: ReadingSessionRecord[]) {
+function describeCopy(state: Pick<BackupBookState, "book" | "reviewedProgress" | "annotations" | "sessions">) {
+  const { book, annotations, sessions = [] } = state;
   return {
     title: book.title,
-    progress: copyProgress(book),
+    progress: copyProgress(state),
     ...(book.manuallyFinished && { manuallyFinished: true }),
     annotations: annotations.length,
     notes: annotations.filter(row => row.type === "note" || row.note).length,
@@ -253,8 +258,8 @@ async function inspectBook(state: BackupBookState, phase: "review" | "confirm") 
     fingerprint: new Uint8Array(digest).join(","),
     summary: {
       id,
-      local: book ? describeCopy(book, annotations, sessions) : undefined,
-      incoming: describeCopy(state.book, state.annotations, state.sessions ?? []),
+      local: book ? describeCopy({ book, annotations, sessions }) : undefined,
+      incoming: describeCopy(state),
       ...(changes && { notebookChanges: changes }),
     },
   };
@@ -354,7 +359,7 @@ async function restoreBook(
     restoreRevision,
     importedAt: finiteNumber(state.book.importedAt, imported.book.importedAt),
     lastOpenedAt: finiteNumber(state.book.lastOpenedAt, imported.book.lastOpenedAt),
-    progress: copyProgress(state.book, imported.book),
+    progress: copyProgress(state, imported.book),
     ...(state.book.manuallyFinished && { manuallyFinished: true }),
     lastLocator,
   };
@@ -458,6 +463,9 @@ function parseManifest(source: string): BackupManifest {
     if (typeof state.book.title !== "string" || !state.book.title.trim()) throw new Error("A backup book has no title.");
     if (state.book.manuallyFinished !== undefined && typeof state.book.manuallyFinished !== "boolean") {
       throw new Error(`The finish status for “${state.book.title}” is invalid. Nothing was restored.`);
+    }
+    if (state.reviewedProgress !== undefined && typeof state.reviewedProgress !== "boolean") {
+      throw new Error(`The reviewed progress flag for “${state.book.title}” is invalid. Nothing was restored.`);
     }
     // Only the local database can identify an imported or restored copy.
     delete state.book.importRevision;
