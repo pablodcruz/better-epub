@@ -198,6 +198,27 @@ function locatorKey(locator: AnnotationRecord["locator"]) {
     : Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])));
 }
 
+function savedLocator(value: BookRecord["lastLocator"]) {
+  return typeof value?.href === "string" && typeof value.type === "string" ? Locator.deserialize(value) : undefined;
+}
+
+function positionKey(locator: Locator) {
+  const locations = locator.locations.serialize();
+  // Old readers can report the chapter start as the total even when
+  // the chapter and the position within it identify the same page.
+  if (locations.position !== undefined && locations.progression !== undefined) delete locations.totalProgression;
+  const text = locator.text?.highlight ? locator.text.serialize() : undefined;
+  return locatorKey({ href: locator.href, locations, text });
+}
+
+function positionWarning(local: BookRecord, incoming: BookRecord): "removed" | "changed" | undefined {
+  const current = savedLocator(local.lastLocator);
+  if (!current) return;
+  const next = savedLocator(incoming.lastLocator);
+  if (!next) return "removed";
+  if (positionKey(current) !== positionKey(next)) return "changed";
+}
+
 function sameEntry(a: AnnotationRecord, b: AnnotationRecord) {
   return a.type === b.type && (a.note ?? "") === (b.note ?? "") && (a.quote ?? "") === (b.quote ?? "")
     && a.color === b.color && JSON.stringify(a.tags ?? []) === JSON.stringify(b.tags ?? [])
@@ -276,6 +297,7 @@ async function inspectBook(state: BackupBookState, phase: "review" | "confirm") 
   const bytes = new TextEncoder().encode(JSON.stringify([book, annotations, sessions, preferences]));
   const digest = await Dexie.waitFor(crypto.subtle.digest("SHA-256", bytes));
   const changes = phase === "review" && annotations.length > 0 && notebookChanges(annotations, state.annotations);
+  const position = phase === "review" && book && positionWarning(book, state.book);
   const history = phase === "review" && sessions.length > 0 && sessionChanges(sessions.length, incomingSessions, sessionOwners);
   return {
     fingerprint: new Uint8Array(digest).join(","),
@@ -283,6 +305,7 @@ async function inspectBook(state: BackupBookState, phase: "review" | "confirm") 
       id,
       local: book ? describeCopy({ book, annotations, sessions }) : undefined,
       incoming: describeCopy(state),
+      ...(position && { positionWarning: position }),
       ...(changes && { notebookChanges: changes }),
       ...(history && { sessionChanges: history }),
     },
@@ -404,9 +427,7 @@ async function restoreBook(
   }
   const bookId = state.book.id;
   const locator = state.book.lastLocator;
-  const lastLocator = typeof locator?.href === "string" && typeof locator.type === "string" && Locator.deserialize(locator)
-    ? locator
-    : undefined;
+  const lastLocator = savedLocator(locator) ? locator : undefined;
   const restoredBook: BookRecord = {
     ...imported.book,
     id: bookId,

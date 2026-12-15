@@ -425,6 +425,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
   const additions = review.books.length - matches;
   const warnings = new Intl.ListFormat("en").format([
     review.books.some(book => book.local && book.sourceWarning) && "EPUB",
+    review.books.some(book => book.positionWarning) && "reading position",
     review.books.some(book => book.notebookChanges) && "notebook",
     review.books.some(book => book.sessionChanges) && "reading history",
   ].filter(label => label !== false));
@@ -464,7 +465,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
           {!keepExisting && warnings && <strong> Check the {warnings} warnings below before restoring.</strong>}
         </p>
         <ul>
-          {review.books.map(({ id, local, incoming, sourceWarning, notebookChanges, sessionChanges }) => (
+          {review.books.map(({ id, local, incoming, sourceWarning, positionWarning, notebookChanges, sessionChanges }) => (
             <li key={id}>
               <strong>{local ? keepExisting ? "Keep" : "Replace" : "Add"} “<bdi>{local?.title ?? incoming.title}</bdi>”</strong>
               {local && !keepExisting && sourceWarning && (
@@ -472,6 +473,11 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
                   {sourceWarning === "different"
                     ? "Restoring will replace your local EPUB with a different file."
                     : "The EPUB files could not be compared. Restoring will replace your local EPUB."}
+                </strong>
+              )}
+              {!keepExisting && positionWarning && (
+                <strong className="restore-warning">
+                  Restoring will {positionWarning === "removed" ? "remove" : "change"} your saved reading position.
                 </strong>
               )}
               {!keepExisting && notebookChanges && <RestoreWarning kind="notebook" {...notebookChanges} />}

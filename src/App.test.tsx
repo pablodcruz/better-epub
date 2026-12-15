@@ -385,6 +385,27 @@ it.each([
   expect(confirm).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["removed", "Restoring will remove your saved reading position."],
+  ["changed", "Restoring will change your saved reading position."],
+] as const)("identifies a %s reading position only for replacements", async (positionWarning, message) => {
+  const confirm = vi.fn(async () => 1);
+  await withBackup({ books: [{ ...matchingBook, positionWarning }, missingBook], confirm }, async dialog => {
+    const [replace, add] = dialog.querySelectorAll("li");
+    expect(dialog).toHaveAccessibleDescription(/Check the reading position warnings/);
+    expect(replace).toHaveTextContent(message);
+    expect(add).not.toHaveTextContent(message);
+    const keep = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => keep.click());
+    expect(dialog).not.toHaveAccessibleDescription(/warnings/);
+    expect(dialog).not.toHaveTextContent(message);
+    await act(async () => keep.click());
+    expect(replace).toHaveTextContent(message);
+    await act(async () => dialog.querySelector<HTMLButtonElement>(".secondary-button")!.click());
+  });
+  expect(confirm).not.toHaveBeenCalled();
+});
+
 it("describes local EPUB and notebook warnings together and shows them separately", async () => {
   const affected = { ...matchingBook, sourceWarning: "different" as const, notebookChanges: { changed: 1, removed: 0 } };
   const confirm = vi.fn(async () => 1);

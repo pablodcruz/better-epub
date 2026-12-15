@@ -577,6 +577,65 @@ describe("library backup", () => {
     expect(await db.sessions.get("saved")).toEqual(session);
   });
 
+  it("warns before losing or changing a saved page even when both copies show 50%", async () => {
+    const { archive, states } = await pair(true);
+    const lastLocator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml",
+      locations: { position: 2, progression: 0.98, totalProgression: 0.5 } };
+    const book = { ...states[0].book, manifest: undefined, progress: 0.5 };
+    const file = (locator?: unknown) => archive(false, [{ ...states[0], book: { ...book, lastLocator: locator } }, states[1]]);
+    const first = await reviewLibraryBackup(file(lastLocator));
+    expect(first.books[0].positionWarning).toBeUndefined();
+    await restoreLibraryBackup(archive(false, [{ ...states[0], book: { ...book, lastLocator } }]));
+
+    const missing = await reviewLibraryBackup(file());
+    expect(missing.books[0].local?.progress).toBe(0.5);
+    expect(missing.books[0].incoming.progress).toBe(0.5);
+    expect(missing.books[0].positionWarning).toBe("removed");
+    expect(missing.books[1].positionWarning).toBeUndefined();
+    expect((await reviewLibraryBackup(file({ href: 42, type: lastLocator.type }))).books[0].positionWarning).toBe("removed");
+    const earlier = { ...lastLocator, locations: { ...lastLocator.locations, progression: 0.25 } };
+    const changed = await reviewLibraryBackup(file(earlier));
+    expect(changed.books[0].positionWarning).toBe("changed");
+    expect(JSON.stringify(changed.books)).not.toContain(lastLocator.href);
+    await missing.confirm("missing");
+    expect(await db.books.get("first")).toMatchObject({ lastLocator, progress: 0.5 });
+    const replacement = await reviewLibraryBackup(file(earlier));
+    await replacement.confirm();
+    expect(await db.books.get("first")).toMatchObject({ lastLocator: earlier, progress: 0.5 });
+    await (await reviewLibraryBackup(file())).confirm();
+    expect((await db.books.get("first"))?.lastLocator).toBeUndefined();
+  });
+
+  it("compares the saved page independently of labels, property order and chapter totals", async () => {
+    const { archive, states } = await pair(true);
+    const { href, type } = states[0].book.manifest.readingOrder[1];
+    const lastLocator = { href, type, locations: { position: 2, progression: 0.5, totalProgression: 0.5 } };
+    await updateBook(states[0].book, { lastLocator });
+    const warning = async (locator: unknown) => (await reviewLibraryBackup(archive(false, [
+      { ...states[0], book: { ...states[0].book, lastLocator: locator } },
+    ]))).books[0].positionWarning;
+    expect(await warning(lastLocator)).toBeUndefined();
+    expect(await warning({ type, href, title: "Renamed", locations: { fragments: [], progression: 0.5, position: 2 } }))
+      .toBeUndefined();
+    expect(await warning({ ...lastLocator, href: "OPS/other.xhtml" })).toBe("changed");
+    expect(await warning({ ...lastLocator, href: href + "#passage" })).toBe("changed");
+  });
+
+  it("detects a different text anchor at the same saved page without exposing the passage", async () => {
+    const { archive, states } = await pair();
+    const locator = { href: "OPS/chapter.xhtml", type: "application/xhtml+xml", locations: { progression: 0.5 } };
+    const text = { highlight: "Private passage", before: "First occurrence" };
+    await updateBook(states[0].book, { lastLocator: { ...locator, text } });
+    const review = async (anchor: typeof text) => (await reviewLibraryBackup(archive(false, [
+      { ...states[0], book: { ...states[0].book, lastLocator: { ...locator, text: anchor } } },
+    ]))).books[0];
+    expect((await review({ before: text.before, highlight: text.highlight })).positionWarning).toBeUndefined();
+    const changed = await review({ ...text, highlight: "Previous passage" });
+    expect(changed.positionWarning).toBe("changed");
+    expect(JSON.stringify(changed)).not.toMatch(/passage|occurrence/);
+    expect((await review({ ...text, before: "Second occurrence" })).positionWarning).toBe("changed");
+  });
+
   it("corrects a single chapter even when its saved total is zero", async () => {
     const { archive, states } = await pair();
     const lastLocator = {
