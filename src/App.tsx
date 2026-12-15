@@ -748,7 +748,7 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, onToggleFinish, onDe
 }
 
 type ReaderPanel = "toc" | "notes" | "appearance" | "search" | null;
-type AnnotationDraft = { note: string; color: NonNullable<AnnotationRecord["color"]>; tags: string };
+type AnnotationDraft = { note: string; color: AnnotationRecord["color"]; tags: string };
 type UnsavedDraft = AnnotationDraft & { id: string; reason: string };
 type AnnotationEdit = { expected: AnnotationRecord; draft: AnnotationDraft | null; pending: boolean };
 type ChangeAnnotation = (expected: AnnotationRecord, draft: AnnotationDraft | null) => void;
@@ -1155,7 +1155,14 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
 
   const updateAnnotation: ChangeAnnotation = async (expected, draft) => {
     setEdit(expected.id, { expected, draft, pending: true });
-    const patch = draft && { note: draft.note.trim() || undefined, color: draft.color, tags: parseTags(draft.tags) };
+    // Comma-separated text cannot represent every imported tag boundary.
+    // Only parse fields the reader changed against the original snapshot.
+    const original = annotationDraft(expected);
+    const patch = draft && {
+      note: draft.note === original.note ? expected.note : draft.note.trim() || undefined,
+      color: draft.color,
+      tags: draft.tags === original.tags ? expected.tags : parseTags(draft.tags),
+    };
     let reason: string;
     try {
       const result = await changeAnnotation(book, expected, patch);
@@ -1179,7 +1186,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
     }
     if (draft) {
       // Keep the original input available even if the saved entry is gone or filtered out.
-      const unsaved = { ...draft, id: crypto.randomUUID(), reason };
+      const unsaved = { ...draft, color: draft.color ?? "yellow", id: crypto.randomUUID(), reason };
       setUnsavedDrafts((current) => [unsaved, ...current]);
     } else {
       setNotice(`${reason} Nothing was deleted.`);
@@ -1663,6 +1670,10 @@ function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDra
   );
 }
 
+function annotationDraft(annotation: AnnotationRecord): AnnotationDraft {
+  return { note: annotation.note ?? "", color: annotation.color, tags: (annotation.tags ?? []).join(", ") };
+}
+
 function AnnotationCard({ book, annotation, onNavigate, edit, onDraftChange, onChange }: {
   book: BookRecord;
   annotation: AnnotationRecord;
@@ -1674,15 +1685,13 @@ function AnnotationCard({ book, annotation, onNavigate, edit, onDraftChange, onC
   const { expected = annotation, draft = null, pending = false } = edit ?? {};
   const submit = () => onChange(expected, draft);
   const setDraft = (value: AnnotationDraft | null) => onDraftChange(expected, value);
-  const startEdit = () => setDraft({
-    note: annotation.note ?? "", color: annotation.color ?? "yellow", tags: (annotation.tags ?? []).join(", "),
-  });
+  const startEdit = () => setDraft(annotationDraft(annotation));
   const locator = Locator.deserialize(annotation.locator);
   const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${book.title}`, book.author, locator?.title].filter(Boolean).join(", ");
   if (draft) return <article className="annotation-card is-editing">
     <span className="annotation-type">Edit {annotation.type}</span>
     <textarea disabled={pending} value={draft.note} onChange={(event) => setDraft({ ...draft, note: event.target.value })} placeholder="Add a note" aria-label="Annotation note" />
-    <ColorPicker disabled={pending} value={draft.color} onChange={(color) => setDraft({ ...draft, color })} />
+    <ColorPicker disabled={pending} value={draft.color ?? "yellow"} onChange={(color) => setDraft({ ...draft, color })} />
     <input disabled={pending} value={draft.tags} onChange={(event) => setDraft({ ...draft, tags: event.target.value })} placeholder="Tags, separated by commas" aria-label="Annotation tags" />
     <div className="annotation-edit-actions">
       <button className="primary-button" type="button" disabled={pending} onClick={submit}>Save</button>

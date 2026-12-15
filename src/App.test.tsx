@@ -652,9 +652,9 @@ function captureDownloads() {
   return downloads;
 }
 
-async function openNotes() {
+async function openNotes(entry = note) {
   const downloads = captureDownloads();
-  await storage.db.annotations.add(note);
+  await storage.db.annotations.add(entry);
   await openFirst();
   await act(async () => {
     button("Notes")!.click();
@@ -672,6 +672,48 @@ function enterDraft(label: string, value: string) {
 
 const saveEdit = () => document.querySelector<HTMLButtonElement>(".annotation-edit-actions .primary-button")!;
 const cancelEdit = () => document.querySelector<HTMLButtonElement>(".annotation-edit-actions .secondary-button")!;
+
+it.each(["note", "color", "tags"])("preserves imported fields during unrelated annotation edits to %s", async field => {
+  const tags = ["Washington, D.C.", ...Array.from({ length: 48 }, (_, i) => `label ${i}`), "last category"];
+  const entry = { ...note, note: "  River citation\n  preserves spacing.  ", tags };
+  await openNotes(entry);
+  await act(async () => button("Edit annotation")!.click());
+  await act(async () => {
+    if (field === "note") enterDraft("Annotation note", "  Revised  ");
+    if (field === "color") button("green highlight")!.click();
+    if (field === "tags") enterDraft("Annotation tags", " travel, archives, travel ");
+  });
+  await act(async () => {
+    saveEdit().click();
+    await settleReader();
+  });
+  const saved = await storage.db.annotations.get(note.id);
+  expect(saved?.tags).toEqual(field === "tags" ? ["travel", "archives"] : tags);
+  expect(saved?.note).toBe(field === "note" ? "Revised" : entry.note);
+  expect(saved?.color).toBe(field === "color" ? "green" : undefined);
+  if (field !== "tags") {
+    await act(async () => enterDraft("Filter notebook", tags[0]));
+    expect(document.querySelector(".annotation-card")).toBeVisible();
+  }
+});
+
+it("allows deliberate clears and an explicit yellow choice alongside unrelated annotation edits", async () => {
+  await openNotes();
+  await act(async () => button("Edit annotation")!.click());
+  await act(async () => {
+    enterDraft("Annotation note", "");
+    enterDraft("Annotation tags", "");
+    button("yellow highlight")!.click();
+  });
+  await act(async () => {
+    saveEdit().click();
+    await settleReader();
+  });
+  const saved = await storage.db.annotations.get(note.id);
+  expect(saved?.note).toBeUndefined();
+  expect(saved?.tags).toBeUndefined();
+  expect(saved?.color).toBe("yellow");
+});
 
 it("keeps the exact edit through text and type filters and closing Notes until Save", async () => {
   await openNotes();
