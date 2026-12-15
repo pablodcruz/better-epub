@@ -1018,8 +1018,11 @@ type ReaderViewProps = {
   draftReview: React.ReactNode;
 };
 
+// Match the .reader-panel overlay breakpoint in styles.css.
+const panelOverlaysPage = () => window.matchMedia?.("(max-width: 720px)").matches ?? false;
+
 function ReaderView(props: ReaderViewProps) {
-  const [panel, setPanel] = useState<ReaderPanel>("toc");
+  const [panel, setPanel] = useState<ReaderPanel>(() => panelOverlaysPage() ? null : "toc");
   return <ReaderSession key={bookCopyKey(props.book)} {...props} panel={panel} setPanel={setPanel} />;
 }
 
@@ -1042,6 +1045,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   // The session starts before Readium loads preferences. Use the same page for
   // both even if another window turns a page in between. Restores remount us.
   const [book] = useState(opened);
+  const contentsButton = useRef<HTMLButtonElement>(null);
   const navigatorContainer = useRef<HTMLDivElement>(null);
   const navigatorRef = useRef<EpubNavigator | null>(null);
   const publicationRef = useRef<Publication | null>(null);
@@ -1836,6 +1840,15 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     if (link) navigateToLocator(link.locator);
   };
 
+  const selectChapter = (href: string, title?: string) => {
+    goToHref(href, title);
+    if (!panelOverlaysPage() || !navigatorRef.current) return;
+    // Readium resolves fragments within a reading-order resource.
+    if (!publicationRef.current?.readingOrder.findWithHref(href.split("#", 1)[0])) return;
+    setPanel(null);
+    contentsButton.current?.focus({ preventScroll: true });
+  };
+
   const progress = readingProgress(currentLocator?.locations, book.manifest.readingOrder.length);
   const rightToLeft = book.manifest.metadata.readingProgression === "rtl";
   const remainingMinutes = wordCount > 0 ? Math.max(1, Math.ceil((wordCount * (1 - progress)) / 225)) : 0;
@@ -1875,7 +1888,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
           <span id={notebookStatus} role="status">{writingNotebook && "Saving notebook changes…"}</span>
         </div>
         <div className="reader-tools" role="toolbar" aria-label="Reading tools">
-          <ToolButton icon="list" label="Contents" active={panel === "toc"} onClick={() => setPanel(panel === "toc" ? null : "toc")} />
+          <ToolButton ref={contentsButton} icon="list" label="Contents" active={panel === "toc"} onClick={() => setPanel(panel === "toc" ? null : "toc")} />
           <ToolButton icon="search" label="Search" active={panel === "search"} onClick={() => setPanel(panel === "search" ? null : "search")} />
           <ToolButton icon="note" label="Notes" active={panel === "notes"} onClick={() => setPanel(panel === "notes" ? null : "notes")} />
           <ToolButton icon="speaker" label="Listen" active={readAloudStatus !== "idle"} onClick={startReadAloud} />
@@ -1907,7 +1920,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
         {panel && (
           <aside className="reader-panel" aria-label={panelLabel(panel)}>
             <div className="panel-heading"><h2>{panelLabel(panel)}</h2><button className="icon-button" type="button" onClick={() => setPanel(null)} aria-label="Close panel"><Icon name="close" /></button></div>
-            {panel === "toc" && <TocPanel current={currentLocator?.href} items={book.manifest.toc} readingOrder={book.manifest.readingOrder} onNavigate={goToHref} />}
+            {panel === "toc" && <TocPanel current={currentLocator?.href} items={book.manifest.toc} readingOrder={book.manifest.readingOrder} onNavigate={selectChapter} />}
             {panel === "notes" && <NotesPanel annotations={annotations} stale={stale} notice={[deleteError, notice].filter(Boolean).join(" ")} onNavigate={(annotation) => {
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
@@ -2507,8 +2520,8 @@ function StorageBadge({ status, onPersist }: { status: StorageStatus; onPersist:
   return <button className="storage-badge" type="button" onClick={onPersist}><Icon name="shield" /><span><strong>Protect local library</strong><small aria-live="polite">{usage} · {status.notice ?? "request persistent storage"}</small></span></button>;
 }
 
-function ToolButton({ icon, label, active, onClick }: { icon: string; label: string; active: boolean; onClick: () => void }) {
-  return <button className="tool-button" type="button" aria-label={label} aria-pressed={active} onClick={onClick}><Icon name={icon} /><span>{label}</span></button>;
+function ToolButton({ ref, icon, label, active, onClick }: { ref?: React.Ref<HTMLButtonElement>; icon: string; label: string; active: boolean; onClick: () => void }) {
+  return <button ref={ref} className="tool-button" type="button" aria-label={label} aria-pressed={active} onClick={onClick}><Icon name={icon} /><span>{label}</span></button>;
 }
 
 function Brand() {

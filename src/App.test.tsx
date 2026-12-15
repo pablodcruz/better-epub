@@ -1424,6 +1424,76 @@ async function openRestoredReader(progress: number, lastLocator?: BookRecord["la
   return { publication, listeners, initial, readingOrder, navigator: navigator.mock.results[0].value };
 }
 
+it("opens a narrow reader unobstructed and returns focus to Contents after choosing a chapter", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(max-width: 720px)" }));
+  const { initial, navigator } = await openRestoredReader(0);
+  const contents = button("Contents")!;
+  expect(contents).toHaveAttribute("aria-pressed", "false");
+  expect(document.querySelector(".reader-panel")).toBeNull();
+
+  await act(async () => contents.click());
+  expect(contents).toHaveAttribute("aria-pressed", "true");
+  const chapter = document.querySelectorAll<HTMLButtonElement>(".toc-list button")[1];
+  expect(chapter).toHaveAccessibleName("Chapter 2");
+  chapter.focus();
+  // jsdom leaves the browser's default Enter activation to the test.
+  expect(keyDown(chapter, "Enter")).toBe(false);
+  await act(async () => chapter.click());
+  expect(navigator.go).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ href: "two.xhtml" }), expect.any(Boolean), expect.any(Function));
+  expect(document.querySelector(".reader-panel")).toBeNull();
+  expect(contents).toHaveAttribute("aria-pressed", "false");
+  expect(contents).toHaveFocus();
+
+  const back = document.querySelector<HTMLButtonElement>(".reader-footer-actions button")!;
+  expect(back).toHaveAccessibleName("Return");
+  await act(async () => back.click());
+  expect(navigator.go).toHaveBeenLastCalledWith(initial, expect.any(Boolean), expect.any(Function));
+});
+
+it("keeps narrow Contents available for a missing chapter and dismisses it for a nested fragment", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(max-width: 720px)" }));
+  const navigator = mockReaderNavigator();
+  const readingOrder = ["one.xhtml", "two.xhtml"].map(href => ({ href, type: "application/xhtml+xml" }));
+  const toc = [{ href: "missing.xhtml", title: "Part I", children: [{ href: "two.xhtml#river", title: "The river" }] }];
+  const lastLocator = { ...readingOrder[1], locations: { position: 2, progression: 0, totalProgression: 0.5 } };
+  await storage.db.books.put({ ...book, lastLocator, manifest: { ...book.manifest, readingOrder, toc } });
+  await act(refresh);
+  await openFirst();
+  await act(settleReader);
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent("50%");
+  expect(document.querySelector(".reader-panel")).toBeNull();
+  await act(async () => button("Contents")!.click());
+  const [missing, section] = document.querySelectorAll<HTMLButtonElement>(".toc-list button");
+  await act(async () => missing.click());
+  expect(section).toBeVisible();
+  await act(async () => section.click());
+  expect(navigator.mock.results[0].value.go).toHaveBeenLastCalledWith(
+    expect.objectContaining({ href: "two.xhtml", locations: expect.objectContaining({ fragments: ["river"] }) }),
+    expect.any(Boolean), expect.any(Function),
+  );
+  expect(document.querySelector(".reader-panel")).toBeNull();
+  expect(button("Contents")).toHaveFocus();
+});
+
+it("keeps the wide Contents sidebar until a chapter is chosen in the overlay layout", async () => {
+  let narrow = false;
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: narrow && query === "(max-width: 720px)" }));
+  const { navigator } = await openRestoredReader(0.5);
+  expect(button("Contents")).toHaveAttribute("aria-pressed", "true");
+  const [first, second] = document.querySelectorAll<HTMLButtonElement>(".toc-list button");
+  first.focus();
+  await act(async () => first.click());
+  expect(navigator.go).toHaveBeenCalledOnce();
+  expect(first).toHaveFocus();
+  expect(button("Contents")).toHaveAttribute("aria-pressed", "true");
+
+  narrow = true;
+  await act(async () => second.click());
+  expect(navigator.go).toHaveBeenCalledTimes(2);
+  expect(document.querySelector(".toc-list")).toBeNull();
+  expect(button("Contents")).toHaveFocus();
+});
+
 it("distinguishes same-day bookmarks by destination and page progress and opens the saved locator", async () => {
   const bookmark = { ...note, type: "bookmark" as const, note: undefined, tags: undefined };
   const first = { ...note.locator, title: "The crossing", locations: { position: 1, progression: 0, totalProgression: 0 } };
