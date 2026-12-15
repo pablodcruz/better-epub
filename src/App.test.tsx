@@ -10,6 +10,7 @@ import App from "./App";
 import * as storage from "./lib/db";
 import { virtualResourceUrl } from "./lib/paths";
 import * as reading from "./lib/reading-session";
+import * as speech from "./lib/read-aloud";
 import * as notebooks from "./lib/annotations";
 import * as epub from "./lib/epub";
 import * as backup from "./lib/backup";
@@ -1347,14 +1348,112 @@ it("opens footnotes in the reading frame before Readium follows links and return
   expect(await storage.db.books.get(book.id)).toEqual(saved);
 });
 
-it.each(["frame", "stage"])("only turns pages for a single uninterrupted swipe in the %s", async surface => {
-  const { listeners, navigator } = await openRestoredReader(0.75);
+async function openReaderSurface(surface: string) {
+  const { listeners, navigator, initial } = await openRestoredReader(0.75);
   let target: Element = document.querySelector(".reader-stage")!;
   if (surface === "frame") {
     const frame = document.querySelector(".readium-container")!.appendChild(document.createElement("iframe"));
     listeners.frameLoaded(frame.contentWindow!);
     target = frame.contentDocument!.body;
   }
+  return { target, listeners, navigator, initial };
+}
+
+function keyDown(target: Element, key: string, options: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+  target.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+it.each(["frame", "stage"])("leaves browser shortcuts alone in the %s without changing the saved page", async surface => {
+  const { target, listeners, navigator, initial } = await openReaderSurface(surface);
+  const saved = await storage.db.books.get(book.id);
+  await act(async () => {
+    for (const modifier of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+      for (const key of ["b", "l", "ArrowRight", "ArrowLeft", "PageDown", "PageUp", " ", "Home", "End", "ArrowDown", "ArrowUp"]) {
+        expect(keyDown(target, key, modifier), key).toBe(false);
+      }
+    }
+    expect(keyDown(target, "f", { ctrlKey: true, altKey: true })).toBe(false);
+    expect(keyDown(target, "F", { metaKey: true, shiftKey: true })).toBe(false);
+    expect(keyDown(target, "f", { ctrlKey: true, metaKey: true })).toBe(false);
+    // A reflow following a modified scroll key is still a layout change.
+    listeners.positionChanged(initial!.copyWithLocations({ progression: 0.8 }));
+    await settleReader();
+  });
+  expect(navigator.goForward).not.toHaveBeenCalled();
+  expect(navigator.goBackward).not.toHaveBeenCalled();
+  expect(await storage.db.annotations.count()).toBe(0);
+  expect(document.querySelector(".search-input")).toBeNull();
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toEqual(saved);
+});
+
+it.each(["frame", "stage"])("keeps paging and book search available outside controls in the %s", async surface => {
+  const { target, navigator } = await openReaderSurface(surface);
+  const input = target.appendChild(target.ownerDocument.createElement("input"));
+  expect(keyDown(input, "b")).toBe(false);
+  expect(keyDown(input, "ArrowRight")).toBe(false);
+  expect(keyDown(input, "f", { ctrlKey: true })).toBe(false);
+  expect(keyDown(target, "b", { isComposing: true })).toBe(false);
+  expect(keyDown(target, "ArrowRight")).toBe(true);
+  expect(keyDown(target, "ArrowRight", { repeat: true })).toBe(true);
+  expect(keyDown(target, "PageUp")).toBe(true);
+  expect(navigator.goForward).toHaveBeenCalledTimes(2);
+  expect(navigator.goBackward).toHaveBeenCalledOnce();
+
+  for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+    await act(async () => { expect(keyDown(target, "f", modifier)).toBe(true); });
+    expect(document.querySelector(".search-input input")).toHaveFocus();
+    await act(async () => button("Close panel")!.click());
+  }
+});
+
+it("still tracks native keyboard scrolling in the book frame", async () => {
+  const { target, listeners, initial } = await openReaderSurface("frame");
+  expect(keyDown(target, "ArrowDown")).toBe(false);
+  const next = initial!.copyWithLocations({ progression: 0.8 });
+  await act(async () => listeners.positionChanged(next));
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.9, lastLocator: next.serialize() });
+});
+
+it.each(["frame", "stage"])("bookmarks and toggles read aloud once per keypress in the %s", async surface => {
+  const voice = {
+    getVoices: () => [], addEventListener() {}, removeEventListener() {}, cancel() {},
+    speak: vi.fn(), pause: vi.fn(), resume: vi.fn(),
+  };
+  vi.stubGlobal("speechSynthesis", voice);
+  vi.stubGlobal("SpeechSynthesisUtterance", class {});
+  const { target, initial } = await openReaderSurface(surface);
+  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
+
+  await act(async () => {
+    keyDown(target, "b");
+    keyDown(target, "b", { repeat: true });
+    keyDown(target, "b", { repeat: true });
+    await settleReader();
+  });
+  expect(await storage.db.annotations.toArray()).toMatchObject([{ type: "bookmark" }]);
+  await act(async () => { keyDown(target, "B"); await settleReader(); });
+  expect(await storage.db.annotations.count()).toBe(2);
+
+  await act(async () => { keyDown(target, "l"); });
+  expect(voice.speak).toHaveBeenCalledOnce();
+  await act(async () => { keyDown(target, "l", { repeat: true }); });
+  expect(voice.pause).not.toHaveBeenCalled();
+  await act(async () => { keyDown(target, "l"); });
+  expect(voice.pause).toHaveBeenCalledOnce();
+  await act(async () => { keyDown(target, "l", { repeat: true }); });
+  expect(voice.resume).not.toHaveBeenCalled();
+  await act(async () => { keyDown(target, "l"); });
+  expect(voice.resume).toHaveBeenCalledOnce();
+});
+
+it.each(["frame", "stage"])("only turns pages for a single uninterrupted swipe in the %s", async surface => {
+  const { target, navigator } = await openReaderSurface(surface);
   const send = (type: string, pointerId: number, clientX: number) => {
     target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: "touch", pointerId, isPrimary: pointerId === 1, clientX }));
   };

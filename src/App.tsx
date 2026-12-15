@@ -1094,10 +1094,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
             document.addEventListener("touchmove", (event) => {
               if (event.touches.length === 1) markNavigation();
             }, { passive: true });
-            document.addEventListener("keydown", (event) => {
-              if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) markNavigation();
-              readerInputHandlers.current.keyDown(event);
-            }, true);
+            document.addEventListener("keydown", (event) => readerInputHandlers.current.keyDown(event), true);
             document.addEventListener("pointerdown", (event) => readerInputHandlers.current.pointerDown(event), true);
             document.addEventListener("pointercancel", cancelSwipe, true);
             // Readium follows links on pointerup, before the browser's click.
@@ -1261,24 +1258,30 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey) return;
+      const key = event.key.toLowerCase();
+      const search = key === "f" && !event.shiftKey && event.ctrlKey !== event.metaKey;
+      if ((event.ctrlKey || event.metaKey) && !search) return;
       if (footnote) {
         if (event.key === "Escape") closeFootnote();
         return;
       }
       const target = event.target as HTMLElement | null;
-      if (target?.matches("input, textarea, select, button, [contenteditable='true']")) return;
+      if (target?.closest?.("input, textarea, select, button, [contenteditable='true']")) return;
+      // Native scrolling counts as navigation only inside the book frame.
+      if (event.currentTarget !== window && ["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) markNavigation();
       const pageTurn = pageTurnForKey(event.key, book.manifest.metadata.readingProgression === "rtl");
       if (pageTurn) {
         event.preventDefault();
         turnPage(pageTurn);
-      } else if (event.key.toLowerCase() === "b") {
+      } else if (key === "b" && !event.repeat) {
         event.preventDefault();
         void addBookmark();
-      } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+      } else if (search) {
         event.preventDefault();
         setImmersive(false);
         setPanel("search");
-      } else if (event.key.toLowerCase() === "l") {
+      } else if (key === "l" && !event.repeat) {
         event.preventDefault();
         void startReadAloud();
       } else if (event.key === "Escape") {
