@@ -1,9 +1,11 @@
 import Dexie from "dexie";
+import * as readium from "@readium/navigator";
+import { Locator } from "@readium/shared";
 import { Blob as NodeBlob } from "node:buffer";
 import { strFromU8, unzipSync } from "fflate";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import App from "./App";
 import * as storage from "./lib/db";
 import * as reading from "./lib/reading-session";
@@ -11,6 +13,9 @@ import * as notebooks from "./lib/annotations";
 import * as epub from "./lib/epub";
 import * as backup from "./lib/backup";
 import type { BookRecord } from "./lib/types";
+
+// Allow the selection test to supply a navigator without creating frames.
+vi.mock(import("@readium/navigator"), async original => ({ ...await original() }));
 
 const book: BookRecord = {
   id: "selected", title: "First", author: "Reader", importedAt: 1, lastOpenedAt: 1, progress: 0.5, size: 123,
@@ -254,23 +259,26 @@ const incoming = { title: replacement.title, progress: 0.75, annotations: 1, not
 const missingBook = { id: "missing", incoming, local: undefined };
 const matchingBook = { id: book.id, incoming, local: { ...incoming, title: book.title, progress: book.progress } };
 
-async function withBackup(review: backup.RestoreReview, decide: (dialog: HTMLDialogElement) => Promise<void>) {
-  vi.spyOn(backup, "reviewLibraryBackup").mockResolvedValue(review);
+function mockDialogs() {
   // jsdom does not provide native modal behavior.
   const prototype = HTMLDialogElement.prototype;
   const missing = (["showModal", "close"] as const).filter(method => !(method in prototype));
   for (const method of missing) prototype[method] = function () { this.open = method === "showModal"; };
-  try {
-    const file = document.querySelector<HTMLInputElement>('input[accept^=".betterepub-backup"]')!;
-    Object.defineProperty(file, "files", { value: [new File([], "copy.betterepub-backup")] });
-    await act(async () => { file.dispatchEvent(new Event("change", { bubbles: true })); });
-    const dialog = document.querySelector<HTMLDialogElement>(".restore-dialog")!;
-    expect(dialog.querySelector(".secondary-button")).toHaveFocus();
-    await decide(dialog);
-    await vi.waitFor(() => expect(document.querySelector(".restore-dialog")).toBeNull());
-  } finally {
+  onTestFinished(() => {
     for (const method of missing) Reflect.deleteProperty(prototype, method);
-  }
+  });
+}
+
+async function withBackup(review: backup.RestoreReview, decide: (dialog: HTMLDialogElement) => Promise<void>) {
+  vi.spyOn(backup, "reviewLibraryBackup").mockResolvedValue(review);
+  mockDialogs();
+  const file = document.querySelector<HTMLInputElement>('input[accept^=".betterepub-backup"]')!;
+  Object.defineProperty(file, "files", { value: [new File([], "copy.betterepub-backup")] });
+  await act(async () => { file.dispatchEvent(new Event("change", { bubbles: true })); });
+  const dialog = document.querySelector<HTMLDialogElement>(".restore-dialog")!;
+  expect(dialog.querySelector(".secondary-button")).toHaveFocus();
+  await decide(dialog);
+  await vi.waitFor(() => expect(document.querySelector(".restore-dialog")).toBeNull());
 }
 
 async function clickConfirm(dialog: HTMLDialogElement) {
@@ -808,6 +816,158 @@ it("keeps drafts independent across panels and cancels only the visible edit", a
   await act(settleReader);
   await vi.waitFor(() => expect(document.querySelectorAll(".annotation-open")).toHaveLength(2));
   expect(document.querySelector(".annotation-edit-actions")).toBeNull();
+  expect(draftReviewButton()).toHaveTextContent("Review unsaved drafts (1)");
+});
+
+const draftReviewButton = () => document.querySelector<HTMLButtonElement>(".draft-review > button");
+const draftFields = () => Array.from(document.querySelectorAll<HTMLTextAreaElement>(".draft-review textarea"));
+
+it("keeps filtered edits for private review while loading and exporting the restored notebook", async () => {
+  mockDialogs();
+  await storage.db.annotations.add({ ...note, id: "second", note: "Second" });
+  const downloads = await openNotes();
+  for (const filter of ["Original", "Second"]) {
+    await act(async () => enterDraft("Filter notebook", filter));
+    await act(async () => button("Edit annotation")!.click());
+    await act(async () => {
+      if (filter === "Original") {
+        enterDraft("Annotation note", "  Private draft\n  ");
+        enterDraft("Annotation tags", " private,  private, ");
+      } else button("pink highlight")!.click();
+    });
+  }
+  await act(async () => enterDraft("Filter annotation type", "bookmark"));
+  await storage.db.books.put({ ...book, progress: 0.6 });
+  await act(refresh);
+  expect(draftReviewButton()).toBeNull();
+
+  const restored = { ...note, note: "From backup", tags: ["saved"] };
+  await storage.db.books.put(replacement);
+  await storage.db.annotations.clear();
+  await storage.db.annotations.put(restored);
+  await act(refresh);
+  await act(settleReader);
+  expect(reader()).toHaveTextContent(replacement.title);
+  expect(document.querySelector(".annotation-open")).toHaveTextContent(restored.note);
+  expect(document.querySelector(".annotation-edit-actions")).toBeNull();
+  expect(draftReviewButton()).toHaveTextContent("Review unsaved drafts (2)");
+  expect(document.body).not.toHaveTextContent(/Private draft|private,|Second/);
+  expect(draftFields()).toHaveLength(0);
+  await act(async () => draftReviewButton()!.click());
+  expect(document.querySelector(".draft-review dialog")).toHaveTextContent(/Earlier copy of “First”.*pink highlight/);
+  expect(draftFields().map(field => field.value)).toEqual(["  Private draft\n  ", " private,  private, ", "Second", "initial"]);
+  expect(draftFields().every(field => field.readOnly)).toBe(true);
+  await act(async () => document.querySelector<HTMLButtonElement>(".draft-review article button")!.click());
+  expect(draftFields().map(field => field.value)).toEqual(["Second", "initial"]);
+  await act(async () => document.querySelector<HTMLButtonElement>(".draft-review footer button")!.click());
+  expect(draftFields()).toHaveLength(0);
+  await clickExport("JSON");
+  await vi.waitFor(() => expect(downloads).toHaveLength(1));
+  expect(JSON.parse(await downloads[0].text()).annotations).toEqual([restored]);
+  expect(await storage.db.annotations.toArray()).toEqual([restored]);
+  expect(await storage.db.books.get(book.id)).toEqual(replacement);
+  await act(refresh);
+  await act(async () => draftReviewButton()!.click());
+  expect(draftFields().map(field => field.value)).toEqual(["Second", "initial"]);
+});
+
+it.each(["removed", "replaced"])("keeps a conflicted draft in the library after the book is %s", async change => {
+  mockDialogs();
+  await openNotes();
+  await act(async () => button("Edit annotation")!.click());
+  await act(async () => enterDraft("Annotation tags", "  conflict, "));
+  await storage.db.annotations.delete(note.id);
+  await act(async () => {
+    saveEdit().click();
+    await settleReader();
+  });
+  expect(document.querySelector('[aria-label="Unsaved annotation tags"]')).toHaveValue("  conflict, ");
+  await act(async () => button("Close panel")!.click());
+  await storage.removeBook(book);
+  if (change === "replaced") await storage.db.books.put({ ...book, importRevision: "different" });
+  await act(refresh);
+  expect(shelf()).toHaveTextContent(change);
+  expect(draftReviewButton()).toBeVisible();
+  expect(document.body).not.toHaveTextContent(/conflict/);
+  await act(async () => button(change === "removed" ? "Open Other" : "Open First")!.click());
+  await vi.waitFor(() => expect(reader()).toBeVisible());
+  await act(async () => button("Notes")!.click());
+  expect(draftReviewButton()).toBeNull();
+  expect(document.querySelector(".annotation-card")).toBeNull();
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(draftReviewButton()).toBeVisible());
+  await act(async () => draftReviewButton()!.click());
+  expect(draftFields().map(field => field.value)).toEqual(["Original", "  conflict, "]);
+  await act(async () => document.querySelector<HTMLButtonElement>(".draft-review article button")!.click());
+  await act(refresh);
+  expect(draftReviewButton()).toBeNull();
+  expect(await storage.db.annotations.count()).toBe(0);
+});
+
+it.each(["untouched", "reverted", "saved", "voluntary exit"])("doesn't recover a draft after %s", async action => {
+  await openNotes();
+  await act(async () => button("Edit annotation")!.click());
+  if (action !== "untouched") await act(async () => enterDraft("Annotation note", "A change"));
+  if (action === "reverted") await act(async () => enterDraft("Annotation note", note.note));
+  if (action === "saved") await act(async () => {
+    saveEdit().click();
+    await settleReader();
+  });
+  if (action === "voluntary exit") {
+    await act(async () => button("Back to library")!.click());
+    await vi.waitFor(() => expect(shelf()).toBeVisible());
+  }
+  await storage.db.books.put(replacement);
+  await act(refresh);
+  expect(draftReviewButton()).toBeNull();
+});
+
+it("keeps a pending save once when a restore wins the write lock", async () => {
+  mockDialogs();
+  await openNotes();
+  let release!: () => void;
+  const held = new Dexie.Promise<void>(resolve => { release = resolve; });
+  const change = storage.changeAnnotation;
+  const writes = vi.spyOn(storage, "changeAnnotation").mockImplementation((...args) => held.then(() => change(...args)));
+  await act(async () => button("Edit annotation")!.click());
+  await act(async () => enterDraft("Annotation tags", "waiting"));
+  await act(async () => saveEdit().click());
+  await storage.db.books.put(replacement);
+  await act(refresh);
+  await act(async () => {
+    release();
+    await writes.mock.results[0].value;
+  });
+  await act(async () => draftReviewButton()!.click());
+  expect(draftFields().map(field => field.value)).toEqual(["Original", "waiting"]);
+  expect(await storage.db.annotations.toArray()).toEqual([note]);
+});
+
+it("keeps a changed optional note on selected text after removal", async () => {
+  mockDialogs();
+  vi.stubGlobal("navigator", { serviceWorker: { ready: Promise.resolve(), controller: {} } });
+  const navigator = vi.spyOn(readium, "EpubNavigator").mockImplementation(function () {
+    return { load: async () => {}, applyDecorations: () => {}, destroy: () => {} } as unknown as readium.EpubNavigator;
+  });
+  await storage.db.books.put({ ...book, manifest: { ...book.manifest, readingOrder: [note.locator] } });
+  await act(refresh);
+  await openFirst();
+  await act(settleReader);
+  const listeners = navigator.mock.calls[0][2];
+  await act(async () => listeners.textSelected({
+    locator: Locator.deserialize(note.locator), text: "Selected text", targetFrameSrc: "one.xhtml",
+    x: 0, y: 0, width: 10, height: 10,
+  }));
+  await act(async () => {
+    enterDraft("Annotation note", "Optional note");
+    button("blue highlight")!.click();
+  });
+  await storage.removeBook(book);
+  await act(refresh);
+  expect(document.body).not.toHaveTextContent(/Optional note|Selected text/);
+  await act(async () => draftReviewButton()!.click());
+  expect(draftFields().map(field => field.value)).toEqual(["Optional note", ""]);
+  expect(document.querySelector(".draft-review")).toHaveTextContent("blue highlight");
 });
 
 it.each(["Save", "Delete"])("keeps %s pending when Notes is reopened", async action => {

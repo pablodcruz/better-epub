@@ -337,6 +337,10 @@ button.storage-badge { cursor: pointer; }
 .comparison-copy textarea { display: block; margin-top: 4px; min-height: 72px; resize: vertical; }
 .comparison-copy .tag-list { max-height: 8rem; overflow-y: auto; }
 .panel-notice { background: var(--accent-soft); border-radius: 7px; font-size: .72rem; padding: 8px; }
+.draft-review { align-items: center; display: flex; flex-wrap: wrap; font-size: .85rem; gap: 4px; justify-content: space-between; }
+.draft-review > button { color: inherit; padding: 6px; text-decoration: underline; }
+.reader-header .draft-review dialog { color: var(--reader-text); }
+.library-main .draft-review { margin-bottom: 36px; }
 .annotation-filters { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 12px; }
 .empty-panel, .result-count { color: var(--muted); font-size: .82rem; }
 

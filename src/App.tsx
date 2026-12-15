@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   EpubNavigator,
   EpubPreferences,
@@ -92,6 +92,7 @@ const layoutHint = "Turn off Screen reader mode in Appearance to change columns 
 
 export default function App() {
   const [{ books, selection, message }, setLibrary] = useState<LibraryState>({ books: [], message: "" });
+  const [interrupted, setInterrupted] = useState<InterruptedDraft[]>([]);
   const refreshId = useRef(0);
   const setMessage = useCallback((message: string) => setLibrary((state) => ({ ...state, message })), []);
   const [sessions, setSessions] = useState<ReadingSessionRecord[]>([]);
@@ -325,10 +326,21 @@ export default function App() {
   if (selection?.opening) return <LoadingScreen label="Opening book…" />;
 
   const book = books.find((candidate) => candidate.id === selection?.bookId);
+  // A restore keeps this selection. A fresh open (even of the same ID) gets
+  // a new one. The library can always review drafts from previous readers.
+  const drafts = book ? interrupted.filter(entry => entry.selection === selection) : interrupted;
+  const draftReview = drafts.length > 0 && (
+    <DraftReview drafts={drafts} onDismiss={entry => setInterrupted(rows => rows.filter(row => row !== entry))} />
+  );
   if (book) {
     return (
       <ReaderView
         book={book}
+        draftReview={draftReview}
+        onInterrupted={changes => {
+          const copies = changes.map(draft => ({ id: crypto.randomUUID(), title: book.title, selection, draft }));
+          setInterrupted(rows => [...copies, ...rows]);
+        }}
         onBack={(message) => {
           setLibrary((state) => ({ ...state, selection: undefined, message }));
           void refresh();
@@ -340,6 +352,7 @@ export default function App() {
   return (
     <LibraryView
       books={books}
+      draftReview={draftReview}
       sessions={sessions}
       importing={importing}
       message={message}
@@ -464,6 +477,7 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
 
 function LibraryView({
   books: storedBooks,
+  draftReview,
   sessions,
   importing,
   message,
@@ -483,6 +497,7 @@ function LibraryView({
   onConfirmRestore,
 }: {
   books: BookRecord[];
+  draftReview: React.ReactNode;
   sessions: ReadingSessionRecord[];
   importing: boolean;
   message: string;
@@ -629,6 +644,7 @@ function LibraryView({
         </section>
 
         {message && <p className="status-message" role="status">{message}</p>}
+        {draftReview}
 
         {books.length > 0 && <section className="reading-overview" aria-label="Reading overview">
           <div><span>{inProgress}</span><small>In progress</small></div>
@@ -761,17 +777,23 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, onToggleFinish, onDe
 type ReaderPanel = "toc" | "notes" | "appearance" | "search" | null;
 type AnnotationDraft = { note: string; color: AnnotationRecord["color"]; tags: string };
 type UnsavedDraft = AnnotationDraft & { id: string; reason: string };
+type InterruptedDraft = { id: string; title: string; selection: LibraryState["selection"]; draft: AnnotationDraft };
 type AnnotationEdit = { expected: AnnotationRecord; draft: AnnotationDraft | null; pending: boolean };
 type NotebookReview = { request: number; differences: NotebookDifference[] };
 type ChangeAnnotation = (expected: AnnotationRecord, draft: AnnotationDraft | null) => void;
-type ReaderViewProps = { book: BookRecord; onBack: (message: string) => void };
+type ReaderViewProps = {
+  book: BookRecord;
+  onBack: (message: string) => void;
+  onInterrupted: (drafts: AnnotationDraft[]) => void;
+  draftReview: React.ReactNode;
+};
 
 function ReaderView(props: ReaderViewProps) {
   const [panel, setPanel] = useState<ReaderPanel>("toc");
   return <ReaderSession key={bookCopyKey(props.book)} {...props} panel={panel} setPanel={setPanel} />;
 }
 
-function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
+function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPanel }: ReaderViewProps & {
   panel: ReaderPanel;
   setPanel: (panel: ReaderPanel) => void;
 }) {
@@ -836,6 +858,26 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [speechVoiceUri, setSpeechVoiceUri] = useState("");
 
+  // A copy change unmounts this session, even with Notes closed or filtered.
+  // Read the last committed input once, without keeping a second live editor.
+  const leaving = useRef(false);
+  const preserveDrafts = useEffectEvent(() => {
+    if (leaving.current && !stale) return;
+    const changes: AnnotationDraft[] = [...unsavedDrafts];
+    for (const { expected, draft } of edits.values()) {
+      if (!draft) continue;
+      const original = annotationDraft(expected);
+      if (draft.note !== original.note || draft.tags !== original.tags || draft.color !== original.color) {
+        changes.push(draft);
+      }
+    }
+    if (selection?.locator && (noteDraft || selectionTags || selectionColor !== "yellow")) {
+      changes.push({ note: noteDraft, tags: selectionTags, color: selectionColor });
+    }
+    if (changes.length) onInterrupted(changes);
+  });
+  useLayoutEffect(() => () => preserveDrafts(), []);
+
   useEffect(() => {
     const session = startReadingSession(book, reportStale);
     sessionRef.current = session;
@@ -861,6 +903,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
     const saved = await session?.finish();
     // A restore or removal can replace this reader while storage is busy.
     if (sessionRef.current !== session) return;
+    leaving.current = true;
     onBack(saved === false ? "Your latest reading progress or history could not be saved." : "");
   };
 
@@ -1191,6 +1234,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
         }
         reason = annotation ? "This annotation changed in another tab." : "This annotation was deleted in another tab.";
       } else {
+        reportStale();
         reason = STALE_BOOK;
       }
     } catch {
@@ -1469,7 +1513,8 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
           <ToolButton icon="text" label="Appearance" active={panel === "appearance"} onClick={() => setPanel(panel === "appearance" ? null : "appearance")} />
           <ToolButton icon="bookmark" label="Bookmark" active={false} onClick={() => void addBookmark()} />
         </div>
-        {stale && <p className="panel-notice" role="alert">{STALE_BOOK} Changes here won’t be saved. Copy any draft before returning to the library.</p>}
+        {stale && <p className="panel-notice" role="alert">{STALE_BOOK} Changes here won’t be saved. You can review unsaved drafts in the library.</p>}
+        {draftReview}
       </header>
 
       <div className={`reader-layout ${panel ? "has-panel" : ""}`}>
@@ -1701,6 +1746,49 @@ function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDra
         </div>
       )}
     </div>
+  );
+}
+
+function DraftReview({ drafts, onDismiss }: {
+  drafts: InterruptedDraft[];
+  onDismiss: (entry: InterruptedDraft) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, [open]);
+
+  return (
+    <section className="panel-notice draft-review" aria-label="Interrupted edits">
+      <span role="status">A book changed in another tab. Unsaved drafts are available here.</span>
+      <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+        Review unsaved drafts ({drafts.length})
+      </button>
+      {open && (
+        <dialog className="restore-dialog" ref={dialog} aria-labelledby="draft-title"
+          onKeyDown={event => event.stopPropagation()} onCancel={() => setOpen(false)}>
+          <div className="restore-details" tabIndex={0} role="region" aria-label="Drafts from earlier copies">
+            <h2 id="draft-title">Unsaved drafts</h2>
+            <p>These drafts are only in this tab. Select and copy what you want to keep before dismissing a draft, reloading or closing the tab.</p>
+            {drafts.map(entry => (
+              <article className="comparison-copy" key={entry.id}>
+                <strong>Earlier copy of “<bdi>{entry.title}</bdi>” · {entry.draft.color ?? "yellow"} highlight</strong>
+                <label>Draft note<textarea readOnly value={entry.draft.note} placeholder="No note" /></label>
+                <label>Draft tags<textarea readOnly value={entry.draft.tags} placeholder="No tags" /></label>
+                <button className="secondary-button" type="button" onClick={() => onDismiss(entry)}>Dismiss draft</button>
+              </article>
+            ))}
+          </div>
+          <footer>
+            <button className="secondary-button" type="button" onClick={() => setOpen(false)}>Close review</button>
+          </footer>
+        </dialog>
+      )}
+    </section>
   );
 }
 
