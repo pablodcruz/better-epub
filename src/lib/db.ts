@@ -254,9 +254,12 @@ export function changeAnnotation(
 export function saveReadingPosition(
   book: BookRecord, locator: Locator, progress: number, onStale?: () => void,
   source: "navigation" | "layout" = "navigation",
+  checkpoint?: ReadingSessionRecord,
 ) {
   const next = locator.serialize();
-  return saveReaderChange(book, "books", async (current) => {
+  // The copy guard always locks books. Include sessions so backups can only
+  // observe a page turn and its reading time together.
+  return saveReaderChange(book, checkpoint ? "sessions" : "books", async (current) => {
     // Readium can report the existing locator as soon as its frame is ready.
     // That is not a page turn, and should not make a restored book look newly opened.
     const previous = current.lastLocator && Locator.deserialize(current.lastLocator)?.serialize();
@@ -264,11 +267,14 @@ export function saveReadingPosition(
     // A delayed initial report may seed a new book or repair the exact page.
     // Another window can have turned the page before we acquired the lock.
     if (source === "layout" && current.lastLocator && !samePosition) return false;
-    if (samePosition && current.progress === progress) return false;
-    // Older backups saved the chapter start even when the locator was farther in.
-    const lastOpenedAt = samePosition ? current.lastOpenedAt : Date.now();
-    await db.books.put({ ...current, lastLocator: next, progress, lastOpenedAt });
-    return true;
+    const moved = !samePosition || current.progress !== progress;
+    if (moved) {
+      // Older backups saved the chapter start even when the locator was farther in.
+      const lastOpenedAt = samePosition ? current.lastOpenedAt : Date.now();
+      await db.books.put({ ...current, lastLocator: next, progress, lastOpenedAt });
+    }
+    if (checkpoint) await db.sessions.put(checkpoint);
+    return moved || !!checkpoint;
   }, onStale);
 }
 

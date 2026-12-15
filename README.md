@@ -35,7 +35,7 @@ EPUB files are untrusted archives. Imports preflight archive entries before deco
 
 The source EPUB, extracted resources, preferences, annotations, and reading-session history are stored under the `better-epub` browser origin in IndexedDB. Browser storage is device- and origin-specific. Use **Backup** regularly to download a copy of the whole library.
 
-**Minutes this week** counts visible reading over the last seven days. Each session contributes its first six visible hours within that window. Overlapping time counts once, even across different books. Older sessions without visibility timestamps still count separately by their end date.
+**Minutes this week** counts visible reading over the last seven days. After five seconds of visible reading, each saved page turn includes the time read so far, even in backups made from a second window. Hiding or leaving the reader saves the remaining time. Each session contributes its first six visible hours within that window. Overlapping time counts once, even across different books. Older sessions without visibility timestamps still count separately by their end date.
 
 Importing a JSON or `.annotations` notebook keeps saved entries with matching IDs. If any skipped notes, quotes, tags, colors or entry types differ, choose **Review skipped changes** in Notes. Select and copy any incoming text you want to keep before dismissing the review, importing another file or leaving the book. The comparison shows what was saved at import time. It never overwrites your notes.
 

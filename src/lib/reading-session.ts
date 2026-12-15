@@ -1,7 +1,7 @@
 import { Locator } from "@readium/shared";
 import { db, saveReaderChange, saveReadingPosition } from "./db";
 import { legacyPageProgress, readingProgress } from "./navigation";
-import type { BookRecord } from "./types";
+import type { BookRecord, ReadingSessionRecord } from "./types";
 
 export async function getWeeklyReadingMinutes(now = Date.now()) {
   const weekStart = now - 7 * 24 * 60 * 60_000;
@@ -80,13 +80,6 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
   let saving: Promise<boolean> | undefined;
   let closing: Promise<boolean> | undefined;
 
-  function flushPosition() {
-    if (!pending) return;
-    window.clearTimeout(timer);
-    saving = completed(saveReadingPosition(book, pending, progress, onStale, navigated ? "navigation" : "layout"));
-    pending = undefined;
-  }
-
   function positionChanged(locator: Locator, source: "navigation" | "layout" = "navigation") {
     if (closing) return false;
     // Readium can report the same page when a turn hits the end of the book.
@@ -112,30 +105,61 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
     pending = locator;
     progress = readingProgress(locator.locations, book.manifest.readingOrder.length);
     window.clearTimeout(timer);
-    timer = window.setTimeout(flushPosition, 250);
+    timer = window.setTimeout(() => flush("debounce"), 250);
     return true;
   }
 
-  async function persist(pausing = false): Promise<boolean> {
-    if (closing) return closing;
-    flushPosition();
+  function captureHistory(pausing: boolean): ReadingSessionRecord | undefined {
     // A visibilitychange and pagehide can describe the same transition.
     // Close each span synchronously, even if its save is still in flight.
     if (visibleSince !== undefined) {
       const endedAt = Math.max(visibleSince, Date.now());
       const elapsed = endedAt - visibleSince;
-      if (elapsed > 0) activeSpans.push([visibleSince, endedAt]);
+      if (elapsed > 0) {
+        // A page turn extends the current visible interval. Replace the tuple
+        // so an earlier snapshot still waiting for its transaction stays intact.
+        const last = activeSpans.at(-1);
+        if (last?.[1] === visibleSince) activeSpans[activeSpans.length - 1] = [last[0], endedAt];
+        else activeSpans.push([visibleSince, endedAt]);
+      }
       activeMs += elapsed;
       visibleSince = pausing ? undefined : endedAt;
       if (activeMs >= 5_000 && (elapsed > 0 || progress !== savedProgress)) {
-        const snapshot = {
+        savedProgress = progress;
+        return {
           id, bookId: book.id, startedAt, endedAt, activeMs, activeSpans: activeSpans.slice(),
           startProgress, endProgress: progress,
         };
-        history = completed(saveReaderChange(book, "sessions", () => db.sessions.put(snapshot), onStale));
-        savedProgress = progress;
       }
     }
+  }
+
+  function flush(reason: "debounce" | "pause" | "persist") {
+    const snapshot = reason === "debounce" && !navigated ? undefined : captureHistory(reason === "pause");
+    if (pending) {
+      window.clearTimeout(timer);
+      const checkpoint = navigated ? snapshot : undefined;
+      saving = completed(saveReadingPosition(book, pending, progress, onStale, navigated ? "navigation" : "layout", checkpoint));
+      pending = undefined;
+      if (checkpoint) {
+        history = saving;
+        return;
+      }
+    }
+    if (snapshot) history = saveHistory(snapshot);
+  }
+
+  async function saveHistory(snapshot: ReadingSessionRecord) {
+    // Hiding or leaving can add time without a turn. Never save an end
+    // position that failed to commit or overwrite a newer checkpoint.
+    if (saving && !(await saving)) return false;
+    if (snapshot.activeMs !== activeMs || snapshot.endProgress !== savedProgress) return true;
+    return completed(saveReaderChange(book, "sessions", () => db.sessions.put(snapshot), onStale));
+  }
+
+  async function persist(pausing = false): Promise<boolean> {
+    if (closing) return closing;
+    flush(pausing ? "pause" : "persist");
     // Include writes started by the debounce timer or an earlier hide.
     const results = await Promise.all([saving, history]);
     return !results.includes(false);

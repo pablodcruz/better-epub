@@ -531,6 +531,86 @@ describe("reader save timing", () => {
     expect(await db.books.get(restored.id)).toEqual({ ...restored, progress: 0.51 });
   });
 
+  it("backs up a visible reader's history with each saved turn before leaving the book", async () => {
+    await db.resources.put({
+      bookId: opened.id, path: "__source__.epub", mediaType: "application/epub+zip",
+      blob: new NodeBlob(["generated fixture"]) as unknown as Blob,
+    });
+    const start = Date.now();
+    const session = startReadingSession(opened);
+    using writes = vi.spyOn(storage, "saveReadingPosition");
+    const turn = async (page: Locator, selected?: BookRecord) => {
+      vi.advanceTimersByTime(120_000 - 250);
+      session.positionChanged(page);
+      vi.advanceTimersByTime(250);
+      await writes.mock.results.at(-1)!.value;
+      const backup = await createLibraryBackup(selected);
+      const [entry] = JSON.parse(strFromU8(unzipSync(new Uint8Array(backup.bytes))["backup.json"])).books;
+      expect(entry.book.lastLocator).toEqual(page.serialize());
+      return entry.sessions;
+    };
+    const first = await turn(latest);
+    expect(first).toMatchObject([{
+      activeMs: 120_000, activeSpans: [[start, start + 120_000]], startProgress: 0.51, endProgress: 0.53,
+    }]);
+    expect(await turn(location(0.1), opened)).toMatchObject([{
+      id: first[0].id, activeMs: 240_000, activeSpans: [[start, start + 240_000]], endProgress: 0.55,
+    }]);
+    vi.advanceTimersByTime(60_000);
+    await session.finish();
+    expect(await db.sessions.toArray()).toMatchObject([{
+      id: first[0].id, activeMs: 300_000, activeSpans: [[start, start + 300_000]], endProgress: 0.55,
+    }]);
+  });
+
+  it("excludes a hidden gap when a saved turn crosses the five-second minimum", async () => {
+    const start = Date.now();
+    const session = startReadingSession(opened);
+    vi.advanceTimersByTime(2_000);
+    await session.pause();
+    vi.advanceTimersByTime(60_000);
+    session.resume();
+    using writes = vi.spyOn(storage, "saveReadingPosition");
+    vi.advanceTimersByTime(2_750);
+    session.positionChanged(latest);
+    vi.advanceTimersByTime(250);
+    await writes.mock.results[0].value;
+    expect(await db.sessions.toArray()).toMatchObject([{
+      activeMs: 5_000, activeSpans: [[start, start + 2_000], [start + 62_000, start + 65_000]],
+    }]);
+    await session.finish();
+  });
+
+  it.each([0, 1_000])("keeps both records unchanged on failure and exit %i ms later", async delay => {
+    using write = vi.spyOn(db.sessions, "put").mockRejectedValueOnce(new Error("Storage full"));
+    const session = startReadingSession(opened);
+    vi.advanceTimersByTime(6_000);
+    session.positionChanged(latest);
+    vi.advanceTimersByTime(250 + delay);
+    expect(await session.finish()).toBe(false);
+    expect(write).toHaveBeenCalledOnce();
+    expect(await db.books.get(opened.id)).toEqual(opened);
+    expect(await db.sessions.count()).toBe(0);
+  });
+
+  it("recovers the entire visible interval on a later turn after an aborted checkpoint", async () => {
+    using write = vi.spyOn(db.sessions, "put").mockRejectedValueOnce(new Error("Storage full"));
+    const session = startReadingSession(opened);
+    vi.advanceTimersByTime(6_000);
+    session.positionChanged(latest);
+    vi.advanceTimersByTime(250);
+    expect(await session.persist()).toBe(false);
+    vi.advanceTimersByTime(1_000);
+    expect(await session.persist()).toBe(false);
+    expect(await db.sessions.count()).toBe(0);
+    session.positionChanged(location(0.1));
+    vi.advanceTimersByTime(250);
+    expect(await session.finish()).toBe(true);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(await db.books.get(opened.id)).toMatchObject({ progress: 0.55 });
+    expect(await db.sessions.toArray()).toMatchObject([{ activeMs: 7_500, endProgress: 0.55 }]);
+  });
+
   it("includes the last turn and session end in a backup started immediately on return", async () => {
     await db.resources.put({
       bookId: opened.id, path: "__source__.epub", mediaType: "application/epub+zip",
@@ -609,7 +689,7 @@ describe("reader save timing", () => {
   });
 
   it("reuses a hide write on a quick return and keeps the last visible end time", async () => {
-    using writes = vi.spyOn(storage, "saveReaderChange");
+    using writes = vi.spyOn(db.sessions, "put");
     const session = startReadingSession(opened);
     vi.advanceTimersByTime(60_000);
     session.positionChanged(latest);
