@@ -1725,10 +1725,125 @@ it.each(["Listen", "shortcut"])("starts %s on the current page and follows only 
     expect(navigator.go).toHaveBeenCalledOnce();
     const next = initial!.copyWithLocations({ progression: 0.2 });
     await act(async () => listeners.positionChanged(next));
+    expect(button("Stop read aloud")).toBeVisible();
     await act(async () => button("Back to library")!.click());
     await vi.waitFor(() => expect(shelf()).toBeVisible());
     expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.6, lastLocator: next.serialize() });
   }
+});
+
+it.each(["Next page", "paused shortcut", "swipe"])("keeps the new page after %s interrupts Read aloud", async action => {
+  const voice = mockSpeech();
+  const { initial, listeners, navigator } = await openRestoredReader(0.59);
+  const next = initial!.copyWithLocations({ progression: 0.22 });
+  const decorations = vi.spyOn(navigator, "applyDecorations");
+  const load = vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([
+    { id: "1", text: "Hello.", locator: initial! },
+    { id: "2", text: "Still on the old page.", locator: initial! },
+  ]);
+  await act(async () => button("Listen")!.click());
+  await act(async () => voice.start());
+  if (action === "paused shortcut") await act(async () => button("Listen")!.click());
+  voice.cancel.mockClear().mockImplementationOnce(() => voice.fail("synthesis-failed"));
+  decorations.mockClear();
+  const stage = document.querySelector(".reader-stage")!;
+  await act(async () => {
+    if (action === "Next page") button(action)!.click();
+    else if (action === "paused shortcut") keyDown(stage, "PageDown");
+    else {
+      stage.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, clientX: 150 }));
+      stage.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, isPrimary: true, clientX: 50 }));
+    }
+    voice.end();
+    listeners.positionChanged(next);
+    voice.start();
+    voice.fail("synthesis-failed");
+  });
+  expect(navigator.goForward).toHaveBeenCalledOnce();
+  expect(navigator.go).not.toHaveBeenCalled();
+  expect(voice.cancel).toHaveBeenCalledOnce();
+  expect(voice.speak).toHaveBeenCalledOnce();
+  expect(decorations).toHaveBeenCalledExactlyOnceWith([], "read-aloud");
+  expect(button("Stop read aloud")).toBeNull();
+  expect(document.querySelector(".reader-header [role=alert]")).toBeNull();
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent("61%");
+  await act(async () => button("Listen")!.click());
+  expect(load.mock.calls[1][2]).toEqual(next);
+  expect(voice.resume).not.toHaveBeenCalled();
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.61, lastLocator: next.serialize() });
+});
+
+it("invalidates pending speech loads on a committed seek and Return, leaving previews alone", async () => {
+  const voice = mockSpeech();
+  const { initial, navigator } = await openRestoredReader(0.25);
+  const queue = [{ id: "1", text: "Hello.", locator: initial! }];
+  let finish!: () => void;
+  const held = new Promise<speech.SpeechSegment[]>(resolve => { finish = () => resolve(queue); });
+  vi.spyOn(speech, "loadSpeechSegments").mockReturnValueOnce(held).mockResolvedValueOnce(queue).mockReturnValueOnce(held);
+  await act(async () => button("Listen")!.click());
+  const slider = document.querySelector<HTMLInputElement>(".footer-progress input")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider, "0.75");
+    slider.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(document.querySelector(".read-aloud-play")).toBeDisabled();
+  await act(async () => { slider.dispatchEvent(new PointerEvent("pointerup", { bubbles: true })); });
+  expect(button("Stop read aloud")).toBeNull();
+  expect(navigator.go).toHaveBeenCalledOnce();
+  await act(async () => button("Listen")!.click());
+  await act(async () => voice.end());
+  expect(document.querySelector(".read-aloud-play")).toBeDisabled();
+  await act(async () => document.querySelector<HTMLButtonElement>(".reader-footer-actions button")!.click());
+  expect(navigator.go).toHaveBeenLastCalledWith(initial, expect.any(Boolean), expect.any(Function));
+  await act(async () => finish());
+  expect(button("Stop read aloud")).toBeNull();
+  expect(voice.speak).toHaveBeenCalledOnce();
+  expect(document.querySelector(".reader-header [role=alert]")).toBeNull();
+});
+
+it.each(["tap", "click"])("stops speech on an edge %s before Readium reports the new page", async action => {
+  const voice = mockSpeech();
+  const { initial, listeners } = await openReaderSurface("frame");
+  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([
+    { id: "1", text: "Hello.", locator: initial! },
+    { id: "2", text: "Old page.", locator: initial! },
+  ]);
+  await act(async () => button("Listen")!.click());
+  voice.cancel.mockClear();
+  const tap = {} as Parameters<typeof listeners.tap>[0];
+  await act(async () => {
+    listeners.tap(tap);
+    listeners.miscPointer(1);
+  });
+  expect(voice.cancel).not.toHaveBeenCalled();
+  await act(async () => {
+    if (action === "click") listeners.click(tap);
+    else listeners.tap(tap);
+  });
+  await act(async () => voice.end());
+  expect(voice.cancel).toHaveBeenCalledOnce();
+  expect(voice.speak).toHaveBeenCalledOnce();
+  expect(button("Stop read aloud")).toBeNull();
+});
+
+it.each(["wheel", "ArrowDown"])("interrupts speech when a frame %s moves the page", async action => {
+  const voice = mockSpeech();
+  const { initial, target, listeners } = await openReaderSurface("frame");
+  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
+  await act(async () => button("Listen")!.click());
+  voice.cancel.mockClear();
+  await act(async () => {
+    listeners.positionChanged(initial!);
+    if (action === "wheel") target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 10 }));
+    else keyDown(target, action);
+    listeners.positionChanged(initial!);
+  });
+  expect(voice.cancel).not.toHaveBeenCalled();
+  await act(async () => listeners.positionChanged(initial!.copyWithLocations({ progression: 0.8 })));
+  expect(voice.cancel).toHaveBeenCalledOnce();
+  expect(button("Stop read aloud")).toBeNull();
 });
 
 it("does not restart the chapter if the matching page cannot be found", async () => {
