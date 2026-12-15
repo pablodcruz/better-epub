@@ -62,6 +62,11 @@ interface StorageStatus {
   persisted?: boolean;
   notice?: string;
 }
+type FileLaunchConsumer = (launch: { files: FileSystemFileHandle[] }) => void;
+interface FileLaunchQueue {
+  setConsumer(consume: FileLaunchConsumer): void;
+}
+
 type InstallPromptEvent = Event & {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
@@ -209,10 +214,13 @@ export default function App() {
     };
   }, []);
 
-  const handleImport = useCallback(async (files: FileList | File[]) => {
+  const handleImport = useCallback(async (files: FileList | File[], unreadable = 0) => {
+    const warning = unreadable
+      ? `${unreadable} ${unreadable === 1 ? "file" : "files"} could not be read. Choose ${unreadable === 1 ? "it" : "them"} again to retry.`
+      : "";
     const candidates = [...files].filter(isEpubCandidate);
     if (candidates.length === 0) {
-      const message = "Choose an EPUB file to import.";
+      const message = warning || "Choose an EPUB file to import.";
       setMessage(message);
       return message;
     }
@@ -221,14 +229,15 @@ export default function App() {
     try {
       const added: string[] = [];
       const existing: string[] = [];
-      const failures: string[] = [];
+      const failures: string[] = warning ? [warning] : [];
       for (const file of candidates) {
         try {
           const { book, resources } = await importEpub(file);
           if (await saveImportedBook(book, resources)) added.push(book.title);
           else existing.push(book.title);
         } catch (error) {
-          const reason = error instanceof Error ? error.message : "The EPUB could not be imported.";
+          const reason = error instanceof Error && !(error instanceof DOMException)
+            ? error.message : "The EPUB could not be imported.";
           failures.push(`${file.name} — ${reason}`);
         }
       }
@@ -248,6 +257,37 @@ export default function App() {
       setImporting(false);
     }
   }, [refresh, protectLibrary]);
+
+  // The window has one consumer, including across Strict Mode effect replays.
+  // A later launch must wait for earlier file reads and database writes.
+  const launchRegistered = useRef(false);
+  useEffect(() => {
+    const queue = (window as Window & { launchQueue?: FileLaunchQueue }).launchQueue;
+    if (launchRegistered.current || typeof queue?.setConsumer !== "function") return;
+    let pending = Promise.resolve();
+    const consume: FileLaunchConsumer = ({ files }) => {
+      if (!files.length) return;
+      pending = pending.then(async () => {
+        const opened: File[] = [];
+        for (const handle of files) {
+          try {
+            opened.push(await handle.getFile());
+          } catch {
+            // Permission may have been revoked for just one file.
+          }
+        }
+        await handleImport(opened, files.length - opened.length);
+      }).catch(() => setMessage("The files could not be imported. Choose them again to retry."));
+      return pending;
+    };
+    launchRegistered.current = true;
+    try {
+      queue.setConsumer(consume);
+    } catch {
+      // The optional API can be unavailable even if exposed by the browser.
+      if (location.search === "?import=epub") setMessage("Choose your EPUB file in the library to import it.");
+    }
+  }, [handleImport, setMessage]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -378,7 +418,8 @@ export default function App() {
         }}
         onBack={(message) => {
           closedSelection.current = selection;
-          setLibrary((state) => ({ ...state, selection: undefined, message }));
+          // File launches can finish while the reader is open.
+          setLibrary((state) => ({ ...state, selection: undefined, message: [message, state.message].filter(Boolean).join(" ") }));
           void refresh();
         }}
       />

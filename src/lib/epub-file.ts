@@ -3,3 +3,9 @@
 export function isEpubCandidate(file: File) {
   return file.type === "application/epub+zip" || file.name.toLowerCase().endsWith(".epub");
 }
+
+// The manifest file action is a separate navigation from the share target.
+export function isEpubFileLaunch(request: Pick<Request, "method" | "mode" | "url">, scope: string) {
+  return request.method === "GET" && request.mode === "navigate"
+    && request.url === new URL("./?import=epub", scope).href;
+}

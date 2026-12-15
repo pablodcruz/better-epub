@@ -75,6 +75,24 @@ describe("EPUB import", () => {
     });
   });
 
+  it("keeps a readable backup source when a launched file is replaced on disk", async () => {
+    const file = makeEpub();
+    const original = await file.arrayBuffer();
+    const read = vi.spyOn(file, "arrayBuffer");
+    const diskSlice = file.slice(0, file.size, file.type);
+    vi.spyOn(file, "slice").mockReturnValue(diskSlice);
+
+    const imported = await importEpub(file);
+    const replaced = new DOMException("File changed", "NotReadableError");
+    read.mockRejectedValue(replaced);
+    vi.spyOn(diskSlice, "arrayBuffer").mockRejectedValue(replaced);
+
+    const source = imported.resources.find(row => row.path === "__source__.epub")!;
+    expect(source.blob).toMatchObject({ type: "application/epub+zip", size: file.size });
+    expect(await source.blob.arrayBuffer()).toEqual(original);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it("stores the complete book in the local database", async () => {
     const imported = await importEpub(makeEpub());
     await saveImportedBook(imported.book, imported.resources);

@@ -186,7 +186,8 @@ export async function importEpub(file: File): Promise<ImportedBook> {
     bookId: id,
     path: "__source__.epub",
     mediaType: "application/epub+zip",
-    blob: file.slice(0, file.size, "application/epub+zip"),
+    // File slices can become unreadable after the original is moved or replaced.
+    blob: new Blob([source], { type: "application/epub+zip" }),
   });
 
   const now = Date.now();

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { isEpubFileLaunch } from "./lib/epub-file";
 import { registerReaderWorker } from "./register-worker";
 
 afterEach(() => {
@@ -64,4 +65,15 @@ it("leaves unsupported browsers alone", async () => {
   const reload = vi.fn();
   await registerReaderWorker(reload);
   expect(reload).not.toHaveBeenCalled();
+});
+
+it("serves the offline shell only for the declared file launch navigation", () => {
+  const scope = "https://example.org/books/";
+  const request = { method: "GET", mode: "navigate" as const, url: scope + "?import=epub" };
+  expect(isEpubFileLaunch(request, scope)).toBe(true);
+  for (const override of [
+    { method: "POST" }, { mode: "cors" as const }, { url: scope + "?shared=1" },
+    { url: scope + "?import=epub&extra=1" }, { url: scope + "resource?import=epub" },
+    { url: "https://other.example/books/?import=epub" },
+  ]) expect(isEpubFileLaunch({ ...request, ...override }, scope)).toBe(false);
 });

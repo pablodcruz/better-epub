@@ -3,7 +3,7 @@ import * as readium from "@readium/navigator";
 import { Locator } from "@readium/shared";
 import { Blob as NodeBlob } from "node:buffer";
 import { strFromU8, unzipSync, zipSync } from "fflate";
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import App from "./App";
@@ -624,6 +624,84 @@ it("reports a real restore failure and leaves the original book alone", async ()
   expect(shelf()).toHaveTextContent("The backup changed");
   expect(shelf()).not.toHaveTextContent("1 book restored");
   expect(button("Open First")).toBeVisible();
+});
+
+type Launch = { files: { getFile(): Promise<File> }[] };
+async function mountWithLaunchQueue(initial: Launch) {
+  let send!: (launch: Launch) => Promise<void>;
+  let pending!: Promise<void>;
+  const setConsumer = vi.fn((consume: typeof send) => {
+    send = consume;
+    pending = send(initial);
+  });
+  vi.stubGlobal("launchQueue", { setConsumer });
+  await act(async () => root.render(<StrictMode><App /></StrictMode>));
+  expect(setConsumer).toHaveBeenCalledOnce();
+  await act(async () => {
+    await pending;
+    await settleReader();
+  });
+  await vi.waitFor(() => expect(button("Open First")).toBeVisible());
+  return send;
+}
+
+it("keeps the picker usable if file launch registration fails", async () => {
+  const setConsumer = vi.fn(() => { throw new DOMException("private data", "NotAllowedError"); });
+  vi.stubGlobal("launchQueue", { setConsumer });
+  await act(async () => root.render(<StrictMode><App /></StrictMode>));
+  expect(setConsumer).toHaveBeenCalledOnce();
+  expect(document.querySelector('input[accept^=".epub"]')).toBeEnabled();
+  expect(shelf()).not.toHaveTextContent("private data");
+});
+
+it("imports pending file launches once and keeps readable files alongside failures", async () => {
+  const file = new File(["source"], "River.EPUB");
+  const getFile = vi.fn(async () => file);
+  const type = "application/epub+zip";
+  const parse = vi.spyOn(epub, "importEpub").mockResolvedValue({
+    book: { ...book, id: "river", title: "River" }, generatedIdentifier: false,
+    resources: [{ bookId: "river", path: "__source__.epub", mediaType: type, blob: new NodeBlob(["source"]) as unknown as Blob }],
+  });
+  const denied = { getFile: async () => { throw new DOMException("private path", "NotAllowedError"); } };
+  const send = await mountWithLaunchQueue({ files: [
+    denied, { getFile: async () => new File([], "ignored.txt") }, { getFile },
+  ] });
+  expect(getFile).toHaveBeenCalledOnce();
+  expect(parse).toHaveBeenCalledExactlyOnceWith(file);
+  expect(button("Open River")).toBeVisible();
+  expect(shelf()).toHaveTextContent(/River.*imported locally.*could not be read/i);
+  expect(shelf()).not.toHaveTextContent(/private path/);
+
+  await act(async () => send({ files: [] }));
+  expect(shelf()).toHaveTextContent(/River.*imported locally/);
+  await act(async () => send({ files: [{ getFile }] }));
+  expect(shelf()).toHaveTextContent(/River.*already in your library/);
+  expect(await storage.db.books.count()).toBe(3);
+});
+
+it("handles successive file launches in order without closing the active book", async () => {
+  const send = await mountWithLaunchQueue({ files: [] });
+  await openFirst();
+  const activeReader = reader();
+  const parse = vi.spyOn(epub, "importEpub").mockImplementation(async file => ({
+    book: { ...book, id: file.name, title: file.name }, resources: [], generatedIdentifier: false,
+  }));
+  let release!: (file: File) => void;
+  const slow = new Promise<File>(resolve => { release = resolve; });
+  await act(async () => {
+    const first = send({ files: [{ getFile: () => slow }] });
+    const second = send({ files: [{ getFile: async () => new File([], "Ocean.epub") }] });
+    await Promise.resolve();
+    expect(parse).not.toHaveBeenCalled();
+    release(new File([], "River.epub"));
+    await Promise.all([first, second]);
+  });
+  expect(parse.mock.calls.map(([file]) => file.name)).toEqual(["River.epub", "Ocean.epub"]);
+  expect(reader()).toBe(activeReader);
+  await act(async () => button("Back to library")!.click());
+  expect(shelf()).toHaveTextContent(/Ocean.epub.*imported locally/);
+  expect(button("Open River.epub")).toBeVisible();
+  expect(button("Open Ocean.epub")).toBeVisible();
 });
 
 it("imports EPUBs by name or media type and reports duplicates and invalid archives in a mixed batch", async () => {
