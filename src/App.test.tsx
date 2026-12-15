@@ -1,3 +1,4 @@
+import Dexie from "dexie";
 import { strFromU8, unzipSync } from "fflate";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -38,6 +39,7 @@ beforeEach(async () => {
   });
   root = createRoot(document.body.appendChild(document.createElement("div")));
   await act(async () => root.render(<App />));
+  await act(async () => { await storage.db.books.count(); });
   await vi.waitFor(() => expect(button("Open First")).toBeVisible());
 });
 afterEach(async () => {
@@ -47,8 +49,14 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+// Let the reader's queued IndexedDB reads and writes finish inside act.
+const settleReader = () => storage.db.transaction("rw", [storage.db.books, storage.db.preferences, storage.db.annotations], () => {});
+
 async function openFirst() {
-  await act(async () => button("Open First")!.click());
+  await act(async () => {
+    button("Open First")!.click();
+    await settleReader();
+  });
   await vi.waitFor(() => expect(reader()).toHaveTextContent("First"));
 }
 
@@ -512,7 +520,10 @@ async function openNotes() {
   });
   await storage.db.annotations.add(note);
   await openFirst();
-  await act(async () => button("Notes")!.click());
+  await act(async () => {
+    button("Notes")!.click();
+    await settleReader();
+  });
   await vi.waitFor(() => expect(button("Edit annotation")).toBeVisible());
   return downloads;
 }
@@ -520,8 +531,91 @@ async function openNotes() {
 function enterDraft(label: string, value: string) {
   const field = document.querySelector(`[aria-label="${label}"]`)!;
   Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
-  field.dispatchEvent(new Event("input", { bubbles: true }));
+  field.dispatchEvent(new Event(field instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
 }
+
+const saveEdit = () => document.querySelector<HTMLButtonElement>(".annotation-edit-actions .primary-button")!;
+const cancelEdit = () => document.querySelector<HTMLButtonElement>(".annotation-edit-actions .secondary-button")!;
+
+it("keeps the exact edit through text and type filters and closing Notes until Save", async () => {
+  await openNotes();
+  await act(async () => button("Edit annotation")!.click());
+  await act(async () => {
+    enterDraft("Annotation note", "  Revised\n  ");
+    enterDraft("Annotation tags", " one,  two, ");
+    button("blue highlight")!.click();
+  });
+  for (const [label, hide, show] of [["Filter notebook", "missing", ""], ["Filter annotation type", "bookmark", "all"]]) {
+    await act(async () => enterDraft(label, hide));
+    expect(document.querySelector(".annotation-card")).toBeNull();
+    await act(async () => enterDraft(label, show));
+    expect(document.querySelector('[aria-label="Annotation note"]')).toHaveValue("  Revised\n  ");
+  }
+  await act(async () => button("Close panel")!.click());
+  expect(document.querySelector(".annotation-card")).toBeNull();
+  await act(async () => button("Notes")!.click());
+  expect(document.querySelector('[aria-label="Annotation note"]')).toHaveValue("  Revised\n  ");
+  expect(document.querySelector('[aria-label="Annotation tags"]')).toHaveValue(" one,  two, ");
+  expect(button("blue highlight")).toHaveAttribute("aria-pressed", "true");
+  expect(await storage.db.annotations.get(note.id)).toEqual(note);
+
+  await act(async () => {
+    saveEdit().click();
+    await settleReader();
+  });
+  await vi.waitFor(() => expect(button("Edit annotation")).toBeVisible());
+  expect(await storage.db.annotations.get(note.id)).toMatchObject({ note: "Revised", tags: ["one", "two"], color: "blue" });
+});
+
+it("keeps drafts independent across panels and cancels only the visible edit", async () => {
+  const second = { ...note, id: "second", note: "Second", createdAt: 2 };
+  await storage.db.annotations.add(second);
+  await openNotes();
+  for (const entry of [note, second]) {
+    await act(async () => enterDraft("Filter notebook", entry.note));
+    await act(async () => button("Edit annotation")!.click());
+    await act(async () => enterDraft("Annotation note", `Draft for ${entry.id}`));
+  }
+  await act(async () => button("Contents")!.click());
+  expect(document.querySelector(".annotation-card")).toBeNull();
+  await act(async () => button("Notes")!.click());
+  await act(async () => enterDraft("Filter notebook", second.note));
+  expect(document.querySelector('[aria-label="Annotation note"]')).toHaveValue("Draft for second");
+  await act(async () => cancelEdit().click());
+  await act(async () => enterDraft("Filter notebook", ""));
+  expect(document.querySelector(".annotation-open")).toHaveTextContent(second.note);
+  expect(document.querySelector('[aria-label="Annotation note"]')).toHaveValue("Draft for note");
+  expect(await storage.db.annotations.bulkGet([note.id, second.id])).toEqual([note, second]);
+
+  await storage.db.books.put(replacement);
+  await act(refresh);
+  await act(settleReader);
+  await vi.waitFor(() => expect(document.querySelectorAll(".annotation-open")).toHaveLength(2));
+  expect(document.querySelector(".annotation-edit-actions")).toBeNull();
+});
+
+it.each(["Save", "Delete"])("keeps %s pending when Notes is reopened", async action => {
+  await openNotes();
+  let release!: () => void;
+  const held = new Dexie.Promise<void>(resolve => { release = resolve; });
+  const change = storage.changeAnnotation;
+  const writes = vi.spyOn(storage, "changeAnnotation").mockImplementation((...args) => held.then(() => change(...args)));
+  if (action === "Save") await act(async () => button("Edit annotation")!.click());
+  const submit = () => action === "Save" ? saveEdit() : button("Delete annotation")!;
+  await act(async () => submit().click());
+  await act(async () => button("Notes")!.click());
+  await act(async () => button("Notes")!.click());
+  expect(submit()).toBeDisabled();
+  expect(action === "Save" ? cancelEdit() : button("Edit annotation")).toBeDisabled();
+  await act(async () => {
+    submit().click();
+    release();
+    await writes.mock.results[0].value;
+  });
+  expect(writes).toHaveBeenCalledOnce();
+  if (action === "Save") expect(button("Edit annotation")).toBeEnabled();
+  else expect(document.querySelector(".annotation-card")).toBeNull();
+});
 
 it.each(["changed", "deleted"])("keeps a draft separate when the annotation was %s in another tab", async (change) => {
   await openNotes();
@@ -531,12 +625,14 @@ it.each(["changed", "deleted"])("keeps a draft separate when the annotation was 
     enterDraft("Annotation tags", "one, two");
     button("pink highlight")!.click();
   });
+  await act(async () => button("Contents")!.click());
   const latest = { ...note, note: "Current" };
   if (change === "changed") await storage.db.annotations.put(latest);
   else await storage.db.annotations.delete(note.id);
+  await act(async () => button("Notes")!.click());
   await act(async () => {
-    document.querySelector<HTMLButtonElement>(".annotation-edit-actions .primary-button")!.click();
-    await storage.db.annotations.count();
+    saveEdit().click();
+    await settleReader();
   });
   await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=alert]")).toHaveTextContent(change));
   expect(document.querySelector('[aria-label="Unsaved annotation note"]')).toHaveValue("  My draft\n  ");

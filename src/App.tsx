@@ -719,7 +719,8 @@ function BookCard({ book, onOpen, onToggleFinish, onDelete }: {
 type ReaderPanel = "toc" | "notes" | "appearance" | "search" | null;
 type AnnotationDraft = { note: string; color: NonNullable<AnnotationRecord["color"]>; tags: string };
 type UnsavedDraft = AnnotationDraft & { id: string; reason: string };
-type ChangeAnnotation = (expected: AnnotationRecord, draft: AnnotationDraft | null) => Promise<void>;
+type AnnotationEdit = { expected: AnnotationRecord; draft: AnnotationDraft | null; pending: boolean };
+type ChangeAnnotation = (expected: AnnotationRecord, draft: AnnotationDraft | null) => void;
 type ReaderViewProps = { book: BookRecord; onBack: (message: string) => void };
 
 function ReaderView(props: ReaderViewProps) {
@@ -759,6 +760,8 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
   const sessionRef = useRef<ReturnType<typeof startReadingSession> | null>(null);
   const [preferences, setPreferences] = useState<ReaderPreferencesRecord | null>(null);
   const [annotations, setAnnotations] = useState<AnnotationRecord[]>([]);
+  // Cards can unmount while editing or writing. Keep their state with this book copy.
+  const [edits, setEdits] = useState(() => new Map<string, AnnotationEdit>());
   const [unsavedDrafts, setUnsavedDrafts] = useState<UnsavedDraft[]>([]);
   const [selection, setSelection] = useState<BasicTextSelection | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
@@ -1104,7 +1107,21 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
     setAnnotations((current) => [...current, annotation]);
   };
 
+  const setEdit = (id: string, edit: AnnotationEdit | null) => {
+    setEdits(current => {
+      const next = new Map(current);
+      if (edit) next.set(id, edit);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  const changeDraft: ChangeAnnotation = (expected, draft) => {
+    setEdit(expected.id, draft && { expected, draft, pending: false });
+  };
+
   const updateAnnotation: ChangeAnnotation = async (expected, draft) => {
+    setEdit(expected.id, { expected, draft, pending: true });
     const patch = draft && { note: draft.note.trim() || undefined, color: draft.color, tags: parseTags(draft.tags) };
     let reason: string;
     try {
@@ -1124,6 +1141,8 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
       }
     } catch {
       reason = "The annotation could not be updated.";
+    } finally {
+      setEdit(expected.id, null);
     }
     if (draft) {
       // Keep the original input available even if the saved entry is gone or filtered out.
@@ -1395,7 +1414,7 @@ function ReaderSession({ book, onBack, panel, setPanel }: ReaderViewProps & {
             {panel === "notes" && <NotesPanel annotations={annotations} stale={stale} notice={notice} onNavigate={(annotation) => {
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
-            }} onChange={updateAnnotation} onImport={handleAnnotationImport} book={book}
+            }} edits={edits} onDraftChange={changeDraft} onChange={updateAnnotation} onImport={handleAnnotationImport} book={book}
               unsavedDrafts={unsavedDrafts} onDismiss={(id) => setUnsavedDrafts((drafts) => drafts.filter((draft) => draft.id !== id))} />}
             {panel === "appearance" && preferences && <AppearancePanel preferences={preferences} onChange={updatePreferences} />}
             {panel === "search" && <SearchPanel query={query} results={searchResults} activeIndex={activeSearchIndex} searching={searching} onQuery={setQuery} onSubmit={runSearch} onNavigate={(index) => navigateSearchResult(index)} />}
@@ -1492,12 +1511,14 @@ function TocItems({ items, onNavigate }: { items: ManifestLinkJson[]; onNavigate
   );
 }
 
-function NotesPanel({ book, annotations, stale, notice, onNavigate, onChange, onImport, unsavedDrafts, onDismiss }: {
+function NotesPanel({ book, annotations, stale, notice, onNavigate, edits, onDraftChange, onChange, onImport, unsavedDrafts, onDismiss }: {
   book: BookRecord;
   annotations: AnnotationRecord[];
   stale: boolean;
   notice: string;
   onNavigate: (annotation: AnnotationRecord) => void;
+  edits: Map<string, AnnotationEdit>;
+  onDraftChange: ChangeAnnotation;
   onChange: ChangeAnnotation;
   onImport: (file: File) => void;
   unsavedDrafts: UnsavedDraft[];
@@ -1597,29 +1618,29 @@ function NotesPanel({ book, annotations, stale, notice, onNavigate, onChange, on
       </div>}
       {annotations.length === 0 ? <p className="empty-panel">Select text to highlight it, or press B to bookmark your location.</p> : filtered.length === 0 ? <p className="empty-panel">No notebook entries match this filter.</p> : (
         <div className="annotation-list">
-          {[...filtered].reverse().map((annotation) => <AnnotationCard key={annotation.id} book={book} annotation={annotation} onNavigate={onNavigate} onChange={onChange} />)}
+          {[...filtered].reverse().map((annotation) => (
+            <AnnotationCard key={annotation.id} book={book} annotation={annotation} onNavigate={onNavigate}
+              edit={edits.get(annotation.id)} onDraftChange={onDraftChange} onChange={onChange} />
+          ))}
         </div>
       )}
     </div>
   );
 }
 
-function AnnotationCard({ book, annotation, onNavigate, onChange }: {
+function AnnotationCard({ book, annotation, onNavigate, edit, onDraftChange, onChange }: {
   book: BookRecord;
   annotation: AnnotationRecord;
   onNavigate: (annotation: AnnotationRecord) => void;
+  edit?: AnnotationEdit;
+  onDraftChange: ChangeAnnotation;
   onChange: ChangeAnnotation;
 }) {
-  const [draft, setDraft] = useState<(AnnotationDraft & { expected: AnnotationRecord }) | null>(null);
-  const [pending, setPending] = useState(false);
-  const submit = async () => {
-    setPending(true);
-    await onChange(draft?.expected ?? annotation, draft);
-    setDraft(null);
-    setPending(false);
-  };
-  const edit = () => setDraft({
-    expected: annotation, note: annotation.note ?? "", color: annotation.color ?? "yellow", tags: (annotation.tags ?? []).join(", "),
+  const { expected = annotation, draft = null, pending = false } = edit ?? {};
+  const submit = () => onChange(expected, draft);
+  const setDraft = (value: AnnotationDraft | null) => onDraftChange(expected, value);
+  const startEdit = () => setDraft({
+    note: annotation.note ?? "", color: annotation.color ?? "yellow", tags: (annotation.tags ?? []).join(", "),
   });
   const locator = Locator.deserialize(annotation.locator);
   const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${book.title}`, book.author, locator?.title].filter(Boolean).join(", ");
@@ -1643,7 +1664,7 @@ function AnnotationCard({ book, annotation, onNavigate, onChange }: {
         <small>{new Date(annotation.createdAt).toLocaleDateString()}</small>
       </button>
       <div className="annotation-actions">
-        <button className="icon-button" type="button" disabled={pending} onClick={edit} aria-label="Edit annotation"><Icon name="edit" /></button>
+        <button className="icon-button" type="button" disabled={pending} onClick={startEdit} aria-label="Edit annotation"><Icon name="edit" /></button>
         <button className="icon-button" type="button" onClick={() => void navigator.clipboard?.writeText(citation)} aria-label="Copy citation"><Icon name="copy" /></button>
         <button className="icon-button" type="button" disabled={pending} onClick={submit} aria-label="Delete annotation"><Icon name="trash" /></button>
       </div>
