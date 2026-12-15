@@ -40,7 +40,7 @@ import {
 import { createLibraryBackup, reviewLibraryBackup, type RestoreMode, type RestoreReview } from "./lib/backup";
 import { documentFootnote, extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
 import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, readingStatus, type PageTurn } from "./lib/navigation";
-import { adjacentResourceLocator, loadSpeechSegments, speechInView, SpeechPositionError, type SpeechSegment } from "./lib/read-aloud";
+import { adjacentResourceLocator, loadSpeechSegments, SPEECH_BATCH_SIZE, speechInView, SpeechPositionError, type SpeechSegment } from "./lib/read-aloud";
 import { findResourceMatches, type BookSearchResult } from "./lib/search";
 import type {
   AnnotationRecord,
@@ -76,6 +76,11 @@ type InstallPromptEvent = Event & {
 };
 const VOICE_ERROR = "Read aloud stopped because the system voice could not continue.";
 type ReadAloudStatus = "idle" | "loading" | "playing" | "paused";
+interface SpeechQueue {
+  batches: ReturnType<typeof loadSpeechSegments>;
+  segments: SpeechSegment[];
+  index: number;
+}
 interface SpeechSettings {
   rate: number;
   voices: SpeechSynthesisVoice[];
@@ -969,8 +974,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     pointerUp: () => undefined,
   });
   const speechSessionRef = useRef(0);
-  const speechQueueRef = useRef<SpeechSegment[]>([]);
-  const speechIndexRef = useRef(0);
+  const speechQueueRef = useRef<SpeechQueue | null>(null);
   const sessionRef = useRef<ReturnType<typeof startReadingSession> | null>(null);
   const [preferences, setPreferences] = useState<ReaderPreferencesRecord | null>(null);
   const [annotations, setAnnotations] = useState<AnnotationRecord[]>([]);
@@ -1126,6 +1130,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   useEffect(() => () => {
     speechRunRef.current = null;
     speechSessionRef.current += 1;
+    speechQueueRef.current = null;
     cancelSpeech();
   }, [book.id]);
 
@@ -1581,8 +1586,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     speechRunRef.current = null;
     speechSessionRef.current += 1;
     cancelSpeech();
-    speechQueueRef.current = [];
-    speechIndexRef.current = 0;
+    speechQueueRef.current = null;
     setReadAloudStatus("idle");
     setSpeechSegment(null);
     clearSpeechHighlight();
@@ -1600,13 +1604,23 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     }
   };
 
-  const loadSpeechQueue = async (locator: Locator, session: number, fromPage = false) => {
+  const loadSpeechQueue = async (source: Locator | SpeechQueue, session: number, fromPage = false) => {
     const publication = publicationRef.current;
     if (!publication) return stopReadAloud();
+    // Don't let skip controls request another batch while next() is pending.
+    speechQueueRef.current = null;
     setReadAloudStatus("loading");
-    let queue: SpeechSegment[];
+    let queue: SpeechQueue;
+    let batch;
     try {
-      queue = await loadSpeechSegments(publication, book, locator, true, fromPage ? readerPage(locator) : undefined);
+      queue = "batches" in source ? source : {
+        batches: loadSpeechSegments(publication, book, source, true, fromPage ? readerPage(source) : undefined),
+        segments: [],
+        index: 0,
+      };
+      // Keep the preceding batch for Previous, even when resuming mid-block.
+      queue.segments = queue.segments.slice(-SPEECH_BATCH_SIZE);
+      batch = await queue.batches.next();
     } catch (reason) {
       if (session === speechSessionRef.current) stopReadAloud(reason instanceof SpeechPositionError
         ? "Read aloud could not find text on this page. Try another page."
@@ -1614,22 +1628,29 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
       return;
     }
     if (session !== speechSessionRef.current) return;
-    if (!queue.length) return stopReadAloud("No readable text was found in this section.");
-    speechQueueRef.current = queue;
-    speakAt(0, session, fromPage);
-  };
-
-  const speakAt = (index: number, session: number, fromPage = false) => {
-    const queue = speechQueueRef.current;
-    const segment = queue[index];
-    if (!segment) {
-      const currentHref = queue.at(-1)?.locator.href ?? navigatorRef.current?.currentLocator?.href;
-      const nextLocator = currentHref ? adjacentResourceLocator(book, currentHref, 1) : undefined;
+    if (batch.done) {
+      const last = queue.segments.at(-1);
+      if (!last) return stopReadAloud("No readable text was found in this section.");
+      const nextLocator = adjacentResourceLocator(book, last.locator.href, 1);
       if (!nextLocator) return stopReadAloud();
       void loadSpeechQueue(nextLocator, session);
       return;
     }
-    speechIndexRef.current = index;
+    const firstNew = queue.segments.length;
+    queue.segments.push(...batch.value);
+    speechQueueRef.current = queue;
+    speakAt(firstNew, session, fromPage);
+  };
+
+  const speakAt = (index: number, session: number, fromPage = false) => {
+    const queue = speechQueueRef.current;
+    if (!queue) return;
+    const segment = queue.segments[index];
+    if (!segment) {
+      void loadSpeechQueue(queue, session);
+      return;
+    }
+    queue.index = index;
     setSpeechSegment(segment);
     setReadAloudStatus("playing");
     try {
@@ -1690,10 +1711,11 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   };
 
   const skipSpeech = (delta: -1 | 1) => {
-    if (!speechQueueRef.current.length) return;
+    const queue = speechQueueRef.current;
+    if (!queue) return;
     const session = ++speechSessionRef.current;
     if (!cancelSpeech()) return stopReadAloud(VOICE_ERROR);
-    speakAt(Math.max(0, speechIndexRef.current + delta), session);
+    speakAt(Math.max(0, queue.index + delta), session);
   };
 
   const navigateToLocator = (locator: Locator, source: "jump" | "return" | "speech" = "jump") => {
@@ -1884,11 +1906,11 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
 
       {readAloudStatus !== "idle" && (
         <div className="read-aloud-bar" role="region" aria-label="Read aloud controls">
-          <button className="icon-button" type="button" onClick={() => skipSpeech(-1)} aria-label="Previous sentence"><Icon name="previous" /></button>
+          <button className="icon-button" type="button" onClick={() => skipSpeech(-1)} disabled={readAloudStatus === "loading"} aria-label="Previous sentence"><Icon name="previous" /></button>
           <button className="read-aloud-play" type="button" onClick={startReadAloud} disabled={readAloudStatus === "loading"}>
             <Icon name={readAloudStatus === "playing" ? "pause" : "play"} /> {readAloudStatus === "loading" ? "Preparing…" : readAloudStatus === "playing" ? "Pause" : "Resume"}
           </button>
-          <button className="icon-button" type="button" onClick={() => skipSpeech(1)} aria-label="Next sentence"><Icon name="next" /></button>
+          <button className="icon-button" type="button" onClick={() => skipSpeech(1)} disabled={readAloudStatus === "loading"} aria-label="Next sentence"><Icon name="next" /></button>
           <span className="speech-preview">{speechSegment?.text}</span>
           <label>Speed<select value={speechSettings.rate} onChange={(event) => updateSpeechSettings({ rate: Number(event.target.value) })}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
           <label>Voice<select value={speechSettings.voice?.voiceURI ?? ""} onChange={(event) => {

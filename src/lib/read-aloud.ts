@@ -91,17 +91,20 @@ export function speechInView(page: Document, segment: SpeechSegment) {
   if (selector) return renderedBlock(page, selector)?.(segment.text, segment.offset ?? 0);
 }
 
-export async function loadSpeechSegments(
+// The reader retains the previous batch for Back, so both fit in 5,000 slots.
+export const SPEECH_BATCH_SIZE = 2_500;
+
+export async function* loadSpeechSegments(
   publication: Publication,
   book: BookRecord,
   start: Locator,
   skipFootnotes = true,
   page?: Document,
-): Promise<SpeechSegment[]> {
+): AsyncGenerator<SpeechSegment[], void> {
   const href = start.href.split("#", 1)[0];
   const manifestLink = book.manifest.readingOrder.find((item) => item.href.split("#", 1)[0] === href);
   const link = Link.deserialize({ href, type: manifestLink?.type || start.type, title: start.title });
-  if (!link) return [];
+  if (!link) return;
   const selector = page && firstVisibleBlock(page);
   const insideChapter = start.locations.progression || start.locations.fragments.length
     || getCssSelector(start.locations) || start.text?.highlight;
@@ -111,7 +114,8 @@ export async function loadSpeechSegments(
     otherLocations: new Map([["cssSelector", selector]]),
   }) : start;
   const iterator = new HTMLResourceContentIterator(publication.get(link), from);
-  const segments: SpeechSegment[] = [];
+  let segments: SpeechSegment[] = [];
+  let seeking = !!selector;
   const offsets = new Map<string, number>();
   let elementIndex = 0;
 
@@ -121,13 +125,19 @@ export async function loadSpeechSegments(
     const text = element.text?.replace(/\s+/gu, " ").trim();
     if (!text) continue;
     const block = getCssSelector(element.locator.locations);
-    const visible = page && selector && !segments.length && block ? renderedBlock(page, block) : undefined;
+    let visible = page && seeking && block ? renderedBlock(page, block) : undefined;
     // A line break can produce several iterator elements with one selector.
     let offset = block ? offsets.get(block) ?? 0 : 0;
     for (const sentence of splitSentences(text, book.language)) {
       const startOffset = offset;
       offset += compact(sentence.text).length;
-      if (selector && !segments.length && !visible?.(sentence.text, startOffset)) continue;
+      if (seeking) {
+        if (!visible?.(sentence.text, startOffset)) continue;
+        // Only the initial sentence must be on the page where Listen started.
+        seeking = false;
+        visible = undefined;
+        page = undefined;
+      }
       const before = text.slice(Math.max(0, sentence.index - 64), sentence.index);
       const after = text.slice(sentence.index + sentence.text.length, sentence.index + sentence.text.length + 64);
       const locator = new Locator({
@@ -144,13 +154,17 @@ export async function loadSpeechSegments(
         language: book.language,
         locator,
       });
+      // Suspend even mid-paragraph, keeping the exact iterator and DOM offset.
+      if (segments.length === SPEECH_BATCH_SIZE) {
+        yield segments;
+        segments = [];
+      }
     }
     if (block) offsets.set(block, offset);
     elementIndex += 1;
-    if (segments.length >= 5_000) break;
   }
-  if (selector && !segments.length && elementIndex) throw new SpeechPositionError();
-  return segments;
+  if (seeking && elementIndex) throw new SpeechPositionError();
+  if (segments.length) yield segments;
 }
 
 export function adjacentResourceLocator(book: BookRecord, href: string, delta: -1 | 1) {
@@ -165,18 +179,18 @@ export function adjacentResourceLocator(book: BookRecord, href: string, delta: -
   });
 }
 
-export function splitSentences(text: string, language?: string) {
+export function* splitSentences(text: string, language?: string) {
   const Segmenter = Intl.Segmenter;
   if (Segmenter) {
-    return [...new Segmenter(language, { granularity: "sentence" }).segment(text)]
-      .map((segment) => ({ text: segment.segment.trim(), index: segment.index + segment.segment.search(/\S/u) }))
-      .filter((segment) => segment.text.length > 0);
+    for (const { segment, index } of new Segmenter(language, { granularity: "sentence" }).segment(text)) {
+      const value = segment.trim();
+      if (value) yield { text: value, index: index + segment.search(/\S/u) };
+    }
+    return;
   }
-  const results: Array<{ text: string; index: number }> = [];
   const pattern = /[^.!?]+(?:[.!?]+(?:[”’"']+)?|$)/gu;
   for (const match of text.matchAll(pattern)) {
     const value = match[0].trim();
-    if (value) results.push({ text: value, index: (match.index ?? 0) + match[0].search(/\S/u) });
+    if (value) yield { text: value, index: match.index + match[0].search(/\S/u) };
   }
-  return results;
 }

@@ -1642,6 +1642,16 @@ function mockSpeech(voices: SpeechSynthesisVoice[] = []) {
   };
 }
 
+// Short test chapters fit in one batch. A chapter with no text yields none.
+function mockSpeechSection() {
+  const load = vi.fn<(...args: Parameters<typeof speech.loadSpeechSegments>) => Promise<speech.SpeechSegment[]>>();
+  vi.spyOn(speech, "loadSpeechSegments").mockImplementation(async function* (...args) {
+    const segments = await load(...args);
+    if (segments.length) yield segments;
+  });
+  return load;
+}
+
 function chooseSpeechSettings(rate: string, voice: SpeechSynthesisVoice) {
   const [speed, picker] = document.querySelectorAll<HTMLSelectElement>(".read-aloud-bar select");
   speed.value = rate;
@@ -1655,7 +1665,7 @@ it.each(["playing", "paused"])("uses changes made while %s on the next sentence 
   const second = systemVoice("Second");
   const voice = mockSpeech([first, second]);
   const { initial } = await openReaderSurface("stage");
-  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([
+  mockSpeechSection().mockResolvedValue([
     { id: "1", text: "Hello.", locator: initial! },
     { id: "2", text: "Goodbye.", locator: initial! },
   ]);
@@ -1677,6 +1687,55 @@ it.each(["playing", "paused"])("uses changes made while %s on the next sentence 
   expect(voice.utterance(1)).toMatchObject({ text: "Goodbye.", rate: 1.5, voice: second });
 });
 
+it("reads past sentence 5,000 before the next chapter and can step back across a refill", async () => {
+  vi.stubGlobal("CSS", { escape: (value: string) => value });
+  const selected = systemVoice("Selected");
+  const voice = mockSpeech([systemVoice("First"), selected]);
+  const { publication, navigator } = await openRestoredReader(0);
+  const lines = Array.from({ length: 5_002 }, (_, i) => `Line ${i + 1}.`);
+  const paragraphs: string[] = [];
+  for (let i = 0; i < lines.length; i += 50) {
+    paragraphs.push(`<p id="p${i}">${lines.slice(i, i + 50).join(" ")}</p>`);
+  }
+  const get = vi.spyOn(publication, "get").mockImplementation(link => ({
+    readAsString: async () => `<html xmlns="http://www.w3.org/1999/xhtml"><body>
+      ${link.href === "one.xhtml" ? paragraphs.join("") : "<p>Next chapter.</p>"}
+      </body></html>`,
+  } as Resource));
+  await act(async () => button("Listen")!.click());
+  for (let start = 0; start < 5_000; start += speech.SPEECH_BATCH_SIZE) {
+    await act(async () => {
+      for (let i = start; i < Math.min(start + speech.SPEECH_BATCH_SIZE, 5_000); i++) voice.end(i);
+    });
+  }
+  expect(voice.speak.mock.calls.map(([utterance]) => utterance.text)).toEqual(lines.slice(0, 5_001));
+  expect(get).toHaveBeenCalledOnce();
+  await act(async () => voice.start(5_000));
+  expect(navigator.go).toHaveBeenCalledWith(expect.objectContaining({
+    href: "one.xhtml", text: expect.objectContaining({ highlight: "Line 5001." }),
+  }), expect.any(Boolean), expect.any(Function));
+  await act(async () => button("Previous sentence")!.click());
+  expect(voice.utterance(5_001).text).toBe("Line 5000.");
+  await act(async () => button("Listen")!.click());
+  await act(async () => chooseSpeechSettings("1.5", selected));
+  await act(async () => button("Listen")!.click());
+  await act(async () => button("Next sentence")!.click());
+  expect(voice.utterance(5_002)).toMatchObject({ text: "Line 5001.", rate: 1.5, voice: selected });
+  await act(async () => {
+    voice.end(5_000);
+    voice.fail("synthesis-failed", 5_001);
+    voice.end(5_002);
+  });
+  expect(voice.utterance(5_003).text).toBe("Line 5002.");
+  expect(get).toHaveBeenCalledOnce();
+  await act(async () => voice.end(5_003));
+  expect(voice.utterance(5_004).text).toBe("Next chapter.");
+  expect(get.mock.calls.map(([link]) => link.href)).toEqual(["one.xhtml", "two.xhtml"]);
+  await act(async () => voice.end(5_004));
+  expect(button("Stop read aloud")).toBeNull();
+  expect(document.querySelector(".reader-header [role=alert]")).toBeNull();
+});
+
 it("uses settings changed while the next chapter is loading", async () => {
   const second = systemVoice("Second");
   const voice = mockSpeech([systemVoice("First"), second]);
@@ -1685,7 +1744,7 @@ it("uses settings changed while the next chapter is loading", async () => {
   const held = new Promise<speech.SpeechSegment[]>(resolve => {
     finish = () => resolve([{ id: "2", text: "New chapter.", locator: initial! }]);
   });
-  vi.spyOn(speech, "loadSpeechSegments")
+  mockSpeechSection()
     .mockResolvedValueOnce([{ id: "1", text: "Hello.", locator: initial! }])
     .mockReturnValueOnce(held);
   await act(async () => button("Listen")!.click());
@@ -1702,7 +1761,7 @@ it("matches the voice picker after voices refresh or disappear during playback",
   const fallback = systemVoice("Default", true);
   const voice = mockSpeech([first, selected]);
   const { initial } = await openReaderSurface("stage");
-  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue(
+  mockSpeechSection().mockResolvedValue(
     ["One.", "Two.", "Three.", "Four."].map(text => ({ id: text, text, locator: initial! })),
   );
   await act(async () => button("Listen")!.click());
@@ -1726,7 +1785,7 @@ it("matches the voice picker after voices refresh or disappear during playback",
 it.each(["frame", "stage"])("bookmarks and toggles read aloud once per keypress in the %s", async surface => {
   const voice = mockSpeech();
   const { target, initial } = await openReaderSurface(surface);
-  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
+  mockSpeechSection().mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
 
   await act(async () => {
     keyDown(target, "b");
@@ -1770,7 +1829,7 @@ it("clears only the empty-section alert on retry, preserving Notes and bookmark 
   await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("not valid JSON"));
   vi.spyOn(storage, "saveReaderChange").mockRejectedValueOnce(new Error("Storage unavailable"));
   await act(async () => button("Bookmark")!.click());
-  const load = vi.spyOn(speech, "loadSpeechSegments").mockResolvedValueOnce([]);
+  const load = mockSpeechSection().mockResolvedValueOnce([]);
   await act(async () => { expect(keyDown(target, "l")).toBe(true); });
   const alert = document.querySelector(".reader-header p[role=alert]");
   expect(alert).toHaveTextContent(/no readable text/i);
@@ -1794,7 +1853,7 @@ it.each(["throw", "event"])("reveals an immersive frame shortcut voice failure (
   await act(async () => listeners.miscPointer(1));
   expect(document.querySelector(".reader-app")).toHaveClass("is-immersive");
   const earlier = initial!.copyWithLocations({ progression: 0 });
-  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([{ id: "1", text: "Hello.", locator: earlier }]);
+  mockSpeechSection().mockResolvedValue([{ id: "1", text: "Hello.", locator: earlier }]);
   if (failure === "throw") voice.speak.mockImplementationOnce(() => { throw new Error("Voice unavailable"); });
   await act(async () => { expect(keyDown(target, "L")).toBe(true); });
   if (failure === "event") await act(async () => voice.fail("synthesis-failed"));
@@ -1879,7 +1938,7 @@ it.each(["Next page", "paused shortcut", "swipe"])("keeps the new page after %s 
   const { initial, listeners, navigator } = await openRestoredReader(0.59);
   const next = initial!.copyWithLocations({ progression: 0.22 });
   const decorations = vi.spyOn(navigator, "applyDecorations");
-  const load = vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([
+  const load = mockSpeechSection().mockResolvedValue([
     { id: "1", text: "Hello.", locator: initial! },
     { id: "2", text: "Still on the old page.", locator: initial! },
   ]);
@@ -1923,7 +1982,7 @@ it("invalidates pending speech loads on a committed seek and Return, leaving pre
   const queue = [{ id: "1", text: "Hello.", locator: initial! }];
   let finish!: () => void;
   const held = new Promise<speech.SpeechSegment[]>(resolve => { finish = () => resolve(queue); });
-  vi.spyOn(speech, "loadSpeechSegments").mockReturnValueOnce(held).mockResolvedValueOnce(queue).mockReturnValueOnce(held);
+  mockSpeechSection().mockReturnValueOnce(held).mockResolvedValueOnce(queue).mockReturnValueOnce(held);
   await act(async () => button("Listen")!.click());
   const slider = document.querySelector<HTMLInputElement>(".footer-progress input")!;
   await act(async () => {
@@ -1948,7 +2007,7 @@ it("invalidates pending speech loads on a committed seek and Return, leaving pre
 it.each(["tap", "click"])("stops speech on an edge %s before Readium reports the new page", async action => {
   const voice = mockSpeech();
   const { initial, listeners } = await openReaderSurface("frame");
-  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([
+  mockSpeechSection().mockResolvedValue([
     { id: "1", text: "Hello.", locator: initial! },
     { id: "2", text: "Old page.", locator: initial! },
   ]);
@@ -1973,7 +2032,7 @@ it.each(["tap", "click"])("stops speech on an edge %s before Readium reports the
 it.each(["wheel", "ArrowDown"])("interrupts speech when a frame %s moves the page", async action => {
   const voice = mockSpeech();
   const { initial, target, listeners } = await openReaderSurface("frame");
-  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
+  mockSpeechSection().mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
   await act(async () => button("Listen")!.click());
   voice.cancel.mockClear();
   await act(async () => {
@@ -2005,7 +2064,7 @@ it("moves and highlights only when the current sentence actually starts", async 
   const { initial, navigator } = await openReaderSurface("stage");
   const decorations = vi.spyOn(navigator, "applyDecorations");
   const next = initial!.copyWithLocations({ progression: 0.8 });
-  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([
+  mockSpeechSection().mockResolvedValue([
     { id: "1", text: "Hello.", locator: initial! },
     { id: "2", text: "Goodbye.", locator: next },
   ]);
@@ -2023,7 +2082,7 @@ it.each(["startup", "advance"])("recovers from a rejected read-aloud load at %s"
   const voice = mockSpeech();
   const { initial } = await openRestoredReader(0.25);
   const queue = [{ id: "1", text: "Hello.", locator: initial! }];
-  const load = vi.spyOn(speech, "loadSpeechSegments");
+  const load = mockSpeechSection();
   if (phase === "advance") load.mockResolvedValueOnce(queue);
   load.mockRejectedValueOnce(new Error("Private filename")).mockResolvedValueOnce(queue);
   await act(async () => button("Listen")!.click());
@@ -2036,18 +2095,28 @@ it.each(["startup", "advance"])("recovers from a rejected read-aloud load at %s"
   expect(button("Stop read aloud")).toBeVisible();
 });
 
-it.each(["resolve", "reject"])("ignores stale voice callbacks and chapter loads that %s after a restart", async result => {
+it.each([
+  ["chapter", "resolve"], ["chapter", "reject"], ["refill", "resolve"], ["refill", "reject"],
+])("ignores stale voice callbacks and a pending %s on %s after a restart", async (phase, result) => {
   const voice = mockSpeech();
   const { initial } = await openRestoredReader(0.25);
   const queue = [{ id: "1", text: "Hello.", locator: initial! }];
   let finish!: () => void;
   const held = new Promise<speech.SpeechSegment[]>((resolve, reject) => {
-    finish = () => result === "resolve" ? resolve([]) : reject(new Error("Old section"));
+    finish = () => result === "resolve" ? resolve(phase === "refill" ? queue : []) : reject(new Error("Old section"));
   });
-  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValueOnce(queue).mockReturnValueOnce(held).mockResolvedValueOnce(queue);
+  if (phase === "refill") {
+    vi.spyOn(speech, "loadSpeechSegments")
+      .mockImplementationOnce(async function* () { yield queue; yield await held; })
+      .mockImplementationOnce(async function* () { yield queue; });
+  } else {
+    mockSpeechSection().mockResolvedValueOnce(queue).mockReturnValueOnce(held).mockResolvedValueOnce(queue);
+  }
   await act(async () => button("Listen")!.click());
   await act(async () => voice.end());
   expect(document.querySelector(".read-aloud-play")).toBeDisabled();
+  expect(button("Next sentence")).toBeDisabled();
+  expect(button("Previous sentence")).toBeDisabled();
   await act(async () => button("Stop read aloud")!.click());
   await act(async () => button("Listen")!.click());
   voice.cancel.mockClear();
@@ -2065,7 +2134,7 @@ it.each(["resolve", "reject"])("ignores stale voice callbacks and chapter loads 
 it.each(["stop", "canceled", "interrupted", "finish"] as const)("ends read aloud quietly on %s", async reason => {
   const voice = mockSpeech();
   const { initial } = await openReaderSurface("stage");
-  vi.spyOn(speech, "loadSpeechSegments").mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
+  mockSpeechSection().mockResolvedValue([{ id: "1", text: "Hello.", locator: initial! }]);
   await act(async () => button("Listen")!.click());
   await act(async () => {
     if (reason === "stop") {
