@@ -98,7 +98,7 @@ h2 { font-size: 1.15rem; }
 .primary-button:hover { background: var(--accent); }
 .secondary-button { background: var(--panel); border: 1px solid var(--border); }
 .secondary-button:hover { background: var(--accent-soft); border-color: var(--accent); }
-.primary-button:disabled, .secondary-button:disabled { cursor: progress; opacity: 0.65; }
+.primary-button:disabled, .secondary-button:disabled, .icon-button:disabled { cursor: progress; opacity: 0.65; }
 
 .library-main { margin: 0 auto; max-width: 1240px; padding: clamp(42px, 7vw, 90px) clamp(20px, 5vw, 64px) 80px; }
 .library-intro { align-items: end; display: flex; gap: 32px; justify-content: space-between; margin-bottom: 44px; }

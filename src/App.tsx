@@ -914,6 +914,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   // Cards can unmount while editing or writing. Keep their state with this book copy.
   const [edits, setEdits] = useState(() => new Map<string, AnnotationEdit>());
   const [unsavedDrafts, setUnsavedDrafts] = useState<UnsavedDraft[]>([]);
+  const [deleteError, setDeleteError] = useState("");
   const [selection, setSelection] = useState<BasicTextSelection | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [selectionColor, setSelectionColor] = useState<NonNullable<AnnotationRecord["color"]>>("yellow");
@@ -995,6 +996,16 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     if (sessionRef.current !== session) return;
     leaving.current = true;
     onBack(saved === false ? "Your latest reading progress or history could not be saved." : "");
+  };
+
+  // Both exits finish the session and discard voluntary edits. Keep them
+  // unavailable until every submitted change can report its result.
+  const writingNotebook = [...edits.values()].some(edit => edit.pending);
+  const notebookStatus = useId();
+  const libraryButton = {
+    onClick: returnToLibrary,
+    disabled: writingNotebook,
+    "aria-describedby": writingNotebook ? notebookStatus : undefined,
   };
 
   useEffect(() => {
@@ -1346,6 +1357,8 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
 
   const updateAnnotation: ChangeAnnotation = async (expected, draft) => {
     setEdit(expected.id, { expected, draft, pending: true });
+    setDeleteError("");
+    setNotice("");
     // Comma-separated text cannot represent every imported tag boundary.
     // Only parse fields the reader changed against the original snapshot.
     const original = annotationDraft(expected);
@@ -1362,10 +1375,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         setAnnotations((current) => annotation
           ? current.map((entry) => entry.id === expected.id ? annotation : entry)
           : current.filter((entry) => entry.id !== expected.id));
-        if (result.saved) {
-          setNotice("");
-          return;
-        }
+        if (result.saved) return;
         reason = annotation ? "This annotation changed in another tab." : "This annotation was deleted in another tab.";
       } else {
         reportStale();
@@ -1381,7 +1391,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
       const unsaved = { ...draft, color: draft.color ?? "yellow", id: crypto.randomUUID(), reason };
       setUnsavedDrafts((current) => [unsaved, ...current]);
     } else {
-      setNotice(`${reason} Nothing was deleted.`);
+      setDeleteError(`${reason} Nothing was deleted.`);
     }
   };
 
@@ -1615,8 +1625,12 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   return (
     <div className={`reader-app theme-${preferences?.theme ?? "paper"} ${immersive ? "is-immersive" : ""} ${preferences?.reduceMotion ? "reduce-motion" : ""} ${preferences?.screenReaderMode ? "screen-reader-mode" : ""}`}>
       <header className="reader-header">
-        <button className="icon-button" type="button" onClick={returnToLibrary} aria-label="Back to library"><Icon name="back" /></button>
-        <div className="reader-title"><strong>{book.title}</strong><span>{book.author}</span></div>
+        <button className="icon-button" type="button" {...libraryButton} aria-label="Back to library"><Icon name="back" /></button>
+        <div className="reader-title">
+          <strong>{book.title}</strong>
+          <span hidden={writingNotebook}>{book.author}</span>
+          <span id={notebookStatus} role="status">{writingNotebook && "Saving notebook changes…"}</span>
+        </div>
         <div className="reader-tools" role="toolbar" aria-label="Reading tools">
           <ToolButton icon="list" label="Contents" active={panel === "toc"} onClick={() => setPanel(panel === "toc" ? null : "toc")} />
           <ToolButton icon="search" label="Search" active={panel === "search"} onClick={() => setPanel(panel === "search" ? null : "search")} />
@@ -1626,6 +1640,10 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
           <ToolButton icon="bookmark" label="Bookmark" active={false} onClick={() => void addBookmark()} />
         </div>
         {stale && <p className="panel-notice" role="alert">{STALE_BOOK} Changes here won’t be saved. You can review unsaved drafts in the library.</p>}
+        {!stale && panel !== "notes" && unsavedDrafts.length > 0 && (
+          <p className="panel-notice" role="alert">{unsavedDrafts[0].reason} Open Notes to copy your unsaved draft before leaving.</p>
+        )}
+        {!stale && panel !== "notes" && deleteError && <p className="panel-notice" role="alert">{deleteError}</p>}
         {draftReview}
       </header>
 
@@ -1634,7 +1652,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
           <aside className="reader-panel" aria-label={panelLabel(panel)}>
             <div className="panel-heading"><h2>{panelLabel(panel)}</h2><button className="icon-button" type="button" onClick={() => setPanel(null)} aria-label="Close panel"><Icon name="close" /></button></div>
             {panel === "toc" && <TocPanel items={book.manifest.toc} readingOrder={book.manifest.readingOrder} onNavigate={goToHref} />}
-            {panel === "notes" && <NotesPanel annotations={annotations} stale={stale} notice={notice} onNavigate={(annotation) => {
+            {panel === "notes" && <NotesPanel annotations={annotations} stale={stale} notice={[deleteError, notice].filter(Boolean).join(" ")} onNavigate={(annotation) => {
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
             }} edits={edits} onDraftChange={changeDraft} onChange={updateAnnotation} onImport={handleAnnotationImport} book={book}
@@ -1653,7 +1671,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
           onPointerMove={(event) => preferences?.readingRuler && setRulerY(event.clientY - event.currentTarget.getBoundingClientRect().top)}
         >
           {loading && <LoadingScreen label="Preparing your book…" compact />}
-          {error && <div className="reader-error" role="alert"><h2>This book could not be opened</h2><p>{error}</p><button className="secondary-button" type="button" onClick={returnToLibrary}>Return to library</button></div>}
+          {error && <div className="reader-error" role="alert"><h2>This book could not be opened</h2><p>{error}</p><button className="secondary-button" type="button" {...libraryButton}>Return to library</button></div>}
           <div ref={navigatorContainer} className="readium-container" role="region" aria-label={`Reading ${book.title}`} />
           {preferences?.readingRuler && rulerY > 0 && <div className="reading-ruler" style={{ top: rulerY }} aria-hidden="true" />}
           {!loading && !error && (

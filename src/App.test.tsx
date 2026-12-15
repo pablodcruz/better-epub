@@ -1237,13 +1237,18 @@ it.each(["untouched", "reverted", "saved", "voluntary exit"])("doesn't recover a
   expect(draftReviewButton()).toBeNull();
 });
 
-it("keeps a pending save once when a restore wins the write lock", async () => {
-  mockDialogs();
-  await openNotes();
+function holdNextAnnotationChange() {
   let release!: () => void;
   const held = new Dexie.Promise<void>(resolve => { release = resolve; });
   const change = storage.changeAnnotation;
-  const writes = vi.spyOn(storage, "changeAnnotation").mockImplementation((...args) => held.then(() => change(...args)));
+  const writes = vi.spyOn(storage, "changeAnnotation").mockImplementationOnce((...args) => held.then(() => change(...args)));
+  return { writes, release };
+}
+
+it("keeps a pending save once when a restore wins the write lock", async () => {
+  mockDialogs();
+  await openNotes();
+  const { writes, release } = holdNextAnnotationChange();
   await act(async () => button("Edit annotation")!.click());
   await act(async () => enterDraft("Annotation tags", "waiting"));
   await act(async () => saveEdit().click());
@@ -1467,16 +1472,21 @@ it("keeps a changed optional note on selected text after removal", async () => {
   expect(document.querySelector(".draft-review")).toHaveTextContent("blue highlight");
 });
 
-it.each(["Save", "Delete"])("keeps %s pending when Notes is reopened", async action => {
+it.each(["Save", "Delete"])("keeps %s pending across panel changes and allows exit after success", async action => {
   await openNotes();
-  let release!: () => void;
-  const held = new Dexie.Promise<void>(resolve => { release = resolve; });
-  const change = storage.changeAnnotation;
-  const writes = vi.spyOn(storage, "changeAnnotation").mockImplementation((...args) => held.then(() => change(...args)));
-  if (action === "Save") await act(async () => button("Edit annotation")!.click());
+  const { writes, release } = holdNextAnnotationChange();
+  if (action === "Save") {
+    await act(async () => button("Edit annotation")!.click());
+    await act(async () => enterDraft("Annotation note", "Revised"));
+  }
   const submit = () => action === "Save" ? saveEdit() : button("Delete annotation")!;
   await act(async () => submit().click());
   await act(async () => button("Notes")!.click());
+  const back = button("Back to library")!;
+  expect(back).toBeDisabled();
+  expect(back).toHaveAccessibleDescription(/Saving notebook changes/);
+  await act(async () => back.click());
+  expect(reader()).toBeVisible();
   await act(async () => button("Notes")!.click());
   expect(submit()).toBeDisabled();
   expect(action === "Save" ? cancelEdit() : button("Edit annotation")).toBeDisabled();
@@ -1486,8 +1496,73 @@ it.each(["Save", "Delete"])("keeps %s pending when Notes is reopened", async act
     await writes.mock.results[0].value;
   });
   expect(writes).toHaveBeenCalledOnce();
-  if (action === "Save") expect(button("Edit annotation")).toBeEnabled();
-  else expect(document.querySelector(".annotation-card")).toBeNull();
+  expect(back).toBeEnabled();
+  expect(back).not.toHaveAccessibleDescription();
+  if (action === "Save") {
+    expect(button("Edit annotation")).toBeEnabled();
+    expect(await storage.db.annotations.get(note.id)).toMatchObject({ note: "Revised" });
+  } else {
+    expect(document.querySelector(".annotation-card")).toBeNull();
+    expect(await storage.db.annotations.count()).toBe(0);
+  }
+  await act(async () => back.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(draftReviewButton()).toBeNull();
+});
+
+it("keeps Back disabled until the last write settles and reports a conflict outside Notes", async () => {
+  const latest = { ...note, note: "Newer note" };
+  const second = { ...note, id: "second", note: "Second" };
+  await storage.db.annotations.add(second);
+  await openNotes();
+  const { writes, release } = holdNextAnnotationChange();
+  await act(async () => enterDraft("Filter notebook", note.note));
+  await act(async () => button("Edit annotation")!.click());
+  await act(async () => {
+    enterDraft("Annotation note", "  My draft\n  ");
+    enterDraft("Annotation tags", " one,  two, ");
+    button("pink highlight")!.click();
+  });
+  await storage.db.annotations.put(latest);
+  await act(async () => saveEdit().click());
+  await act(async () => enterDraft("Filter notebook", second.note));
+  await act(async () => {
+    button("Delete annotation")!.click();
+    await writes.mock.results[1].value;
+  });
+  await act(async () => button("Contents")!.click());
+  expect(button("Back to library")).toBeDisabled();
+  expect(document.querySelector(".reader-header [role=status]")).toHaveTextContent("Saving notebook changes");
+  await act(async () => button("Back to library")!.click());
+  await act(async () => {
+    release();
+    await writes.mock.results[0].value;
+  });
+  expect(button("Back to library")).toBeEnabled();
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/changed in another tab.*Notes/);
+  expect(document.body).not.toHaveTextContent("My draft");
+  await act(async () => button("Notes")!.click());
+  expect(document.querySelector('[aria-label="Unsaved annotation note"]')).toHaveValue("  My draft\n  ");
+  expect(document.querySelector('[aria-label="Unsaved annotation tags"]')).toHaveValue(" one,  two, ");
+  expect(document.querySelector(".notes-panel")).toHaveTextContent("pink highlight");
+  expect(await storage.db.annotations.toArray()).toEqual([latest]);
+});
+
+it.each(["Save", "Delete"])("reports a failed %s when Notes is closed and releases Back", async action => {
+  await openNotes();
+  if (action === "Save") {
+    await act(async () => button("Edit annotation")!.click());
+    await act(async () => enterDraft("Annotation note", "Keep me"));
+  }
+  vi.spyOn(storage, "changeAnnotation").mockRejectedValueOnce(new Error("Storage failed"));
+  await act(async () => (action === "Save" ? saveEdit() : button("Delete annotation")!).click());
+  await act(async () => button("Close panel")!.click());
+  expect(button("Back to library")).toBeEnabled();
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent("could not be updated");
+  await act(async () => button("Notes")!.click());
+  if (action === "Save") expect(document.querySelector('[aria-label="Unsaved annotation note"]')).toHaveValue("Keep me");
+  else expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("Nothing was deleted");
+  expect(await storage.db.annotations.toArray()).toEqual([note]);
 });
 
 it.each(["changed", "deleted"])("keeps a draft separate when the annotation was %s in another tab", async (change) => {
