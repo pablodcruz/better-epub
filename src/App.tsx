@@ -1,4 +1,5 @@
 import { downloadCatalogEpub } from "./lib/catalog-download";
+import { repairChapterImages } from "./lib/chapter-images";
 import { repairMissingCover } from "./lib/cover-fallback";
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -1274,8 +1275,12 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
             const document = frame.contentDocument;
             if (!document || wiredDocuments.has(document)) return;
             wiredDocuments.add(document);
-            if (framePublicationPath(document.baseURI, bookBase) === book.manifest.readingOrder[0]?.href) {
-              repairMissingCover(document, book);
+            const chapter = framePublicationPath(document.baseURI, bookBase);
+            if (chapter && book.manifest.readingOrder.some(item => item.href === chapter)) {
+              const first = chapter === book.manifest.readingOrder[0].href;
+              if (first) repairMissingCover(document, book);
+              repairChapterImages(document, book.id, chapter, first,
+                () => !disposed && frame.isConnected && frame.contentDocument === document);
             }
             // Readium handles native scrolling, touch swipes and links inside the
             // frame without going through our page or chapter controls.
