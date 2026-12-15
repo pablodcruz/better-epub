@@ -2003,7 +2003,7 @@ function AnnotationCard({ book, annotation, onNavigate, edit, onDraftChange, onC
       <button className="annotation-open" type="button" onClick={() => onNavigate(annotation)}>
         <span className="annotation-type">{annotation.type}</span>
         {location && <span className="bookmark-location">
-          <bdi>{location.title}</bdi> {location.progress !== undefined && <span>{Math.round(location.progress * 1000) / 10}%</span>}
+          <bdi>{location.title}</bdi> {location.percentage && <span>{location.percentage}</span>}
         </span>}
         {annotation.quote && <blockquote>{annotation.quote}</blockquote>}
         {annotation.note && <p>{annotation.note}</p>}

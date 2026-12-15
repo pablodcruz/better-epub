@@ -96,6 +96,72 @@ describe("annotation exports", () => {
   });
 });
 
+describe("Markdown bookmark destinations", () => {
+  const [chapter] = book.manifest.readingOrder;
+  const next = { ...chapter, href: "chapter.xhtml2" };
+  const readingOrder = [chapter, next];
+  const bookmark: AnnotationRecord = {
+    id: "mark", bookId: book.id, type: "bookmark", locator: chapter, createdAt: 1, updatedAt: 1,
+  };
+
+  it("distinguishes same-chapter bookmarks with a stale total and keeps other notebook text intact", async () => {
+    const manifest = { ...book.manifest, readingOrder, toc: [{ ...chapter, title: "Earlier title" }] };
+    const locator = { ...chapter, title: "The crossing", locations: { position: 1, progression: 0, totalProgression: 0 } };
+    const entries = [
+      { ...bookmark, locator },
+      { ...bookmark, id: "later", locator: { ...locator, locations: { ...locator.locations, progression: 0.25 } },
+        quote: "First line\nSecond line", note: "Come back" },
+      annotations[0],
+    ];
+    const before = structuredClone(entries);
+    const [download] = createAnnotationDownloads({ ...book, manifest, progress: 0.9 }, entries, "markdown");
+    const date = new Date(bookmark.createdAt).toLocaleString();
+    expect(await download.text()).toBe([
+      `# A Better Book\n\nAda Reader\n\n## Bookmark\n\nThe crossing · 0%\n\n_${date}_`,
+      `## Bookmark\n\nThe crossing · 12.5%\n\n> First line\n> Second line\n\nCome back\n\n_${date}_`,
+      `## Note\n\n> A useful passage\n\nRemember this idea.\n\n_${new Date(annotations[0].createdAt).toLocaleString()}_`,
+    ].join("\n\n---\n\n"));
+    expect(entries).toEqual(before);
+  });
+
+  it("uses exact nested sections, chapter numbers and only known percentages for imported bookmarks", async () => {
+    const toc = [{ ...chapter, title: "Similar path", children: [
+      { href: "chapter.xhtml2#first", title: "Section A" },
+      { href: "chapter.xhtml2#later", title: "Section B" },
+    ] }];
+    const publication = { ...book, manifest: { ...book.manifest, readingOrder, toc } };
+    const items = [
+      { source: "chapter.xhtml2#later", meta: { totalProgression: 0.82 } },
+      { source: "chapter.xhtml2" },
+      { source: "chapter.xhtml2", selector: [{ type: "FragmentSelector", value: "#first" }], meta: { progression: 0.1 } },
+      { source: "chapter.xhtml3", meta: { position: 1, progression: 0, totalProgression: null } },
+    ].map(target => ({ motivation: "bookmarking", target }));
+    const file = new File([JSON.stringify({ type: "AnnotationSet", items })], "notes.json");
+    const imported = await importAnnotations(file, publication);
+    const { content } = createAnnotationExport(publication, imported, "markdown");
+    expect(content.split("## Bookmark\n\n").slice(1).map(entry => entry.split("\n")[0]))
+      .toEqual(["Section B · 82%", "Chapter 2", "Section A · 55%", "Unknown chapter"]);
+    expect(content).not.toMatch(/xhtml|Similar path/);
+  });
+
+  it("keeps imported or publication titles on one literal Markdown line", () => {
+    const title = "1. [link](https://example.org)\r\n## **bold** `code` <tag> | ~~gone~~ &amp;";
+    const manifest = { ...book.manifest, readingOrder: [{ ...chapter, title }] };
+    const { content } = createAnnotationExport({ ...book, manifest }, [bookmark], "markdown");
+    expect(content).toContain("1\\. \\[link\\](https\\://example.org) \\#\\# \\*\\*bold\\*\\* \\`code\\` \\<tag\\> \\| \\~\\~gone\\~\\~ \\&amp;");
+  });
+
+  it("keeps readable entries when the manifest or a saved locator is unavailable", () => {
+    const broken = { ...chapter, locations: { progression: { toString: null } } };
+    const titled = { ...chapter, title: "Opening", locations: { totalProgression: 0.12345 } };
+    const entries = [{ ...bookmark, locator: broken, note: "Keep this" }, { ...bookmark, id: "next", locator: titled }];
+    const { content } = createAnnotationExport({ title: book.title, author: book.author }, entries, "markdown");
+    expect(content).toContain("## Bookmark\n\nUnknown chapter\n\nKeep this");
+    expect(content).toContain("## Bookmark\n\nOpening · 12.3%");
+    expect(content).not.toContain("xhtml");
+  });
+});
+
 describe.each(["json", "annotations"])("AnnotationSet import from .%s", format => {
   function file(items: unknown) {
     const json = JSON.stringify({ type: "AnnotationSet", items });

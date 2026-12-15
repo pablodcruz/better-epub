@@ -1,8 +1,9 @@
 import type { AnnotationRecord, BookRecord } from "./types";
 import { Locator } from "@readium/shared";
 import { zipSync } from "fflate";
-import { isAnnotationType, isReadableLocator } from "./annotation-validation";
+import { isAnnotationType, isReadableLocator, readAnnotationLocator } from "./annotation-validation";
 import { decodeUtf8 } from "./import-text";
+import { bookmarkLocation } from "./readium";
 import { unzipChecked } from "./zip-integrity";
 
 const GENERATOR = "https://better-epub.rweb.site/";
@@ -15,6 +16,16 @@ export type AnnotationExportFormat = "markdown" | "json";
 // identifier (which may be a private URL) into a shared notebook.
 function exportId(id: string, sourceId?: string) {
   return sourceId && UUID.test(sourceId) ? sourceId : id;
+}
+
+function markdownBookmarkLocation(manifest: BookRecord["manifest"] | undefined, annotation: AnnotationRecord) {
+  const { title, percentage } = bookmarkLocation(manifest, readAnnotationLocator(annotation.locator));
+  // A publication or imported notebook can supply Markdown, HTML or even
+  // multiple lines in a title. Keep it a single line of literal text.
+  const label = title.replace(/\s+/g, " ")
+    .replace(/[\\`*_[\]<>#|~&@$]|:(?=\/\/)|(?<=\bwww)\./gi, "\\$&")
+    .replace(/^(\d*)([-+.)])/, "$1\\$2");
+  return percentage ? `${label} · ${percentage}` : label;
 }
 
 export function createAnnotationExport(
@@ -36,9 +47,10 @@ export function createAnnotationExport(
   }
   const body = annotations.map((annotation) => {
     const heading = `## ${annotation.type[0].toUpperCase()}${annotation.type.slice(1)}`;
+    const location = annotation.type === "bookmark" ? `\n\n${markdownBookmarkLocation(book.manifest, annotation)}` : "";
     const quote = annotation.quote ? `\n\n> ${annotation.quote.replaceAll("\n", "\n> ")}` : "";
     const note = annotation.note ? `\n\n${annotation.note}` : "";
-    return `${heading}${quote}${note}\n\n_${new Date(annotation.createdAt).toLocaleString()}_`;
+    return `${heading}${location}${quote}${note}\n\n_${new Date(annotation.createdAt).toLocaleString()}_`;
   }).join("\n\n---\n\n");
   return {
     name: `${safeName}-annotations.md`,

@@ -54,7 +54,9 @@ export function flattenToc(items: ManifestLinkJson[]): ManifestLinkJson[] {
   return items.flatMap((item) => [item, ...flattenToc(item.children ?? [])]);
 }
 
-export function bookmarkLocation({ readingOrder, toc }: StoredManifest, locator: Locator) {
+export function bookmarkLocation(manifest: StoredManifest | undefined, locator: Locator | undefined) {
+  if (!locator) return { title: "Unknown chapter" };
+  const readingOrder = manifest?.readingOrder ?? [];
   const { href, locations: { fragments, position, progression, totalProgression } } = locator;
   const sameResource = (item: ManifestLinkJson) => withoutFragment(item.href) === href;
   const index = position !== undefined && readingOrder[position - 1] && sameResource(readingOrder[position - 1])
@@ -63,7 +65,7 @@ export function bookmarkLocation({ readingOrder, toc }: StoredManifest, locator:
   if (!title) {
     // Readium separates fragments from href. A file with several sections
     // needs an exact fragment or a title for the whole file.
-    const sections = flattenToc(toc).filter(sameResource);
+    const sections = flattenToc(manifest?.toc ?? []).filter(sameResource);
     const section = sections.find(item => fragments.some(fragment =>
       typeof fragment === "string" && item.href === `${href}#${fragment.replace(/^#/, "")}`))
       ?? sections.find(item => item.href === href)
@@ -77,7 +79,8 @@ export function bookmarkLocation({ readingOrder, toc }: StoredManifest, locator:
   const progress = index >= 0 && (position === undefined || position === index + 1) && Number.isFinite(progression)
     ? readingProgress({ position: index + 1, progression }, readingOrder.length)
     : Number.isFinite(totalProgression) ? totalProgression : undefined;
-  return { title, progress };
+  const percentage = progress === undefined ? undefined : `${Math.round(progress * 1000) / 10}%`;
+  return { title, percentage };
 }
 
 function withoutFragment(href: string) {
