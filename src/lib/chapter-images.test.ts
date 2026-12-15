@@ -131,6 +131,53 @@ const high = artwork("titlepage-2x");
 const low = artwork("titlepage");
 const highUrl = virtualResourceUrl("alice", high.path);
 
+describe("standalone opening artwork without srcset", () => {
+  const plainTitle = title.replace(/ srcset="[^"]*"/, "");
+  const book = { id: "alice", title: "Dracula", author: "Bram Stoker" };
+
+  it.each(["failed", "pending"] as const)("recovers a %s title image once in place", async state => {
+    get.mockResolvedValue(low);
+    const { page, image } = frame(plainTitle, state, true, titleChapter);
+    repairMissingCover(page, book);
+    if (state === "pending") {
+      expect(get).not.toHaveBeenCalled();
+      image.dispatchEvent(new Event("error"));
+    }
+    await Promise.resolve();
+    expect(get.mock.calls).toEqual([[["alice", low.path]]]);
+    expect(create).toHaveBeenCalledWith(low.blob);
+    expect(page.images[0]).toBe(image);
+    expect(image.src).toBe("blob:illustration");
+    expect(image.alt).toBe("Dracula, by Bram Stoker");
+    image.dispatchEvent(new Event("load"));
+    expect(revoke.mock.calls).toEqual([["blob:illustration"]]);
+  });
+
+  it("leaves an actual cover exclusively to the cover fallback", async () => {
+    get.mockResolvedValue(low);
+    const { page, image } = frame(plainTitle.replace('type="titlepage"', 'type="cover"'), "failed", true, titleChapter);
+    expect(get).not.toHaveBeenCalled();
+    repairMissingCover(page, book);
+    await vi.waitFor(() => expect(image.src).toBe("blob:illustration"));
+    expect(get.mock.calls).toEqual([[["alice", low.path]]]);
+    image.dispatchEvent(new Event("load"));
+  });
+
+  it("preserves healthy artwork, unsupported markup and missing title art", async () => {
+    frame(plainTitle, "loaded", true, titleChapter);
+    frame(`<picture>${illustration}</picture>`);
+    frame(plainTitle.replace("../images/titlepage.png", "https://example.org/art"), "failed", true, titleChapter);
+    expect(get).not.toHaveBeenCalled();
+    get.mockResolvedValue(undefined);
+    const { page } = frame(plainTitle, "failed", true, titleChapter);
+    repairMissingCover(page, book);
+    await Promise.resolve();
+    expect(get.mock.calls).toEqual([[["alice", low.path]]]);
+    expect(create).not.toHaveBeenCalled();
+    expect(page.body.innerHTML).toBe(plainTitle);
+  });
+});
+
 describe("responsive chapter artwork", () => {
   it.each([low, high])("restores the browser-selected $path in the first spine item", async row => {
     get.mockResolvedValue(row);

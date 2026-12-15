@@ -57,9 +57,8 @@ export function repairChapterImages(
       const source = image.getAttribute("src");
       const srcset = image.getAttribute("srcset");
       if (!source?.trim() || image.closest("picture, svg")) continue;
-      // A responsive title page can be the first spine item. Leave actual
-      // covers to repairMissingCover, which also runs on this document.
-      if (standalone && (!srcset || isCoverImage(image, source))) continue;
+      // A standalone title page can also open the book. Only covers belong to repairMissingCover.
+      if (standalone && isCoverImage(image, source)) continue;
       const recover = async () => {
         const current = image.currentSrc;
         let expectedSrc = source;
