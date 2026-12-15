@@ -49,10 +49,13 @@ import type {
   ReaderPreferencesRecord,
 } from "./lib/types";
 
+type LibraryMessage = string | { bookKey: string; text: string };
+const messageText = (message: LibraryMessage) => typeof message === "string" ? message : message.text;
+
 interface LibraryState {
   books: BookRecord[];
   selection?: { bookId: string; opening: boolean };
-  message: string;
+  message: LibraryMessage;
 }
 
 const REMOVED_BOOK = "This book was removed from your library in another tab.";
@@ -106,7 +109,7 @@ export default function App() {
   const [{ books, selection, message }, setLibrary] = useState<LibraryState>({ books: [], message: "" });
   const [interrupted, setInterrupted] = useState<InterruptedDraft[]>([]);
   const refreshId = useRef(0);
-  const setMessage = useCallback((message: string) => setLibrary((state) => ({ ...state, message })), []);
+  const setMessage = useCallback((message: LibraryMessage) => setLibrary((state) => ({ ...state, message })), []);
   const [readingMinutes, setReadingMinutes] = useState(0);
   const [importing, setImporting] = useState(false);
   const [managingLibrary, setManagingLibrary] = useState(false);
@@ -306,18 +309,19 @@ export default function App() {
   }, [handleImport]);
 
   const handleBackup = useCallback(async (book?: BookRecord) => {
+    const report = (text: string) => setMessage(book ? { bookKey: bookCopyKey(book), text } : text);
     setManagingLibrary(true);
     setMessage("");
     try {
       const backup = await createLibraryBackup(book);
       downloadBlob(backup.blob, backup.name);
       const subject = book ? `“${book.title}”` : `${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"}`;
-      setMessage(`${subject} backed up with reading progress, history, preferences, and notes.`);
+      report(`Backup download requested for ${subject} with reading progress, history, preferences, and notes. Check that the file was saved before removing any original copies.`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : "The backup could not be created.";
-      setMessage(!book && books.length > 1
-        ? `${reason} To save individual titles with their reading data, choose “Back up book” on each card.`
-        : reason);
+      if (book && !reason.includes(`“${book.title}”`)) report(`Could not back up “${book.title}”. ${reason}`);
+      else if (!book && books.length > 1) report(`${reason} To save individual titles with their reading data, choose “Back up book” on each card.`);
+      else report(reason);
     } finally {
       setManagingLibrary(false);
     }
@@ -425,7 +429,7 @@ export default function App() {
         onBack={(message) => {
           closedSelection.current = selection;
           // File launches can finish while the reader is open.
-          setLibrary((state) => ({ ...state, selection: undefined, message: [message, state.message].filter(Boolean).join(" ") }));
+          setLibrary((state) => ({ ...state, selection: undefined, message: [message, messageText(state.message)].filter(Boolean).join(" ") }));
           void refresh();
         }}
       />
@@ -601,7 +605,7 @@ function LibraryView({
   draftReview: React.ReactNode;
   readingMinutes: number;
   importing: boolean;
-  message: string;
+  message: LibraryMessage;
   storageStatus: StorageStatus;
   onImport: (files: FileList | File[]) => Promise<string>;
   onOpen: (book: BookRecord) => void;
@@ -648,6 +652,13 @@ function LibraryView({
       return right.lastOpenedAt - left.lastOpenedAt;
     });
   }, [books, libraryFilter, libraryQuery, librarySort]);
+  // If a filter or replacement hides the original card, keep its result on the shelf.
+  const noticeBook = typeof message === "string" ? undefined : visibleBooks.find(book => bookCopyKey(book) === message.bookKey);
+  const noticeRef = useRef<HTMLParagraphElement>(null);
+  const notice = message && <p ref={noticeRef} className="status-message">{messageText(message)}</p>;
+  useLayoutEffect(() => {
+    if (typeof message !== "string") noticeRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [message]);
   const inProgress = books.filter((book) => readingStatus(book) === "reading").length;
   const finished = books.filter((book) => readingStatus(book) === "finished").length;
 
@@ -734,7 +745,9 @@ function LibraryView({
           <StorageBadge status={storageStatus} onPersist={onPersist} />
         </section>
 
-        {message && <p className="status-message" role="status">{message}</p>}
+        <div role="status">
+          {noticeBook ? <span className="visually-hidden">{messageText(message)}</span> : notice}
+        </div>
         {draftReview}
 
         {books.length > 0 && <section className="reading-overview" aria-label="Reading overview">
@@ -780,6 +793,7 @@ function LibraryView({
               {visibleBooks.map((book) => (
                 <BookCard key={bookCopyKey(book)} book={book} onOpen={() => onOpen(book)}
                   onBackup={() => onBackup(book)} backupDisabled={managingLibrary || importing}
+                  backupNotice={noticeBook === book && notice}
                   onToggleFinish={onToggleFinish} onDelete={() => onDelete(book)} />
               ))}
               <button className="add-book-card" type="button" onClick={() => inputRef.current?.click()}>
@@ -805,17 +819,19 @@ function LibraryView({
   );
 }
 
-function BookCard({ book, onOpen, onBackup, backupDisabled, onToggleFinish, onDelete }: {
+function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onToggleFinish, onDelete }: {
   book: BookRecord;
   onOpen: () => void;
   onBackup: () => void;
   backupDisabled: boolean;
+  backupNotice: React.ReactNode;
   onToggleFinish: (book: BookRecord) => Promise<void>;
   onDelete: () => void;
 }) {
   const coverUrl = useCoverUrl(book);
   const sourceUrl = useSourceUrl(book);
   const statusId = useId();
+  const backupId = useId();
   const [saving, setSaving] = useState(false);
   const finished = readingStatus(book) === "finished";
   const action = book.manuallyFinished ? "Undo finish" : "Mark as finished";
@@ -849,10 +865,12 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, onToggleFinish, onDe
           </button>
         )}
         <button className="secondary-button" type="button" aria-label={`Back up book — ${book.title}`}
+          aria-describedby={backupNotice ? backupId : undefined}
           aria-disabled={backupDisabled} onClick={() => { if (!backupDisabled) onBackup(); }}>
           Back up book
         </button>
       </div>
+      {backupNotice && <div id={backupId}>{backupNotice}</div>}
       <div className="card-actions">
         {sourceUrl && (
           <a className="icon-button" href={sourceUrl} download={`${safeFileName(book.title)}.epub`} aria-label={`Download original ${book.title}`}>

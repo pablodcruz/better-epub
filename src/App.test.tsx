@@ -279,14 +279,18 @@ it("reports a declined or unavailable manual request and ignores late status aft
 const libraryBackup = () => Array.from(document.querySelectorAll<HTMLButtonElement>(".library-actions button"))
   .find(item => item.textContent?.trim() === "Backup")!;
 
-it("backs up a finished book from its card and keeps the full backup and original EPUB available", async () => {
-  const downloads = captureDownloads();
+async function addBackupSources() {
   for (const { id } of [book, other]) {
     await storage.db.resources.add({
       bookId: id, path: "__source__.epub", mediaType: "application/epub+zip",
       blob: new NodeBlob([id]) as unknown as Blob,
     });
   }
+}
+
+it("backs up a finished book from its card and keeps the full backup and original EPUB available", async () => {
+  const downloads = captureDownloads();
+  await addBackupSources();
   await storage.db.books.put({ ...book, importRevision: "new", progress: 1 });
   await act(refresh);
   await act(async () => { await storage.db.resources.count(); });
@@ -300,7 +304,7 @@ it("backs up a finished book from its card and keeps the full backup and origina
     await vi.waitFor(() => expect(downloads).toHaveLength(1));
   });
   expect(action).toHaveFocus();
-  expect(shelf()).toHaveTextContent(/“First” backed up.*history.*notes/);
+  expect(action).toHaveAccessibleDescription(/Backup download requested for “First”.*history.*notes/);
   expect(downloads[0].name).toMatch(/^better-epub-book-First-.*\.betterepub-backup$/);
   const single = unzipSync(new Uint8Array(await downloads[0].arrayBuffer()));
   expect(Object.keys(single)).toEqual(["books/selected.epub", "backup.json"]);
@@ -311,7 +315,51 @@ it("backs up a finished book from its card and keeps the full backup and origina
     await vi.waitFor(() => expect(downloads).toHaveLength(2));
   });
   expect(downloads[1].name).toMatch(/^better-epub-library-/);
-  expect(shelf()).toHaveTextContent("2 books backed up");
+  expect(shelf()).toHaveTextContent("Backup download requested for 2 books");
+  expect(shelf()?.querySelectorAll(".status-message")).toHaveLength(1);
+  expect(action.closest("article")).not.toHaveTextContent("Backup download requested");
+  expect(action).not.toHaveAttribute("aria-describedby");
+});
+
+it.each([
+  { action: libraryBackup, subject: "2 books" },
+  { action: () => button("Back up book — First")!, subject: "“First”" },
+])("reports only a backup request for $subject when the browser ignores the click", async ({ action, subject }) => {
+  const downloads = captureDownloads();
+  const click = vi.mocked(HTMLAnchorElement.prototype.click).mockImplementation(() => {});
+  await addBackupSources();
+  const trigger = action();
+  const status = shelf()?.querySelector("[role=status]");
+  await act(async () => {
+    trigger.click();
+    await vi.waitFor(() => expect(click).toHaveBeenCalledOnce());
+  });
+  expect(downloads).toHaveLength(0);
+  expect(shelf()?.querySelectorAll("[role=status]")).toHaveLength(1);
+  const notice = (trigger.closest("article") ?? shelf())?.querySelector(".status-message");
+  expect(notice).toBeVisible();
+  expect(notice?.textContent).toBe(status?.textContent);
+  expect(status).toHaveTextContent(`Backup download requested for ${subject}`);
+  expect(status).toHaveTextContent(/Check.*file was saved before removing.*original/i);
+  expect(status).not.toHaveTextContent(/backed up|downloaded|successfully/i);
+  expect(await storage.db.books.bulkGet([book.id, other.id])).toEqual([book, other]);
+});
+
+it.each(["filtered", "replaced"])("keeps a pending backup error on the shelf when the card is %s", async change => {
+  let fail!: (error: Error) => void;
+  vi.spyOn(backup, "createLibraryBackup").mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+  await act(async () => button("Back up book — First")!.click());
+  if (change === "filtered") {
+    await act(async () => enterDraft(document.querySelector(".library-search input")!, "Other"));
+  } else {
+    await storage.db.books.put(replacement);
+    await act(refresh);
+  }
+  expect(button("Back up book — First")).toBeNull();
+  await act(async () => fail(new Error("10 MiB backup.json restore limit.")));
+  expect(shelf()?.querySelector("[role=status]")).toHaveTextContent(/“First”.*10 MiB/);
+  expect(shelf()?.querySelectorAll(".status-message")).toHaveLength(1);
+  expect(document.querySelector(".book-grid .status-message")).toBeNull();
 });
 
 it("suggests individual backups after a library limit and never downloads a missing or replaced copy", async () => {
@@ -319,17 +367,23 @@ it("suggests individual backups after a library limit and never downloads a miss
   vi.spyOn(backup, "createLibraryBackup").mockRejectedValueOnce(new Error("10 MiB backup.json restore limit."));
   await act(async () => libraryBackup().click());
   expect(shelf()?.querySelector("[role=status]")).toHaveTextContent(/10 MiB.*Back up book/);
+  const action = button("Back up book — First")!;
+  const status = shelf()?.querySelector("[role=status]");
+  action.focus();
   const backUpFirst = async () => {
     await act(async () => {
-      button("Back up book — First")!.click();
+      action.click();
       await settleReader();
     });
+    expect(action).toHaveFocus();
+    expect(shelf()?.querySelectorAll(".status-message")).toHaveLength(1);
+    expect(action).toHaveAccessibleDescription(status!.textContent!);
   };
   await backUpFirst();
-  expect(shelf()).toHaveTextContent(/original EPUB.*First.*missing/);
+  expect(status).toHaveTextContent(/original EPUB.*First.*missing/);
   await storage.db.books.put(replacement);
   await backUpFirst();
-  expect(shelf()).toHaveTextContent(/First.*removed or replaced/);
+  expect(status).toHaveTextContent(/First.*removed or replaced/);
   expect(downloads).toHaveLength(0);
   expect(await storage.db.books.get(book.id)).toEqual(replacement);
 });
@@ -551,7 +605,8 @@ it("reports the committed restore without waiting for browser protection", async
     return 1;
   });
   expect(button("Open Replacement")).toHaveTextContent("75% complete");
-  expect(shelf()).toHaveTextContent("1 book restored");
+  expect(shelf()?.querySelectorAll("[role=status]")).toHaveLength(1);
+  expect(shelf()?.querySelector("[role=status]")).toHaveTextContent("1 book restored");
   await act(async () => reject(new Error("permission denied")));
   expect(storageBadge()).toHaveClass("is-safe");
   expect(shelf()).toHaveTextContent("1 book restored");
