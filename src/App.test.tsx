@@ -2,7 +2,7 @@ import Dexie from "dexie";
 import * as readium from "@readium/navigator";
 import { Locator } from "@readium/shared";
 import { Blob as NodeBlob } from "node:buffer";
-import { strFromU8, unzipSync } from "fflate";
+import { strFromU8, unzipSync, zipSync } from "fflate";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
@@ -517,6 +517,35 @@ it("reports a real restore failure and leaves the original book alone", async ()
   expect(shelf()).toHaveTextContent("The backup changed");
   expect(shelf()).not.toHaveTextContent("1 book restored");
   expect(button("Open First")).toBeVisible();
+});
+
+it("imports EPUBs by name or media type and reports duplicates and invalid archives in a mixed batch", async () => {
+  const type = "application/epub+zip";
+  const river = new File([], "River.EPUB", { type: "application/octet-stream" });
+  const ocean = new File(["source"], "Ocean", { type });
+  const invalid = new File([new Uint8Array(zipSync({}))], "Incomplete", { type });
+  const unrelated = new File([], "Other.zip", { type: "application/zip" });
+  // Use a cloneable source for the duplicate check. Let the real parser check the empty ZIP.
+  const imported = {
+    book: { ...book, id: "ocean", title: "Ocean" }, generatedIdentifier: false,
+    resources: [{ bookId: "ocean", path: "__source__.epub", mediaType: type, blob: new NodeBlob(["source"]) as unknown as Blob }],
+  };
+  const parse = vi.spyOn(epub, "importEpub")
+    .mockResolvedValueOnce({ book: { ...book, id: "river", title: "River" }, resources: [], generatedIdentifier: false })
+    .mockResolvedValueOnce(imported)
+    .mockResolvedValueOnce(imported);
+  const picker = document.querySelector<HTMLInputElement>('input[accept^=".epub"]')!;
+  Object.defineProperty(picker, "files", { value: [river, unrelated, ocean, ocean, invalid] });
+  await act(async () => {
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(parse).toHaveBeenCalledTimes(4));
+    await settleReader();
+  });
+  expect(parse.mock.calls.map(([file]) => file.name)).toEqual(["River.EPUB", "Ocean", "Ocean", "Incomplete"]);
+  expect(button("Open Ocean")).toBeVisible();
+  expect(button("Open River")).toBeVisible();
+  expect(shelf()).toHaveTextContent(/2 books imported locally.*Ocean.*already in your library.*Incomplete.*META-INF\/container.xml/);
+  expect(await storage.db.books.count()).toBe(4);
 });
 
 it("reports an import conflict and still shows other files in the same selection", async () => {

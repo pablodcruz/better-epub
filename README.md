@@ -6,7 +6,7 @@ Public reader: **https://better-epub.rweb.site/**
 
 ## Current capabilities
 
-- Local drag-and-drop and file-picker imports
+- Local drag-and-drop, file-picker and share imports recognize both the `.epub` extension and the `application/epub+zip` file type. A shared book can have an extensionless filename.
 - One-click imports from a curated public-domain starter shelf powered by Standard Ebooks
 - EPUB package, metadata, spine, cover, and navigation parsing
 - Readium TypeScript Toolkit and Readium CSS rendering

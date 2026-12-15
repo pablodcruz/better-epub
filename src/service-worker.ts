@@ -2,6 +2,7 @@
 
 import { cleanupOutdatedCaches, precacheAndRoute } from "workbox-precaching";
 import { setCatchHandler } from "workbox-routing";
+import { isEpubCandidate } from "./lib/epub-file";
 import {
   EPUB_DOCUMENT_CONTENT_SECURITY_POLICY,
   EPUB_DOCUMENT_PERMISSIONS_POLICY,
@@ -38,7 +39,7 @@ async function receiveSharedEpubs(request: Request) {
   const files = form.getAll("epubs").filter((value): value is File => value instanceof File);
   const cache = await caches.open(SHARE_TARGET_CACHE);
   for (const file of files) {
-    if (!file.name.toLowerCase().endsWith(".epub") && file.type !== "application/epub+zip") continue;
+    if (!isEpubCandidate(file)) continue;
     const id = globalThis.crypto.randomUUID();
     const key = new URL(`./__shared_epub__/${id}`, self.registration.scope);
     await cache.put(key, new Response(file, {

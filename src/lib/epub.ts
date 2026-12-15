@@ -1,4 +1,5 @@
 import { strFromU8, unzipSync } from "fflate";
+import { isEpubCandidate } from "./epub-file";
 import type {
   ImportedBook,
   ManifestLinkJson,
@@ -21,7 +22,7 @@ interface PackageItem {
 }
 
 export async function importEpub(file: File): Promise<ImportedBook> {
-  if (!file.name.toLowerCase().endsWith(".epub") && file.type !== "application/epub+zip") {
+  if (!isEpubCandidate(file)) {
     throw new Error("Choose a DRM-free EPUB file.");
   }
   assertSecureImportSupport(globalThis.crypto);

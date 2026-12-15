@@ -27,6 +27,7 @@ import {
   withScreenReaderLayout,
 } from "./lib/db";
 import { importEpub } from "./lib/epub";
+import { isEpubCandidate } from "./lib/epub-file";
 import { getWeeklyReadingMinutes, startReadingSession } from "./lib/reading-session";
 import { createPositions, createPublication, flattenToc } from "./lib/readium";
 import { virtualResourceUrl } from "./lib/paths";
@@ -192,7 +193,7 @@ export default function App() {
   }, []);
 
   const handleImport = useCallback(async (files: FileList | File[]) => {
-    const candidates = [...files].filter((file) => file.name.toLowerCase().endsWith(".epub"));
+    const candidates = [...files].filter(isEpubCandidate);
     if (candidates.length === 0) {
       const message = "Choose an EPUB file to import.";
       setMessage(message);
