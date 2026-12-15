@@ -240,6 +240,9 @@ button.storage-badge { cursor: pointer; }
 .reader-app.theme-contrast { --reader-bg: #000; --reader-text: #fff; --reader-chrome: #090909; --panel: #111; --border: #fff; --muted: #e7e7e7; --accent: #7dd3fc; --accent-strong: #075985; --accent-soft: #172554; }
 .reader-header { align-items: center; background: var(--reader-chrome); border-bottom: 1px solid var(--border); display: grid; gap: 14px; grid-template-columns: auto minmax(0, 1fr) auto; min-height: 62px; overflow: hidden; padding: 8px 14px; position: relative; transition: opacity 140ms ease, min-height 180ms ease, padding 180ms ease; z-index: 10; }
 .reader-header .panel-notice { grid-column: 1 / -1; margin: 0; }
+.bookmark-errors { max-height: 25vh; overflow-y: auto; }
+.bookmark-errors > div { align-items: center; display: flex; gap: 8px; justify-content: space-between; overflow-wrap: anywhere; }
+.bookmark-errors button { flex: none; }
 .reader-title { display: grid; min-width: 0; }
 .reader-title strong, .reader-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .reader-title span { color: var(--muted); font-size: 0.72rem; }

@@ -915,6 +915,12 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   const [edits, setEdits] = useState(() => new Map<string, AnnotationEdit>());
   const [unsavedDrafts, setUnsavedDrafts] = useState<UnsavedDraft[]>([]);
   const [deleteError, setDeleteError] = useState("");
+  // The toolbar and shortcut can fire in the same turn. Lock only the
+  // submitted location so a page turn can still be followed by another save.
+  const pendingBookmarks = useRef(new Set<string>());
+  const [savingBookmarks, setSavingBookmarks] = useState(false);
+  const [failedBookmarks, setFailedBookmarks] = useState<{ key: string; locator: Locator }[]>([]);
+  const bookmarkAlertId = useId();
   const [selection, setSelection] = useState<BasicTextSelection | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [selectionColor, setSelectionColor] = useState<NonNullable<AnnotationRecord["color"]>>("yellow");
@@ -996,7 +1002,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   }, [book.id]);
 
   const returnToLibrary = async () => {
-    if (selectionLocked.current) return;
+    if (selectionLocked.current || pendingBookmarks.current.size) return;
     // A shelf read or an immediate backup must see the completed writes.
     const session = sessionRef.current;
     const saved = await session?.finish();
@@ -1008,7 +1014,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
 
   // Both exits finish the session and discard voluntary edits. Keep them
   // unavailable until every submitted change can report its result.
-  const writingNotebook = savingSelection || [...edits.values()].some(edit => edit.pending);
+  const writingNotebook = savingBookmarks || savingSelection || [...edits.values()].some(edit => edit.pending);
   const notebookStatus = useId();
   const libraryButton = {
     onClick: returnToLibrary,
@@ -1349,20 +1355,33 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
     }
   };
 
-  const addBookmark = async () => {
-    const locator = navigatorRef.current?.currentLocator ?? currentLocator;
+  const addBookmark = async (locator = navigatorRef.current?.currentLocator ?? currentLocator) => {
     if (!locator) return;
-    const now = Date.now();
-    const annotation: AnnotationRecord = {
-      id: crypto.randomUUID(),
-      bookId: book.id,
-      type: "bookmark",
-      locator: locator.serialize(),
-      createdAt: now,
-      updatedAt: now,
-    };
-    if (!await saveReaderChange(book, "annotations", () => db.annotations.put(annotation), reportStale)) return;
-    setAnnotations((current) => [...current, annotation]);
+    const destination = locator.serialize();
+    const key = JSON.stringify(destination);
+    if (pendingBookmarks.current.has(key)) return;
+    pendingBookmarks.current.add(key);
+    setSavingBookmarks(true);
+    setFailedBookmarks(current => current.filter(failure => failure.key !== key));
+    try {
+      const now = Date.now();
+      const annotation: AnnotationRecord = {
+        id: crypto.randomUUID(),
+        bookId: book.id,
+        type: "bookmark",
+        locator: destination,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (!await saveReaderChange(book, "annotations", () => db.annotations.put(annotation), reportStale)) return;
+      setAnnotations(current => [...current, annotation]);
+    } catch {
+      setFailedBookmarks(current => [...current, { key, locator }]);
+      setImmersive(false);
+    } finally {
+      pendingBookmarks.current.delete(key);
+      setSavingBookmarks(pendingBookmarks.current.size > 0);
+    }
   };
 
   const setEdit = (id: string, edit: AnnotationEdit | null) => {
@@ -1663,6 +1682,18 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
           <ToolButton icon="bookmark" label="Bookmark" active={false} onClick={() => void addBookmark()} />
         </div>
         {stale && <p className="panel-notice" role="alert">{STALE_BOOK} Changes here won’t be saved. You can review unsaved drafts in the library.</p>}
+        {!stale && failedBookmarks.length > 0 && (
+          <div className="panel-notice bookmark-errors">
+            {failedBookmarks.map(({ key, locator }, index) => {
+              const { title, percentage } = bookmarkLocation(book.manifest, locator);
+              const alertId = `${bookmarkAlertId}-${index}`;
+              return <div key={key}>
+                <span role="alert" id={alertId}>The bookmark could not be saved. <bdi>{title}</bdi> {percentage}</span>
+                <button type="button" className="secondary-button" aria-describedby={alertId} onClick={() => void addBookmark(locator)}>Retry bookmark</button>
+              </div>;
+            })}
+          </div>
+        )}
         {!stale && panel !== "notes" && unsavedDrafts.length > 0 && (
           <p className="panel-notice" role="alert">{unsavedDrafts[0].reason} Open Notes to copy your unsaved draft before leaving.</p>
         )}

@@ -1507,6 +1507,101 @@ it.each(["frame", "stage"])("bookmarks and toggles read aloud once per keypress 
   expect(voice.resume).toHaveBeenCalledOnce();
 });
 
+it("reveals a failed immersive shortcut and retries the original bookmark after a page turn", async () => {
+  const { target, listeners, navigator, initial } = await openReaderSurface("frame");
+  await act(async () => listeners.miscPointer(1));
+  expect(document.querySelector(".reader-app")).toHaveClass("is-immersive");
+  const writes = vi.spyOn(storage, "saveReaderChange").mockRejectedValueOnce(new Error("Storage unavailable"));
+  await act(async () => { expect(keyDown(target, "b")).toBe(true); });
+  expect(document.querySelector(".reader-app")).not.toHaveClass("is-immersive");
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/bookmark could not be saved.*75%/i);
+  expect(button("Back to library")).toBeEnabled();
+  expect(await storage.db.annotations.count()).toBe(0);
+
+  navigator.currentLocator = initial!.copyWithLocations({ progression: 0.8 });
+  writes.mockRejectedValueOnce(new Error("Storage unavailable"));
+  await act(async () => button("Bookmark")!.click());
+  const [first, second] = document.querySelectorAll<HTMLButtonElement>(".bookmark-errors button");
+  expect(first).toHaveAccessibleName(/retry bookmark/i);
+  expect(first).toHaveAccessibleDescription(/75%/);
+  expect(second).toHaveAccessibleDescription(/90%/);
+  await act(async () => {
+    first.click();
+    first.click();
+    await settleReader();
+  });
+  expect(first).not.toBeInTheDocument();
+  expect(second).toHaveAccessibleDescription(/90%/);
+  expect(await storage.db.annotations.toArray()).toMatchObject([{ type: "bookmark", locator: initial!.serialize() }]);
+});
+
+it("clears a toolbar bookmark error on a successful shortcut without clearing other notices", async () => {
+  const { target } = await openReaderSurface("stage");
+  await act(async () => button("Notes")!.click());
+  await importFile(new File(["{"], "broken.json"));
+  await vi.waitFor(() => expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("not valid JSON"));
+  vi.spyOn(storage, "saveReaderChange").mockRejectedValueOnce(new Error("Storage unavailable"));
+  await act(async () => button("Bookmark")!.click());
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/bookmark could not be saved/i);
+  expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("not valid JSON");
+  expect(document.querySelector(".annotation-card")).toBeNull();
+  await act(async () => { keyDown(target, "B"); await settleReader(); });
+  expect(document.querySelector(".reader-header [role=alert]")).toBeNull();
+  expect(document.querySelector(".notes-panel [role=status]")).toHaveTextContent("not valid JSON");
+  expect(document.querySelectorAll(".annotation-card")).toHaveLength(1);
+  expect(await storage.db.annotations.count()).toBe(1);
+});
+
+it("locks only the pending bookmark across controls and guards Back until all writes settle", async () => {
+  const { target, navigator, initial } = await openReaderSurface("frame");
+  const back = button("Back to library")!;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const write = storage.saveReaderChange;
+  const writes = vi.spyOn(storage, "saveReaderChange").mockImplementationOnce((...args) => held.then(() => write(...args)));
+  await act(async () => {
+    button("Bookmark")!.click();
+    keyDown(target, "b");
+    back.click();
+  });
+  expect(writes).toHaveBeenCalledOnce();
+  expect(back).toBeDisabled();
+  expect(back).toHaveAccessibleDescription(/Saving notebook changes/);
+  const next = initial!.copyWithLocations({ progression: 0.8 });
+  await act(async () => {
+    keyDown(target, "b");
+    navigator.currentLocator = next;
+    keyDown(target, "b");
+    button("Bookmark")!.click();
+    await settleReader();
+  });
+  expect(writes).toHaveBeenCalledTimes(2);
+  expect(await storage.db.annotations.toArray()).toMatchObject([{ locator: next.serialize() }]);
+  expect(back).toBeDisabled();
+  await act(async () => {
+    release();
+    await writes.mock.results[0].value;
+  });
+  expect(back).toBeEnabled();
+  expect(back).not.toHaveAccessibleDescription();
+  expect((await storage.db.annotations.toArray()).map(row => row.locator)).toEqual(
+    expect.arrayContaining([initial!.serialize(), next.serialize()]),
+  );
+});
+
+it("reports a stale copy instead of a retryable bookmark failure", async () => {
+  await openReaderSurface("stage");
+  await storage.db.books.put(replacement);
+  await act(async () => {
+    button("Bookmark")!.click();
+    await settleReader();
+  });
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/replaced in another tab/);
+  expect(document.querySelector(".bookmark-errors")).toBeNull();
+  expect(button("Back to library")).toBeEnabled();
+  expect(await storage.db.annotations.count()).toBe(0);
+});
+
 it.each(["frame", "stage"])("only turns pages for a single uninterrupted swipe in the %s", async surface => {
   const { target, navigator } = await openReaderSurface(surface);
   const send = (type: string, pointerId: number, clientX: number) => {
