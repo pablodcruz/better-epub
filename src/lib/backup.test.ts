@@ -358,6 +358,31 @@ describe("library backup", () => {
     expect(await db.preferences.get(book.id)).toEqual(before);
   });
 
+  it("rejects invalid UTF-8 in backup.json before review or replacement even with a valid CRC", async () => {
+    const { archive, states, note, expectLocalIntact } = await pair();
+    const incoming = { ...note, id: "saved", bookId: "second", note: "Private Café 📚 \ufffd" };
+    const file = archive(false, [states[0], { ...states[1], annotations: [incoming] }]);
+    const files = unzipSync(new Uint8Array(await file.arrayBuffer()));
+    const clean = new Uint8Array(strToU8("\ufeff" + strFromU8(files["backup.json"])));
+    const pack = (bytes: Uint8Array) => new File([new Uint8Array(zipSync({ ...files, "backup.json": bytes }))], "pair.zip");
+    // Leave a stray continuation byte in the second book and recompute the CRC.
+    const broken = pack(clean.filter(byte => byte !== 0xc3));
+    using writes = vi.spyOn(db.books, "put");
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    for (const read of [reviewLibraryBackup, restoreLibraryBackup]) {
+      const result = read(broken);
+      await expect(result).rejects.toThrow(/UTF-8.*nothing was restored.*try/i);
+      await expect(result).rejects.not.toThrow(/Private|Second Book/);
+    }
+    expect(writes).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    await expectLocalIntact();
+
+    const review = await reviewLibraryBackup(pack(clean));
+    expect(await review.confirm()).toBe(2);
+    expect(await db.annotations.get(incoming.id)).toMatchObject(incoming);
+  });
+
   it("rejects one-bit changes to readable notes and chapters before writing, then accepts a clean retry", async () => {
     const { archive, states, note, expectLocalIntact } = await pair();
     const incoming = { ...note, id: "saved", bookId: "second", note: "River citation" };

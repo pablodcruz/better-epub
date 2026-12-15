@@ -205,6 +205,39 @@ describe("annotation archive integrity", () => {
 describe("notebook import fidelity and size limits", () => {
   const limit = 10 * 1024 * 1024;
 
+  it.for(["native JSON", "AnnotationSet JSON", ".annotations"])(
+    "rejects invalid UTF-8 in %s without saving earlier notes or blocking an intact retry", async (format, { onTestFinished }) => {
+      onTestFinished(() => db.delete({ disableAutoOpen: false }));
+      await db.open();
+      await db.books.put(book);
+      await db.annotations.bulkPut(annotations);
+      const rows = ["First 📚 \ufffd", "Private Café"].map((note, i) => ({ ...annotations[0], id: "entry-" + i, note }));
+      const data = format === "native JSON" ? { annotations: rows } : {
+        type: "AnnotationSet",
+        items: rows.map(({ id, locator, note }) => ({
+          id, motivation: "commenting", target: { source: locator.href }, body: { value: note },
+        })),
+      };
+      const clean = new Uint8Array(strToU8("\ufeff" + JSON.stringify(data)));
+      const load = async (bytes: Uint8Array) => {
+        const file = format === ".annotations"
+          ? new File([new Uint8Array(zipSync({ "annotations.json": bytes }, { level: 6 }))], "notes.annotations")
+          : new File([new Uint8Array(bytes)], "notes.json");
+        return saveImportedAnnotations(book, await importAnnotations(file, book));
+      };
+
+      // Drop the lead byte of é before compression so the ZIP's CRC still matches.
+      const result = load(clean.filter(byte => byte !== 0xc3));
+      await expect(result).rejects.toThrow(/UTF-8.*nothing was imported.*try/i);
+      await expect(result).rejects.not.toThrow("Private");
+      expect(await db.annotations.toArray()).toEqual(annotations);
+      await expect(load(clean)).resolves.toMatchObject({ added: 2, skipped: 0 });
+      await expect(load(clean)).resolves.toMatchObject({ added: 0, skipped: 2 });
+      const saved = await db.annotations.toArray();
+      for (const { id, note } of rows) expect(saved).toContainEqual(expect.objectContaining({ sourceId: id, note }));
+    },
+  );
+
   async function expandedSize(file: File) {
     if (file.name.endsWith(".json")) return file.size;
     return unzipSync(new Uint8Array(await file.arrayBuffer()))["annotations.json"].byteLength;

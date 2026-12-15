@@ -2,6 +2,7 @@ import type { AnnotationRecord, BookRecord } from "./types";
 import { Locator } from "@readium/shared";
 import { zipSync } from "fflate";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
+import { decodeUtf8 } from "./import-text";
 import { unzipChecked } from "./zip-integrity";
 
 const GENERATOR = "https://better-epub.rweb.site/";
@@ -151,7 +152,7 @@ export function createAnnotationDownloads(
 export async function importAnnotations(file: File, book: BookRecord): Promise<AnnotationRecord[]> {
   if (file.size > MAX_ANNOTATION_BYTES) throw new Error("Annotation imports are limited to 10 MB.");
   const bytes = await file.arrayBuffer();
-  let parsed: unknown;
+  let json: ArrayBuffer | Uint8Array = bytes;
   if (file.name.toLowerCase().endsWith(".annotations") || file.type.includes("zip")) {
     let found = false;
     const archiveError = (reason: string) => new Error(`${reason} Nothing was imported. Try another copy of the archive.`);
@@ -165,12 +166,11 @@ export async function importAnnotations(file: File, book: BookRecord): Promise<A
         return true;
       },
     });
-    const content = archive["annotations.json"];
-    if (!content) throw archiveError("The annotation archive is missing annotations.json.");
-    parsed = parseJson(new TextDecoder().decode(content));
-  } else {
-    parsed = parseJson(new TextDecoder().decode(bytes));
+    json = archive["annotations.json"];
+    if (!json) throw archiveError("The annotation archive is missing annotations.json.");
   }
+  const text = decodeUtf8(json, "The annotation file is not valid UTF-8. Nothing was imported. Try another copy of the file.");
+  const parsed = parseJson(text);
   if (!parsed || typeof parsed !== "object") throw new Error("The annotation file is invalid.");
   const value = parsed as Record<string, unknown>;
   let entries: AnnotationRecord[];

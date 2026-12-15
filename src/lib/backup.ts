@@ -1,9 +1,10 @@
-import { strFromU8, zipSync } from "fflate";
+import { zipSync } from "fflate";
 import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
 import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, withScreenReaderLayout } from "./db";
 import { importEpub } from "./epub";
+import { decodeUtf8 } from "./import-text";
 import { legacyPageProgress } from "./navigation";
 import type { AnnotationRecord, BookRecord, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
 import { unzipChecked } from "./zip-integrity";
@@ -153,7 +154,7 @@ async function readBackup(file: File, metadataOnly: boolean) {
   });
   const manifestBytes = archive["backup.json"];
   if (!manifestBytes) throw new Error("This is not a Better ePub library backup.");
-  const text = strFromU8(manifestBytes);
+  const text = decodeUtf8(manifestBytes, "The backup.json file is not valid UTF-8. Nothing was restored. Try another copy of the backup.");
   const manifest = parseManifest(text);
   for (const state of manifest.books) {
     if (!entries.has(state.source)) throw new Error("An EPUB is missing from the backup.");
