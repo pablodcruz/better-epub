@@ -919,6 +919,13 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   const [noteDraft, setNoteDraft] = useState("");
   const [selectionColor, setSelectionColor] = useState<NonNullable<AnnotationRecord["color"]>>("yellow");
   const [selectionTags, setSelectionTags] = useState("");
+  // Both actions and Readium callbacks can arrive before the disabled controls render.
+  const selectionLocked = useRef(false);
+  const [selectionSave, setSelectionSave] = useState<"idle" | "saving" | "failed">("idle");
+  const savingSelection = selectionSave === "saving";
+  const dismissSelection = () => {
+    if (!selectionLocked.current) setSelection(null);
+  };
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<BookSearchResult[]>([]);
   const [activeSearchIndex, setActiveSearchIndex] = useState(-1);
@@ -989,6 +996,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   }, [book.id]);
 
   const returnToLibrary = async () => {
+    if (selectionLocked.current) return;
     // A shelf read or an immediate backup must see the completed writes.
     const session = sessionRef.current;
     const saved = await session?.finish();
@@ -1000,7 +1008,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
 
   // Both exits finish the session and discard voluntary edits. Keep them
   // unavailable until every submitted change can report its result.
-  const writingNotebook = [...edits.values()].some(edit => edit.pending);
+  const writingNotebook = savingSelection || [...edits.values()].some(edit => edit.pending);
   const notebookStatus = useId();
   const libraryButton = {
     onClick: returnToLibrary,
@@ -1157,6 +1165,8 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
           customEvent: () => undefined,
           handleLocator: () => false,
           textSelected: (nextSelection) => {
+            if (disposed || selectionLocked.current) return;
+            setSelectionSave("idle");
             setSelection(nextSelection.text.trim() ? nextSelection : null);
             setNoteDraft("");
             setSelectionTags("");
@@ -1286,7 +1296,7 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
         void startReadAloud();
       } else if (event.key === "Escape") {
         setImmersive(false);
-        setSelection(null);
+        dismissSelection();
       }
     };
     readerInputHandlers.current.keyDown = handleKeyDown;
@@ -1307,26 +1317,36 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
   };
 
   const addSelectionAnnotation = async (type: "highlight" | "note") => {
-    if (!selection?.locator) return;
-    const now = Date.now();
-    const annotation: AnnotationRecord = {
-      id: crypto.randomUUID(),
-      bookId: book.id,
-      type,
-      locator: selection.locator.serialize(),
-      quote: selection.text,
-      note: noteDraft.trim() || undefined,
-      color: selectionColor,
-      tags: parseTags(selectionTags),
-      createdAt: now,
-      updatedAt: now,
-    };
-    if (!await saveReaderChange(book, "annotations", () => db.annotations.put(annotation), reportStale)) return;
-    setAnnotations((current) => [...current, annotation]);
-    setSelection(null);
-    setNoteDraft("");
-    setSelectionTags("");
-    setPanel("notes");
+    if (!selection?.locator || selectionLocked.current) return;
+    selectionLocked.current = true;
+    setSelectionSave("saving");
+    try {
+      const now = Date.now();
+      const annotation: AnnotationRecord = {
+        id: crypto.randomUUID(),
+        bookId: book.id,
+        type,
+        locator: selection.locator.serialize(),
+        quote: selection.text,
+        note: noteDraft.trim() || undefined,
+        color: selectionColor,
+        tags: parseTags(selectionTags),
+        createdAt: now,
+        updatedAt: now,
+      };
+      const saved = await saveReaderChange(book, "annotations", () => db.annotations.put(annotation), reportStale);
+      setSelectionSave("idle");
+      if (!saved) return;
+      setAnnotations((current) => [...current, annotation]);
+      setSelection(null);
+      setNoteDraft("");
+      setSelectionTags("");
+      setPanel("notes");
+    } catch {
+      setSelectionSave("failed");
+    } finally {
+      selectionLocked.current = false;
+    }
   };
 
   const addBookmark = async () => {
@@ -1717,15 +1737,16 @@ function ReaderSession({ book, onBack, onInterrupted, draftReview, panel, setPan
       {selection?.locator && (
         <div className="selection-bar" role="dialog" aria-label="Save selected text">
           <blockquote>{selection.text}</blockquote>
-          <textarea value={noteDraft} onChange={(event) => setNoteDraft(event.target.value)} placeholder="Add an optional note" aria-label="Annotation note" />
+          {selectionSave === "failed" && <p role="alert" className="panel-notice">The annotation could not be saved. Please try again.</p>}
+          <textarea disabled={savingSelection} value={noteDraft} onChange={(event) => { if (!selectionLocked.current) setNoteDraft(event.target.value); }} placeholder="Add an optional note" aria-label="Annotation note" />
           <div className="selection-options">
-            <ColorPicker value={selectionColor} onChange={setSelectionColor} />
-            <label><span className="visually-hidden">Tags, separated by commas</span><input value={selectionTags} onChange={(event) => setSelectionTags(event.target.value)} placeholder="Tags: research, quote" /></label>
+            <ColorPicker disabled={savingSelection} value={selectionColor} onChange={color => { if (!selectionLocked.current) setSelectionColor(color); }} />
+            <label><span className="visually-hidden">Tags, separated by commas</span><input disabled={savingSelection} value={selectionTags} onChange={(event) => { if (!selectionLocked.current) setSelectionTags(event.target.value); }} placeholder="Tags: research, quote" /></label>
           </div>
           <div className="selection-actions">
-            <button className="secondary-button" type="button" onClick={() => void addSelectionAnnotation("highlight")}>Highlight</button>
-            <button className="primary-button" type="button" onClick={() => void addSelectionAnnotation("note")}>Save note</button>
-            <button className="icon-button" type="button" onClick={() => setSelection(null)} aria-label="Cancel annotation"><Icon name="close" /></button>
+            <button className="secondary-button" type="button" disabled={savingSelection} onClick={() => void addSelectionAnnotation("highlight")}>Highlight</button>
+            <button className="primary-button" type="button" disabled={savingSelection} onClick={() => void addSelectionAnnotation("note")}>Save note</button>
+            <button className="icon-button" type="button" disabled={savingSelection} onClick={dismissSelection} aria-label="Cancel annotation"><Icon name="close" /></button>
           </div>
         </div>
       )}

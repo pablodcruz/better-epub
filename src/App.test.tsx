@@ -1026,8 +1026,8 @@ async function openNotes(entry = note) {
   return downloads;
 }
 
-function enterDraft(label: string, value: string) {
-  const field = document.querySelector(`[aria-label="${label}"]`)!;
+function enterDraft(target: string | Element, value: string) {
+  const field = typeof target === "string" ? document.querySelector(`[aria-label="${target}"]`)! : target;
   Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
   field.dispatchEvent(new Event(field instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
 }
@@ -1600,6 +1600,115 @@ it.each([undefined, missingChapter])("saves the first deliberate turn after open
 it("does not invent a location for a restored percentage with no chapters", async () => {
   const { initial } = await openRestoredReader(0.75, undefined, []);
   expect(initial).toBeUndefined();
+});
+
+async function selectPassage() {
+  const { listeners } = await openRestoredReader(0);
+  const selection = {
+    locator: Locator.deserialize(note.locator), text: "Selected text", targetFrameSrc: "one.xhtml",
+    x: 0, y: 0, width: 10, height: 10,
+  };
+  await act(async () => listeners.textSelected(selection));
+  const dialog = document.querySelector(".selection-bar")!;
+  const tags = dialog.querySelector("input")!;
+  await act(async () => {
+    enterDraft("Annotation note", "  A thought  ");
+    enterDraft(tags, " one, two, one ");
+    button("blue highlight")!.click();
+  });
+  const save = dialog.querySelector<HTMLButtonElement>(".primary-button")!;
+  const highlight = dialog.querySelector<HTMLButtonElement>(".secondary-button")!;
+  return { listeners, selection, dialog, save, highlight };
+}
+
+it.each(["note", "highlight"])("saves only the first %s action for a selection until the write settles", async type => {
+  const { listeners, selection, dialog, save, highlight } = await selectPassage();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const write = storage.saveReaderChange;
+  const writes = vi.spyOn(storage, "saveReaderChange").mockImplementationOnce((...args) => held.then(() => write(...args)));
+  const [first, second] = type === "note" ? [save, highlight] : [highlight, save];
+  await act(async () => {
+    first.click();
+    first.click();
+    second.click();
+    button("Cancel annotation")!.click();
+    button("green highlight")!.click();
+    enterDraft(dialog.querySelector("textarea")!, "Other note");
+    enterDraft(dialog.querySelector("input")!, "changed");
+    listeners.textSelected({ ...selection, text: "Other text" });
+    button("Back to library")!.click();
+  });
+  expect(writes).toHaveBeenCalledOnce();
+  expect(button("Back to library")).toBeDisabled();
+  expect(button("Back to library")).toHaveAccessibleDescription(/Saving notebook changes/);
+  for (const control of dialog.querySelectorAll("button, input, textarea")) expect(control).toBeDisabled();
+  await act(async () => {
+    second.click();
+    button("Cancel annotation")!.click();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    listeners.textSelected({ ...selection, text: "" });
+  });
+  expect(dialog).toBeVisible();
+  expect(dialog.querySelector("blockquote")).toHaveTextContent(selection.text);
+  expect(dialog.querySelector("textarea")).toHaveValue("  A thought  ");
+  expect(dialog.querySelector("input")).toHaveValue(" one, two, one ");
+  expect(button("blue highlight")).toHaveAttribute("aria-pressed", "true");
+  await act(async () => {
+    release();
+    await writes.mock.results[0].value;
+  });
+  expect(writes).toHaveBeenCalledOnce();
+  expect(dialog).not.toBeInTheDocument();
+  expect(button("Back to library")).toBeEnabled();
+  expect(document.querySelectorAll(".annotation-card")).toHaveLength(1);
+  expect(await storage.db.annotations.toArray()).toMatchObject([{
+    type, quote: selection.text, locator: selection.locator!.serialize(), note: "A thought", tags: ["one", "two"], color: "blue",
+  }]);
+
+  await act(async () => listeners.textSelected(selection));
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>(".selection-bar .primary-button")!.click();
+    await settleReader();
+  });
+  expect(await storage.db.annotations.count()).toBe(2);
+  expect(document.querySelectorAll(".annotation-card")).toHaveLength(2);
+});
+
+it("keeps the selection draft editable for retry after a failed write", async () => {
+  const { dialog, save } = await selectPassage();
+  vi.spyOn(storage, "saveReaderChange").mockRejectedValueOnce(new Error("Storage unavailable"));
+  await act(async () => save.click());
+  expect(dialog.querySelector("[role=alert]")).toHaveTextContent(/try again/i);
+  expect(dialog.querySelector("textarea")).toHaveValue("  A thought  ");
+  expect(dialog.querySelector("input")).toHaveValue(" one, two, one ");
+  expect(button("blue highlight")).toHaveAttribute("aria-pressed", "true");
+  expect(button("Back to library")).toBeEnabled();
+  for (const control of dialog.querySelectorAll("button, input, textarea")) expect(control).toBeEnabled();
+  expect(await storage.db.annotations.count()).toBe(0);
+  await act(async () => {
+    save.click();
+    await settleReader();
+  });
+  expect(dialog).not.toBeInTheDocument();
+  expect(await storage.db.annotations.toArray()).toMatchObject([{ type: "note", note: "A thought", tags: ["one", "two"], color: "blue" }]);
+});
+
+it("keeps the selection for draft recovery if the book changed before saving", async () => {
+  mockDialogs();
+  const { dialog, highlight } = await selectPassage();
+  await storage.db.books.put(replacement);
+  await act(async () => {
+    highlight.click();
+    await settleReader();
+  });
+  expect(document.querySelector(".reader-header [role=alert]")).toHaveTextContent(/replaced in another tab/);
+  expect(dialog).toBeVisible();
+  expect(button("Back to library")).toBeEnabled();
+  expect(await storage.db.annotations.count()).toBe(0);
+  await act(refresh);
+  await act(async () => draftReviewButton()!.click());
+  expect(draftFields().map(field => field.value)).toEqual(["  A thought  ", " one, two, one "]);
 });
 
 it("keeps a changed optional note on selected text after removal", async () => {
