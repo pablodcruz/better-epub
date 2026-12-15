@@ -1607,6 +1607,89 @@ it.each(["frame", "stage"])("keeps paging and book search available outside cont
   }
 });
 
+async function openBookSearch(first: string, second: string) {
+  const { navigator } = await openRestoredReader(0);
+  const decorations = vi.spyOn(navigator, "applyDecorations");
+  await storage.db.resources.bulkPut([first, second].map((text, i) => ({
+    bookId: book.id, path: i ? "two.xhtml" : "one.xhtml", mediaType: "text/html",
+    blob: new NodeBlob([`<body><nav>River</nav>${text}</body>`]) as unknown as Blob,
+  })));
+  await act(async () => button("Search")!.click());
+  const input = document.querySelector<HTMLInputElement>(".search-input input")!;
+  const submit = async (query: string) => {
+    await act(async () => enterDraft(input, query));
+    await act(async () => {
+      input.form!.requestSubmit();
+      await storage.db.resources.count();
+      await storage.db.resources.count();
+    });
+  };
+  const click = async (selector: string) => {
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(selector)!.click();
+      await storage.db.resources.count();
+      await storage.db.resources.count();
+    });
+  };
+  const status = document.querySelector(".result-count");
+  return { navigator, decorations, submit, click, status };
+}
+
+it.each([50, 51])("wraps only after the true final search result in a book with %i matches", async count => {
+  const { navigator, decorations, submit, click, status } = await openBookSearch("River ".repeat(50), count === 51 ? "The last RIVER." : "Sea.");
+  await submit("river");
+  const partial = count === 51;
+  expect(status).toHaveTextContent(partial ? "50+ occurrences" : "50 occurrences");
+  expect(document.querySelectorAll(".search-results button")).toHaveLength(50);
+  expect(document.querySelectorAll(".search-pages button")).toHaveLength(partial ? 2 : 0);
+  expect(document.querySelector<HTMLButtonElement>(".search-navigation button")!.disabled).toBe(partial);
+  const at = () => document.querySelector(".search-navigation span")!.textContent;
+  const next = () => click(".search-navigation button:last-child");
+  const previous = () => click(".search-navigation button:first-child");
+  await click(".search-results button:last-child");
+  expect(at()).toBe(partial ? "50 of 50+" : "50 of 50");
+  await next();
+  if (partial) {
+    expect(status).toHaveTextContent("51 occurrences");
+    expect(at()).toBe("51 of 51");
+    expect(document.querySelectorAll(".search-results button")).toHaveLength(1);
+    expect(document.querySelector(".search-results [aria-current=true]")).toHaveTextContent("The last RIVER.");
+    expect(navigator.go).toHaveBeenLastCalledWith(expect.objectContaining({
+      href: "two.xhtml", text: expect.objectContaining({ highlight: "RIVER" }),
+    }), expect.any(Boolean), expect.any(Function));
+    expect(decorations).toHaveBeenLastCalledWith([expect.objectContaining({ id: "two.xhtml:9:14" })], "search-results");
+    await previous();
+    expect(at()).toBe("50 of 51");
+    await click(".search-pages button:last-child");
+    expect(at()).toBe("51 of 51");
+    await next();
+  }
+  expect(at()).toBe(`1 of ${count}`);
+  await previous();
+  expect(at()).toBe(`${count} of ${count}`);
+});
+
+it("ignores duplicate page requests and a late page after editing the search", async () => {
+  const { navigator, submit, status } = await openBookSearch("river ".repeat(51), "sea");
+  await submit("river");
+  expect(status).toHaveTextContent("50+ occurrences");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const resources = storage.db.resources;
+  const delayed = resources.get([book.id, "two.xhtml"]).then(row => gate.then(() => row));
+  const reads = vi.spyOn(resources, "get").mockReturnValueOnce(delayed);
+  const more = document.querySelector<HTMLButtonElement>(".search-pages button:last-child")!;
+  await act(async () => { more.click(); more.click(); });
+  expect(reads).toHaveBeenCalledOnce();
+  expect(more).toBeDisabled();
+  await submit("sea");
+  expect(status).toHaveTextContent("1 occurrence");
+  await act(async () => { release(); await delayed; });
+  expect(status).toHaveTextContent("1 occurrence");
+  expect(document.querySelector(".search-results button")).toHaveTextContent("sea");
+  expect(navigator.go).not.toHaveBeenCalled();
+});
+
 it("still tracks native keyboard scrolling in the book frame", async () => {
   const { target, listeners, initial } = await openReaderSurface("frame");
   expect(keyDown(target, "ArrowDown")).toBe(false);

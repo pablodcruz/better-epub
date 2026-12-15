@@ -41,7 +41,7 @@ import { createLibraryBackup, reviewLibraryBackup, type RestoreMode, type Restor
 import { documentFootnote, extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
 import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, readingStatus, type PageTurn } from "./lib/navigation";
 import { adjacentResourceLocator, loadSpeechSegments, SPEECH_BATCH_SIZE, speechInView, SpeechPositionError, type SpeechSegment } from "./lib/read-aloud";
-import { findResourceMatches, type BookSearchResult } from "./lib/search";
+import { createBookSearch, SEARCH_PAGE_SIZE, type SearchPage } from "./lib/search";
 import type {
   AnnotationRecord,
   BookRecord,
@@ -999,10 +999,8 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   const dismissSelection = () => {
     if (!selectionLocked.current) setSelection(null);
   };
-  const [query, setQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<BookSearchResult[]>([]);
-  const [activeSearchIndex, setActiveSearchIndex] = useState(-1);
-  const [searching, setSearching] = useState(false);
+  const search = useBookSearch(book, panel === "search", (locator) => navigateToLocator(locator));
+  const searchResults = search.page?.results;
   const [currentLocator, setCurrentLocator] = useState<Locator | null>(null);
   const [navigationHistory, setNavigationHistory] = useState<ReturnType<Locator["serialize"]>[]>([]);
   const [immersive, setImmersive] = useState(false);
@@ -1349,7 +1347,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   useEffect(() => {
     const navigator = navigatorRef.current;
     if (!navigator) return;
-    const decorations = searchResults.flatMap((result) => {
+    const decorations = (searchResults ?? []).flatMap((result) => {
       const locator = Locator.deserialize(result.locator);
       return locator ? [{
         id: result.id,
@@ -1746,46 +1744,6 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     if (link) navigateToLocator(link.locator);
   };
 
-  const runSearch = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const needle = query.trim();
-    if (needle.length < 2) {
-      setSearchResults([]);
-      return;
-    }
-    setSearching(true);
-    const results: BookSearchResult[] = [];
-    for (const [index, item] of book.manifest.readingOrder.entries()) {
-      const path = item.href.split("#", 1)[0];
-      const record = await db.resources.get([book.id, path]);
-      if (!record || !record.mediaType.includes("html")) continue;
-      const document = new DOMParser().parseFromString(await record.blob.text(), record.mediaType as DOMParserSupportedType);
-      document.querySelectorAll("script, style, nav").forEach((element) => element.remove());
-      const text = document.body?.textContent || "";
-      results.push(...findResourceMatches({
-        href: item.href.split("#", 1)[0],
-        type: item.type || "application/xhtml+xml",
-        title: item.title || chapterTitle(book, item.href, index),
-        text,
-        spineIndex: index,
-        spineLength: book.manifest.readingOrder.length,
-      }, needle, 50 - results.length));
-      if (results.length >= 50) break;
-    }
-    setSearchResults(results);
-    setActiveSearchIndex(results.length ? 0 : -1);
-    setSearching(false);
-  };
-
-  const navigateSearchResult = (index: number) => {
-    if (!searchResults.length) return;
-    const boundedIndex = (index + searchResults.length) % searchResults.length;
-    const locator = Locator.deserialize(searchResults[boundedIndex].locator);
-    if (!locator) return;
-    setActiveSearchIndex(boundedIndex);
-    navigateToLocator(locator);
-  };
-
   const progress = readingProgress(currentLocator?.locations, book.manifest.readingOrder.length);
   const rightToLeft = book.manifest.metadata.readingProgression === "rtl";
   const remainingMinutes = wordCount > 0 ? Math.max(1, Math.ceil((wordCount * (1 - progress)) / 225)) : 0;
@@ -1866,7 +1824,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
               review={notebookReview} onDismissReview={() => setNotebookReview(undefined)}
               unsavedDrafts={unsavedDrafts} onDismiss={(id) => setUnsavedDrafts((drafts) => drafts.filter((draft) => draft.id !== id))} />}
             {panel === "appearance" && preferences && <AppearancePanel preferences={preferences} onChange={updatePreferences} />}
-            {panel === "search" && <SearchPanel query={query} results={searchResults} activeIndex={activeSearchIndex} searching={searching} onQuery={setQuery} onSubmit={runSearch} onNavigate={(index) => navigateSearchResult(index)} />}
+            {panel === "search" && <SearchPanel {...search} />}
           </aside>
         )}
 
@@ -2287,17 +2245,116 @@ function ToggleControl({ label, detail, checked, onChange }: { label: string; de
   return <label className="toggle-control"><span><strong>{label}</strong><small>{detail}</small></span><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /></label>;
 }
 
-function SearchPanel({ query, results, activeIndex, searching, onQuery, onSubmit, onNavigate }: { query: string; results: BookSearchResult[]; activeIndex: number; searching: boolean; onQuery: (value: string) => void; onSubmit: (event: React.FormEvent) => void; onNavigate: (index: number) => void }) {
+function useBookSearch(book: BookRecord, open: boolean, navigate: (locator: Locator) => void) {
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState<SearchPage>();
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [searching, setSearching] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const readPage = useRef<ReturnType<typeof createBookSearch> | null>(null);
+  const pending = useRef<AbortController | null>(null);
+
+  // Keep completed results when the panel closes, but never let a late read
+  // move the reader after they leave search or switch to another book.
+  useLayoutEffect(() => {
+    if (!open) setSearching(false);
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [open]);
+
+  const onQuery = (value: string) => {
+    pending.current?.abort();
+    pending.current = null;
+    readPage.current = null;
+    setQuery(value);
+    setPage(undefined);
+    setFailed(false);
+    setSearching(false);
+  };
+
+  const select = (target: SearchPage, index: number) => {
+    const locator = Locator.deserialize(target.results[index - target.offset].locator);
+    if (!locator) return;
+    setActiveIndex(index);
+    navigate(locator);
+  };
+
+  const load = async (index: number, jump: boolean) => {
+    if (!readPage.current || pending.current) return;
+    const request = new AbortController();
+    pending.current = request;
+    setSearching(true);
+    setFailed(false);
+    try {
+      const next = await readPage.current(Math.floor(index / SEARCH_PAGE_SIZE), request.signal);
+      if (request.signal.aborted) return;
+      setPage(next);
+      if (jump) select(next, index);
+      else setActiveIndex(0);
+    } catch {
+      if (!request.signal.aborted) setFailed(true);
+    } finally {
+      if (pending.current === request) {
+        pending.current = null;
+        setSearching(false);
+      }
+    }
+  };
+
+  const onSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (pending.current || query.trim().length < 2) return;
+    const order = book.manifest.readingOrder;
+    readPage.current = createBookSearch(query, order.length, async (index) => {
+      const item = order[index];
+      const href = item.href.split("#", 1)[0];
+      const text = await chapterText(book.id, href);
+      if (!text) return;
+      return {
+        href, text, type: item.type || "application/xhtml+xml",
+        title: item.title || chapterTitle(book, item.href, index),
+        spineIndex: index, spineLength: order.length,
+      };
+    });
+    setPage(undefined);
+    void load(0, false);
+  };
+
+  const onNavigate = (index: number) => {
+    if (!page?.results.length || pending.current) return;
+    if (page.complete) index = (index + page.count) % page.count;
+    if (index < 0) return;
+    if (index < page.offset || index >= page.offset + page.results.length) {
+      void load(index, true);
+    } else {
+      setFailed(false);
+      select(page, index);
+    }
+  };
+
+  return { query, page, activeIndex, searching, failed, onQuery, onSubmit, onNavigate };
+}
+
+function SearchPanel({ query, page, activeIndex, searching, failed, onQuery, onSubmit, onNavigate }: ReturnType<typeof useBookSearch>) {
+  const count = page && (page.complete ? String(page.count) : `${page.count}+`);
   return (
     <div className="search-panel">
-      <form onSubmit={onSubmit}><label className="search-input"><span className="visually-hidden">Search this book</span><Icon name="search" /><input autoFocus value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Search this book" /><button type="submit">Search</button></label></form>
-      <p className="result-count" role="status">{searching ? "Searching…" : results.length ? `${results.length} ${results.length === 1 ? "occurrence" : "occurrences"}` : query ? "No matches yet" : "Enter two or more characters."}</p>
-      {results.length > 0 && <div className="search-navigation" aria-label="Search result navigation">
-        <button type="button" onClick={() => onNavigate(activeIndex - 1)}><Icon name="chevron-left" /> Previous</button>
-        <span>{activeIndex + 1} of {results.length}</span>
-        <button type="button" onClick={() => onNavigate(activeIndex + 1)}>Next <Icon name="chevron-right" /></button>
-      </div>}
-      <div className="search-results">{results.map((result, index) => <button key={result.id} type="button" aria-current={index === activeIndex ? "true" : undefined} onClick={() => onNavigate(index)}><strong>{result.title}</strong><span>{result.snippet}</span></button>)}</div>
+      <form onSubmit={onSubmit}><label className="search-input"><span className="visually-hidden">Search this book</span><Icon name="search" /><input autoFocus value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Search this book" /><button type="submit" disabled={searching}>Search</button></label></form>
+      <p className="result-count" role="status">{searching ? "Searching…" : failed ? "Couldn’t load search results. Try again." : page?.count ? `${count} ${page.count === 1 ? "occurrence" : "occurrences"}` : query.trim().length < 2 ? "Enter two or more characters." : "No matches yet"}</p>
+      {page && page.results.length > 0 && <>
+        <div className="search-navigation" aria-label="Search result navigation">
+          <button type="button" disabled={searching || (!page.complete && activeIndex === 0)} onClick={() => onNavigate(activeIndex - 1)}><Icon name="chevron-left" /> Previous</button>
+          <span>{activeIndex + 1} of {count}</span>
+          <button type="button" disabled={searching} onClick={() => onNavigate(activeIndex + 1)}>Next <Icon name="chevron-right" /></button>
+        </div>
+        {(!page.complete || page.count > SEARCH_PAGE_SIZE) && <div className="search-pages">
+          <button type="button" disabled={searching || !page.offset} onClick={() => onNavigate(page.offset - SEARCH_PAGE_SIZE)}>Previous results</button>
+          <button type="button" disabled={searching || (page.complete && page.offset + page.results.length === page.count)} onClick={() => onNavigate(page.offset + SEARCH_PAGE_SIZE)}>Next results</button>
+        </div>}
+        <div className="search-results">{page.results.map((result, index) => <button key={result.id} type="button" disabled={searching} aria-current={index + page.offset === activeIndex ? "true" : undefined} onClick={() => onNavigate(index + page.offset)}><strong>{result.title}</strong><span>{result.snippet}</span></button>)}</div>
+      </>}
     </div>
   );
 }
@@ -2546,15 +2603,19 @@ function relativeTime(timestamp: number) {
   return `${years} ${years === 1 ? "year" : "years"} ago`;
 }
 
+async function chapterText(bookId: string, path: string) {
+  const record = await db.resources.get([bookId, path]);
+  if (!record || !record.mediaType.includes("html")) return;
+  const document = new DOMParser().parseFromString(await record.blob.text(), record.mediaType as DOMParserSupportedType);
+  document.querySelectorAll("script, style, nav").forEach((element) => element.remove());
+  return document.body?.textContent;
+}
+
 async function countBookWords(book: BookRecord) {
   let count = 0;
   for (const item of book.manifest.readingOrder) {
-    const path = item.href.split("#", 1)[0];
-    const record = await db.resources.get([book.id, path]);
-    if (!record || !record.mediaType.includes("html")) continue;
-    const document = new DOMParser().parseFromString(await record.blob.text(), record.mediaType as DOMParserSupportedType);
-    document.querySelectorAll("script, style, nav").forEach((element) => element.remove());
-    count += document.body?.textContent?.trim().split(/\s+/u).filter(Boolean).length ?? 0;
+    const text = await chapterText(book.id, item.href.split("#", 1)[0]);
+    count += text?.trim().split(/\s+/u).filter(Boolean).length ?? 0;
   }
   return count;
 }

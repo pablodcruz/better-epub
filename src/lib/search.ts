@@ -20,20 +20,69 @@ interface SearchableResource {
 // Latin-1 query or single letter as for a chapter containing wider characters.
 const searchLocale = Intl.DateTimeFormat().resolvedOptions().locale;
 
-export function findResourceMatches(resource: SearchableResource, query: string, limit = 100, locale = searchLocale): BookSearchResult[] {
-  const normalizedQuery = normalizeWhitespace(query).trim();
-  if (normalizedQuery.length < 2 || limit <= 0) return [];
+export const SEARCH_PAGE_SIZE = 50;
 
+export interface SearchPage {
+  results: BookSearchResult[];
+  offset: number;
+  count: number;
+  complete: boolean;
+}
+
+// Keep a small resume point per page, plus the most recently read chapter.
+// Offsets are in the folded text used by indexOf, not in the original EPUB.
+export function createBookSearch(query: string, length: number, read: (index: number) => Promise<SearchableResource | undefined>) {
+  const starts = [{ chapter: 0, from: 0 }];
+  let cached: ReturnType<typeof prepareResource> | undefined;
+  let total: number | undefined;
+  return async (page: number, signal: AbortSignal): Promise<SearchPage> => {
+    signal.throwIfAborted();
+    const start = starts[page];
+    const offset = page * SEARCH_PAGE_SIZE;
+    const results: BookSearchResult[] = [];
+    for (let index = start.chapter; index < length; index++) {
+      if (cached?.resource.spineIndex !== index) {
+        const resource = await read(index);
+        signal.throwIfAborted();
+        if (!resource) continue;
+        cached = prepareResource(resource, query, searchLocale);
+      }
+      // Even when the page is full, check for another hit before deciding
+      // whether to wrap. It may be several chapters away.
+      const from = index === start.chapter ? start.from : 0;
+      const { matches, next } = scanResource(cached, SEARCH_PAGE_SIZE - results.length, from);
+      results.push(...matches);
+      if (next !== undefined) {
+        starts[page + 1] = { chapter: index, from: next };
+        return { results, offset, count: total ?? (starts.length - 1) * SEARCH_PAGE_SIZE, complete: total !== undefined };
+      }
+    }
+    total = offset + results.length;
+    return { results, offset, count: total, complete: true };
+  };
+}
+
+export function findResourceMatches(resource: SearchableResource, query: string, limit = 100, locale = searchLocale): BookSearchResult[] {
+  if (limit <= 0) return [];
+  return scanResource(prepareResource(resource, query, locale), limit, 0).matches;
+}
+
+function prepareResource(resource: SearchableResource, query: string, locale: string) {
+  const normalizedQuery = normalizeWhitespace(query).trim();
   const searchable = normalizeWithSourceMap(resource.text);
   const haystack = searchable.text.toLocaleLowerCase(locale);
-  const needle = normalizedQuery.toLocaleLowerCase(locale);
+  const needle = normalizedQuery.length < 2 ? "" : normalizedQuery.toLocaleLowerCase(locale);
+  return { resource, searchable, haystack, needle, locale };
+}
+
+function scanResource({ resource, searchable, haystack, needle, locale }: ReturnType<typeof prepareResource>, limit: number, from: number) {
   const originalOffset = caseOffsetMapper(searchable.text, haystack, locale);
   const results: BookSearchResult[] = [];
-  let from = 0;
 
-  while (from <= haystack.length - needle.length && results.length < limit) {
+  while (needle && from <= haystack.length - needle.length) {
     const match = haystack.indexOf(needle, from);
     if (match < 0) break;
+    if (results.length >= limit) return { matches: results, next: match };
     const normalizedStart = originalOffset(match);
     const normalizedEnd = originalOffset(match + needle.length, true);
     const sourceStart = searchable.sourceIndexes[normalizedStart];
@@ -64,7 +113,7 @@ export function findResourceMatches(resource: SearchableResource, query: string,
     from = match + Math.max(needle.length, 1);
   }
 
-  return results;
+  return { matches: results, next: undefined };
 }
 
 // Lowercase the whole chapter for contextual casing (e.g. Greek final sigma).

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findResourceMatches } from "./search";
+import { createBookSearch, findResourceMatches } from "./search";
 
 describe("book search", () => {
   it("returns every occurrence with a precise text locator", () => {
@@ -63,6 +63,43 @@ describe("book search", () => {
     const [result] = findResourceMatches({ ...chapter, text }, query, 100, locale);
     expect(result.locator.text.highlight).toBe(spelling);
     expect(findResourceMatches({ ...chapter, text }, "ος", 100, locale)[0].locator.text.highlight).toBe("ΟΣ");
+  });
+
+  it("resumes at the folded match offset without skipping words or remapping highlights", async () => {
+    const text = "İ River\nbank. ".repeat(101);
+    const resource = { ...chapter, text, spineIndex: 0, spineLength: 1 };
+    const read = createBookSearch("river bank", 1, async () => resource);
+    const { signal } = new AbortController();
+    const first = await read(0, signal);
+    const second = await read(1, signal);
+    const last = await read(2, signal);
+    expect(first).toMatchObject({ offset: 0, count: 50, complete: false });
+    expect(second).toMatchObject({ offset: 50, count: 100, complete: false });
+    expect(last).toMatchObject({ offset: 100, count: 101, complete: true });
+    expect([first, second, last].map(page => page.results.length)).toEqual([50, 50, 1]);
+    expect([first, second, last].flatMap(page => page.results)).toEqual(findResourceMatches(resource, "river bank", 101));
+    expect(last.results[0].locator.text.highlight).toBe("River\nbank");
+    expect(await read(0, signal)).toEqual({ ...first, count: 101, complete: true });
+  });
+
+  it("looks past empty resources, stops after the first extra hit and retries a failed page", async () => {
+    const chapters = ["river ".repeat(50), undefined, "desert", "river", "river"];
+    const reads: number[] = [];
+    let fail = true;
+    const read = createBookSearch("river", chapters.length, async index => {
+      reads.push(index);
+      if (index === 4 && fail) throw Error("unavailable");
+      const text = chapters[index];
+      return text ? { ...chapter, text, spineIndex: index, href: String(index) } : undefined;
+    });
+    const { signal } = new AbortController();
+    expect(await read(0, signal)).toMatchObject({ count: 50, complete: false });
+    expect(reads).toEqual([0, 1, 2, 3]);
+    await expect(read(1, signal)).rejects.toThrow("unavailable");
+    fail = false;
+    const second = await read(1, signal);
+    expect(second).toMatchObject({ count: 52, complete: true });
+    expect(second.results.map(result => result.id)).toEqual(["3:0:5", "4:0:5"]);
   });
 
   it("enforces the result limit and ignores short queries", () => {
