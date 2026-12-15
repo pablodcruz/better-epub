@@ -257,6 +257,10 @@ function importBetterEpubJson(items: unknown[], bookId: string) {
   });
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
   const about = value.about && typeof value.about === "object" ? value.about as Record<string, unknown> : {};
   const identifier = about["dc:identifier"];
@@ -267,47 +271,59 @@ function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
   const author = value.generator === GENERATOR && Array.isArray(creators) && creators.length === 1
     ? creators[0] : undefined;
   checkPublication(book, about["dc:title"], author);
-  const items = Array.isArray(value.items) ? value.items : [];
-  return items.flatMap((item): AnnotationRecord[] => {
-    if (!item || typeof item !== "object") return [];
-    const record = item as Record<string, unknown>;
-    const target = record.target && typeof record.target === "object" ? record.target as Record<string, unknown> : {};
-    const source = cleanString(target.source, 2_000);
-    if (!source) return [];
+  if (!Array.isArray(value.items)) {
+    throw new Error("The annotation set must contain an items array. Nothing was imported.");
+  }
+  return value.items.map((record: unknown, index): AnnotationRecord => {
+    if (!isRecord(record)) {
+      throw new Error(`Notebook entry ${index + 1} is invalid. Nothing was imported.`);
+    }
+    const invalidLocation = () => new Error(`Notebook entry ${index + 1} has an invalid location. Nothing was imported.`);
+    const target = record.target;
+    if (!isRecord(target) || typeof target.source !== "string") throw invalidLocation();
+    const source = target.source.trim();
+    if (!source) throw invalidLocation();
     const selectors = Array.isArray(target.selector) ? target.selector : [];
     const quoteSelector = selectors.find((selector) => selector && typeof selector === "object" && (selector as Record<string, unknown>).type === "TextQuoteSelector") as Record<string, unknown> | undefined;
     const fragmentSelector = selectors.find((selector) => selector && typeof selector === "object" && (selector as Record<string, unknown>).type === "FragmentSelector") as Record<string, unknown> | undefined;
     const exact = cleanString(quoteSelector?.exact, 20_000);
     const fragment = cleanString(fragmentSelector?.value, 1_000)?.replace(/^#/, "");
     const meta = target.meta && typeof target.meta === "object" ? target.meta as Record<string, unknown> : {};
-    const locator = Locator.deserialize({
-      href: source,
-      type: book.manifest.readingOrder.find((link) => link.href.split("#", 1)[0] === source.split("#", 1)[0])?.type || "application/xhtml+xml",
-      locations: { ...meta, fragments: fragment ? [fragment] : undefined },
-      text: exact ? {
-        highlight: exact,
-        before: cleanString(quoteSelector?.prefix, 2_000),
-        after: cleanString(quoteSelector?.suffix, 2_000),
-      } : undefined,
-    });
-    if (!locator) return [];
+    const resource = source.split("#", 1)[0];
+    let locator: AnnotationRecord["locator"];
+    try {
+      locator = Locator.deserialize({
+        href: source,
+        type: book.manifest.readingOrder.find((link) => link.href.split("#", 1)[0] === resource)?.type || "application/xhtml+xml",
+        locations: { ...meta, fragments: fragment ? [fragment] : undefined },
+        text: exact ? {
+          highlight: exact,
+          before: cleanString(quoteSelector?.prefix, 2_000),
+          after: cleanString(quoteSelector?.suffix, 2_000),
+        } : undefined,
+      })?.serialize();
+    } catch {
+      throw invalidLocation();
+    }
+    // Readium moves a source's fragment into locations, which can leave an empty href.
+    if (!isReadableLocator(locator)) throw invalidLocation();
     const body = record.body && typeof record.body === "object" ? record.body as Record<string, unknown> : {};
     const motivation = record.motivation;
     const type: AnnotationRecord["type"] = motivation === "bookmarking" ? "bookmark" : motivation === "commenting" ? "note" : "highlight";
     const now = Date.now();
-    return [{
+    return {
       id: crypto.randomUUID(),
       sourceId: sourceId(record.id),
       bookId: book.id,
       type,
-      locator: locator.serialize(),
+      locator,
       quote: exact,
       note: noteBody(body.value),
       color: annotationColor(body.color),
       tags: cleanTags(body.tags),
       createdAt: parseDate(record.created, now),
       updatedAt: parseDate(record.modified, now),
-    }];
+    };
   });
 }
 

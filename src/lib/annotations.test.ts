@@ -76,6 +76,75 @@ describe("annotation exports", () => {
   });
 });
 
+describe.each(["json", "annotations"])("AnnotationSet import from .%s", format => {
+  function file(items: unknown) {
+    const json = JSON.stringify({ type: "AnnotationSet", items });
+    if (format === "json") return new File([json], "notes.json");
+    const archive = zipSync({ "annotations.json": new Uint8Array(strToU8(json)) });
+    return new File([new Uint8Array(archive)], "notes.annotations");
+  }
+
+  const first = { motivation: "commenting", target: { source: "chapter.xhtml" }, body: { value: "Private first note" } };
+
+  it("keeps local notes intact and imports both ID-less notes once after fixing the second source", async ({ onTestFinished }) => {
+    onTestFinished(() => db.delete({ disableAutoOpen: false }));
+    await db.books.put(book);
+    await db.annotations.bulkPut(annotations);
+    const load = async (input: File) => saveImportedAnnotations(book, await importAnnotations(input, book));
+    const second = { motivation: "commenting", target: {}, body: { value: "Private second note" } };
+    const result = load(file([first, second]));
+    await expect(result).rejects.toThrow(/entry 2.*location.*Nothing was imported\./i);
+    await expect(result).rejects.not.toThrow("Private");
+    expect(await db.annotations.toArray()).toEqual(annotations);
+
+    const corrected = file([first, { ...second, target: { source: "chapter.xhtml#second" } }]);
+    await expect(load(corrected)).resolves.toMatchObject({ added: 2, skipped: 0 });
+    await expect(load(corrected)).resolves.toMatchObject({ added: 0, skipped: 2 });
+    const saved = await db.annotations.toArray();
+    expect(saved).toContainEqual(annotations[0]);
+    expect(saved.map(row => row.note).sort()).toEqual([first.body.value, second.body.value, annotations[0].note].sort());
+  });
+
+  it("requires an items array but accepts an empty one", async () => {
+    for (const items of [undefined, null, {}, "Private"]) {
+      await expect(importAnnotations(file(items), book)).rejects.toThrow(/items.*Nothing was imported\./i);
+    }
+    await expect(importAnnotations(file([]), book)).resolves.toEqual([]);
+  });
+
+  it("reports the unreadable entry without disclosing its contents", async () => {
+    for (const bad of [
+      null, "Private", [], {}, { target: null }, { target: "Private" }, { target: [] },
+      { target: { source: 42 } }, { target: { source: ["Private"] } }, { target: { source: " \t" } },
+      { target: { source: "#Private" } },
+      // Readium cannot convert this progression to a number.
+      { target: { source: "Private.xhtml", meta: { progression: { toString: null } } } },
+    ]) {
+      const result = importAnnotations(file([first, first, bad]), book);
+      await expect(result).rejects.toThrow(/entry 3.*invalid.*Nothing was imported\./i);
+      await expect(result).rejects.not.toThrow("Private");
+    }
+  });
+
+  it("retains a long source, selectors and metadata from another tool", async () => {
+    const source = "part/".repeat(410) + "chapter.xhtml";
+    const target = {
+      source,
+      selector: [
+        { type: "FragmentSelector", value: "#section" },
+        { type: "TextQuoteSelector", exact: "quote", prefix: "before", suffix: "after" },
+      ],
+      meta: { progression: 0.4, position: 2 },
+    };
+    const [entry] = await importAnnotations(file([{ ...first, target }]), book);
+    expect(entry.locator).toMatchObject({
+      href: source,
+      locations: { fragments: ["section"], progression: 0.4, position: 2 },
+      text: { highlight: "quote", before: "before", after: "after" },
+    });
+  });
+});
+
 describe("annotation archive integrity", () => {
   const json = JSON.stringify({
     type: "AnnotationSet",
