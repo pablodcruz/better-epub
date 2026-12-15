@@ -262,6 +262,7 @@ export function saveReadingPosition(
   book: BookRecord, locator: Locator, progress: number, onStale?: () => void,
   source: "navigation" | "layout" = "navigation",
   checkpoint?: ReadingSessionRecord,
+  turnedAt?: number,
 ) {
   const next = locator.serialize();
   // The copy guard always locks books. Include sessions so backups can only
@@ -274,13 +275,25 @@ export function saveReadingPosition(
     // A delayed initial report may seed a new book or repair the exact page.
     // Another window can have turned the page before we acquired the lock.
     if (source === "layout" && current.lastLocator && !samePosition) return false;
+    // Even an older turn belongs in its own window's reading history.
+    if (checkpoint) await db.sessions.put(checkpoint);
+    if (turnedAt !== undefined) {
+      // A quicker exit in another window can commit a later turn first.
+      // Ignore timestamps already seen at open in case the clock went
+      // backwards between browser launches.
+      if (current.lastTurnAt !== undefined && current.lastTurnAt !== book.lastTurnAt
+        && current.lastTurnAt > turnedAt) return !!checkpoint;
+      // A deliberate return to the stored page also outranks pending turns.
+      current.lastTurnAt = turnedAt;
+    }
     const moved = !samePosition || current.progress !== progress;
     if (moved) {
       // Older backups saved the chapter start even when the locator was farther in.
-      const lastOpenedAt = samePosition ? current.lastOpenedAt : Date.now();
-      await db.books.put({ ...current, lastLocator: next, progress, lastOpenedAt });
+      if (!samePosition) current.lastOpenedAt = Date.now();
+      current.lastLocator = next;
+      current.progress = progress;
     }
-    if (checkpoint) await db.sessions.put(checkpoint);
+    if (moved || turnedAt !== undefined) await db.books.put(current);
     return moved || !!checkpoint;
   }, onStale);
 }

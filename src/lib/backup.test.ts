@@ -1132,6 +1132,15 @@ describe("library backup", () => {
     expect(exported.book).not.toHaveProperty("importRevision");
   });
 
+  it("ignores local turn ordering during review and discards foreign timestamps on restore", async () => {
+    const { archive, states } = await pair();
+    const book = { ...states[0].book, lastTurnAt: Number.MAX_SAFE_INTEGER };
+    const review = await reviewLibraryBackup(archive(false, [{ ...states[0], book }]));
+    await db.books.put({ ...(await db.books.get(book.id))!, lastTurnAt: Date.now() });
+    expect(await review.confirm()).toBe(1);
+    expect(await db.books.get(book.id)).not.toHaveProperty("lastTurnAt");
+  });
+
   it("discards queued reader writes for a replaced book", async () => {
     const { archive } = await pair();
     const oldBook = (await db.books.get("first"))!;

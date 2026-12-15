@@ -384,7 +384,7 @@ describe("reader save timing", () => {
     await db.delete();
     await db.open();
     await db.books.put(opened);
-    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "performance"] });
   });
 
   afterEach(() => { vi.useRealTimers(); });
@@ -421,7 +421,7 @@ describe("reader save timing", () => {
     const progress = (1 + 4 / 47) / 2;
     expect(writes).toHaveBeenCalledOnce();
     expect(await db.books.get(restored.id)).toEqual({
-      ...restored, lastLocator: next.serialize(), progress, lastOpenedAt: Date.now(),
+      ...restored, lastLocator: next.serialize(), progress, lastOpenedAt: Date.now(), lastTurnAt: expect.any(Number),
     });
     expect(await db.sessions.toArray()).toMatchObject([{ startProgress: restored.progress, endProgress: progress }]);
   });
@@ -463,6 +463,82 @@ describe("reader save timing", () => {
     vi.advanceTimersByTime(100);
     await first.finish();
     expect(await db.books.get(opened.id)).toEqual(saved);
+  });
+
+  it.each([
+    { earlier: 0, later: 0.14 },
+    { earlier: 0.14, later: 0 },
+  ])("keeps the later turn to $later and both histories when the earlier debounce fires last", async ({ earlier, later }) => {
+    await db.resources.put({
+      bookId: opened.id, path: "__source__.epub", mediaType: "application/epub+zip",
+      blob: new NodeBlob(["generated fixture"]) as unknown as Blob,
+    });
+    const onStale = vi.fn();
+    const first = startReadingSession(opened, onStale);
+    const second = startReadingSession(opened, onStale);
+    vi.advanceTimersByTime(6_000);
+    first.positionChanged(location(earlier));
+    vi.advanceTimersByTime(50);
+    second.positionChanged(location(later));
+    expect(await second.finish()).toBe(true);
+    const saved = await db.books.get(opened.id);
+    expect(saved).toMatchObject({ lastLocator: location(later).serialize(), progress: (1 + later) / 2 });
+    vi.advanceTimersByTime(200);
+    expect(await first.persist()).toBe(true);
+    expect(await db.books.get(opened.id)).toEqual(saved);
+    expect(onStale).not.toHaveBeenCalled();
+
+    const backup = await createLibraryBackup();
+    const [entry] = JSON.parse(strFromU8(unzipSync(new Uint8Array(backup.bytes))["backup.json"])).books;
+    expect(entry.book).toMatchObject({ lastLocator: location(later).serialize(), progress: (1 + later) / 2 });
+    expect(entry.book).not.toHaveProperty("lastTurnAt");
+    expect(entry.sessions).toHaveLength(2);
+    expect(entry.sessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ activeMs: 6_250, endProgress: (1 + earlier) / 2 }),
+      expect.objectContaining({ activeMs: 6_050, endProgress: (1 + later) / 2 }),
+    ]));
+
+    // The first window is still current and can turn again.
+    vi.advanceTimersByTime(50);
+    first.positionChanged(latest);
+    await first.finish();
+    expect(await db.books.get(opened.id)).toMatchObject({ lastLocator: latest.serialize() });
+  });
+
+  it("protects a quick turn back to the saved page even when neither reader qualifies for history", async () => {
+    const first = startReadingSession(opened);
+    const second = startReadingSession(opened);
+    second.positionChanged(location(0.1));
+    vi.advanceTimersByTime(50);
+    first.positionChanged(latest);
+    vi.advanceTimersByTime(50);
+    expect(second.positionChanged(location(0.02))).toBe(true);
+    await second.pause();
+    await first.finish();
+    expect(await db.books.get(opened.id)).toMatchObject(opened);
+    expect(await db.sessions.count()).toBe(0);
+  });
+
+  it("accepts a later backward turn when the first debounce commits while it is pending", async () => {
+    const first = startReadingSession(opened);
+    const second = startReadingSession(opened);
+    first.positionChanged(latest);
+    vi.advanceTimersByTime(50);
+    second.positionChanged(location(0));
+    vi.advanceTimersByTime(200);
+    await first.finish();
+    expect(await db.books.get(opened.id)).toMatchObject({ lastLocator: latest.serialize() });
+    await second.finish();
+    expect(await db.books.get(opened.id)).toMatchObject({ lastLocator: location(0).serialize() });
+  });
+
+  it("accepts a new turn after reopening with a clock earlier than the previous turn", async () => {
+    const reopened = { ...opened, lastTurnAt: Number.MAX_SAFE_INTEGER };
+    await db.books.put(reopened);
+    const session = startReadingSession(reopened);
+    session.positionChanged(latest);
+    await session.finish();
+    expect(await db.books.get(opened.id)).toMatchObject({ lastLocator: latest.serialize() });
   });
 
   it("keeps the other window's page on a failed turn, then saves a real chapter change on exit", async () => {

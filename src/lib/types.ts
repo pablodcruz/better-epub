@@ -36,6 +36,8 @@ export interface BookRecord {
   // marks a reviewed position, which a fresh import does not have.
   importRevision?: string;
   restoreRevision?: string;
+  // Local ordering of deliberate turns across reader windows.
+  lastTurnAt?: number;
   // Only for notebooks exported before identifier-less EPUBs used a content digest.
   legacyAnnotationIdentifier?: string;
   title: string;

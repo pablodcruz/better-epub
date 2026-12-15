@@ -72,7 +72,7 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
   let progress = startProgress;
   let savedProgress = startProgress;
   let history: Promise<boolean> | undefined;
-  let navigated = false;
+  let lastTurnAt: number | undefined;
   const saved = book.lastLocator && Locator.deserialize(book.lastLocator);
   let observed = saved;
   let pending: Locator | undefined;
@@ -93,8 +93,11 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
       && previous.locations.progression === locator.locations.progression) return false;
     // A layout report must never displace a deliberate turn, even one still
     // waiting for the debounce on a new book with no initial locator.
-    if (source === "navigation") navigated = true;
-    else if (navigated) return false;
+    if (source === "navigation") {
+      // Capture the displayed turn before the debounce. Adding each window's
+      // time origin puts its monotonic clock on the same timeline.
+      lastTurnAt = performance.timeOrigin + performance.now();
+    } else if (lastTurnAt !== undefined) return false;
     // A remount can report several new page boundaries before any input.
     // Only an exact echo can repair an older chapter-start percentage.
     if (source === "layout" && (book.lastLocator || book.restoreRevision)) {
@@ -140,11 +143,14 @@ export function startReadingSession(book: BookRecord, onStale?: () => void) {
   }
 
   function flush(reason: "debounce" | "pause" | "persist") {
+    const navigated = lastTurnAt !== undefined;
     const snapshot = reason === "debounce" && !navigated ? undefined : captureHistory(reason === "pause");
     if (pending) {
       window.clearTimeout(timer);
       const checkpoint = navigated ? snapshot : undefined;
-      saving = completed(saveReadingPosition(book, pending, progress, onStale, navigated ? "navigation" : "layout", checkpoint));
+      saving = completed(saveReadingPosition(
+        book, pending, progress, onStale, navigated ? "navigation" : "layout", checkpoint, lastTurnAt,
+      ));
       pending = undefined;
       if (checkpoint) {
         history = saving;

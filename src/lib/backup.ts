@@ -78,7 +78,7 @@ export async function createLibraryBackup(selected?: BookRecord) {
     }
     const entries: { state: BackupBookState; blob: Blob }[] = [];
 
-    for (const { importRevision: _import, restoreRevision, ...book } of books) {
+    for (const { importRevision: _import, restoreRevision, lastTurnAt: _turn, ...book } of books) {
       const [source, annotations, storedPreferences, sessions] = await Promise.all([
         db.resources.get([book.id, "__source__.epub"]),
         db.annotations.where("bookId").equals(book.id).toArray(),
@@ -324,7 +324,9 @@ async function inspectBook(state: BackupBookState, phase: "review" | "confirm") 
   }
   // A same-count note edit is still a conflict. Keep only a digest of each
   // local copy, not an extra library of note bodies and reading history.
-  const bytes = new TextEncoder().encode(JSON.stringify([book, annotations, sessions, preferences]));
+  // A deliberate return to the same page only changes local turn ordering.
+  const local = book && { ...book, lastTurnAt: undefined };
+  const bytes = new TextEncoder().encode(JSON.stringify([local, annotations, sessions, preferences]));
   const digest = await Dexie.waitFor(crypto.subtle.digest("SHA-256", bytes));
   const changes = phase === "review" && annotations.length > 0 && notebookChanges(annotations, state.annotations);
   const position = phase === "review" && book && positionWarning(book, state.book);
@@ -577,6 +579,7 @@ function parseManifest(source: string): BackupManifest {
     // Only the local database can identify an imported or restored copy.
     delete state.book.importRevision;
     delete state.book.restoreRevision;
+    delete state.book.lastTurnAt;
     // Early backups always included annotations but predate reading history.
     // Reject unreadable entries here so neither review nor restore can silently drop them.
     const { book, annotations, sessions = [] } = state;
