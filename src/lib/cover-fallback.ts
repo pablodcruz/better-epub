@@ -12,6 +12,13 @@ function markedAsCover(element: Element) {
   return false;
 }
 
+export function isCoverImage(image: Element, imageUrl: string | null) {
+  return markedAsCover(image)
+    || /\bcover\b/i.test(image.getAttribute("alt") || "")
+    || /(?:^|[/_.-])cover(?:[_.-]|$)/i.test(image.ownerDocument.baseURI)
+    || /(?:^|[/_.-])cover(?:[_.-]|$)/i.test(imageUrl || "");
+}
+
 // Only called for the first spine item. Keep changes in the rendered frame,
 // never in the publication or the copy used by backup, search and export.
 export function repairMissingCover(page: Document, book: CoverBook) {
@@ -32,11 +39,7 @@ export function repairMissingCover(page: Document, book: CoverBook) {
   const imageUrl = svg
     ? image.getAttribute("href") ?? image.getAttributeNS("http://www.w3.org/1999/xlink", "href")
     : image.getAttribute("src");
-  const isCover = markedAsCover(image)
-    || /\bcover\b/i.test(image.getAttribute("alt") || "")
-    || /(?:^|[/_.-])cover(?:[_.-]|$)/i.test(page.baseURI)
-    || /(?:^|[/_.-])cover(?:[_.-]|$)/i.test(imageUrl || "");
-  if (!isCover) return;
+  if (!isCoverImage(image, imageUrl)) return;
 
   const showTitle = () => {
     if (!target.isConnected) return;
