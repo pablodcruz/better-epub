@@ -247,8 +247,8 @@ function importBetterEpubJson(items: unknown[], bookId: string) {
       bookId,
       type: annotation.type,
       locator: annotation.locator,
-      quote: cleanString(annotation.quote, 20_000),
-      note: noteBody(annotation.note),
+      quote: nonBlankText(annotation.quote),
+      note: nonBlankText(annotation.note),
       color: annotationColor(annotation.color),
       tags: cleanTags(annotation.tags),
       createdAt: finiteTimestamp(annotation.createdAt, now),
@@ -286,7 +286,7 @@ function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
     const selectors = Array.isArray(target.selector) ? target.selector : [];
     const quoteSelector = selectors.find((selector) => selector && typeof selector === "object" && (selector as Record<string, unknown>).type === "TextQuoteSelector") as Record<string, unknown> | undefined;
     const fragmentSelector = selectors.find((selector) => selector && typeof selector === "object" && (selector as Record<string, unknown>).type === "FragmentSelector") as Record<string, unknown> | undefined;
-    const exact = cleanString(quoteSelector?.exact, 20_000);
+    const exact = nonBlankText(quoteSelector?.exact);
     const fragment = cleanString(fragmentSelector?.value, 1_000)?.replace(/^#/, "");
     const meta = target.meta && typeof target.meta === "object" ? target.meta as Record<string, unknown> : {};
     const resource = source.split("#", 1)[0];
@@ -298,8 +298,8 @@ function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
         locations: { ...meta, fragments: fragment ? [fragment] : undefined },
         text: exact ? {
           highlight: exact,
-          before: cleanString(quoteSelector?.prefix, 2_000),
-          after: cleanString(quoteSelector?.suffix, 2_000),
+          before: nonBlankText(quoteSelector?.prefix),
+          after: nonBlankText(quoteSelector?.suffix),
         } : undefined,
       })?.serialize();
     } catch {
@@ -318,7 +318,7 @@ function importW3cSet(value: Record<string, unknown>, book: BookRecord) {
       type,
       locator,
       quote: exact,
-      note: noteBody(body.value),
+      note: nonBlankText(body.value),
       color: annotationColor(body.color),
       tags: cleanTags(body.tags),
       createdAt: parseDate(record.created, now),
@@ -335,8 +335,8 @@ function parseJson(source: string) {
   }
 }
 
-function noteBody(value: unknown) {
-  // File and expanded archive limits already bound the text. Preserve the reader's formatting.
+function nonBlankText(value: unknown) {
+  // File and expanded archive limits already bound the text. Spaces matter in quote selectors.
   return typeof value === "string" && value.trim() ? value : undefined;
 }
 
@@ -346,8 +346,14 @@ function cleanString(value: unknown, maxLength: number) {
 
 function cleanTags(value: unknown) {
   if (!Array.isArray(value)) return undefined;
-  const tags = [...new Set(value.flatMap((tag) => typeof tag === "string" && tag.trim() ? [tag.trim().slice(0, 80)] : []))].slice(0, 50);
-  return tags.length ? tags : undefined;
+  const tags = new Set<string>();
+  for (const tag of value) {
+    if (typeof tag !== "string") continue;
+    const trimmed = tag.trim();
+    if (trimmed) tags.add(trimmed);
+    if (tags.size === 50) break;
+  }
+  return tags.size ? [...tags] : undefined;
 }
 
 function annotationColor(value: unknown): AnnotationRecord["color"] {

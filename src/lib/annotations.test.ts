@@ -287,6 +287,28 @@ describe("notebook import fidelity and size limits", () => {
     expect(restored.note).toBe(note);
   });
 
+  it.each(["json", "archive"] as const)("keeps the complete quotation and its text anchor through %s", async format => {
+    const quote = "x".repeat(19_999) + "📚 last phrase.";
+    const text = { before: "a".repeat(1_999) + "📖 ", highlight: quote, after: " next paragraph." };
+    const entry = { ...annotations[0], quote, locator: { ...annotations[0].locator, text } };
+    const [file] = createAnnotationDownloads(book, [entry], format);
+    const [restored] = await importAnnotations(file, book);
+    expect(restored.quote).toHaveLength(quote.length);
+    expect(restored.quote).toBe(quote);
+    expect(restored.locator.text).toEqual(text);
+  });
+
+  it.each(["json", "archive"] as const)("keeps the first 50 distinct trimmed tags through %s without shortening them", async format => {
+    const prefix = "x".repeat(79) + "📚";
+    const first = prefix + "-one";
+    const second = prefix + "-two";
+    const others = Array.from({ length: 49 }, (_, i) => `tag-${i}`);
+    const tags = [`  ${first}  `, "", first, second, ...others];
+    const [file] = createAnnotationDownloads(book, [{ ...annotations[0], tags }], format);
+    const [restored] = await importAnnotations(file, book);
+    expect(restored.tags).toEqual([first, second, ...others.slice(0, 48)]);
+  });
+
   it("rejects files larger than 10 MiB", async () => {
     const file = new File([new Uint8Array(limit + 1)], "oversized.json");
     await expect(importAnnotations(file, book)).rejects.toThrow("limited to 10 MB");
