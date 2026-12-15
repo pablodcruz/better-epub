@@ -529,6 +529,84 @@ describe("library backup", () => {
     expect(changed).toHaveBeenCalledOnce();
   });
 
+  it("adds the missing book and its reading data without changing a matching copy edited after review", async () => {
+    const { archive, states, note } = await pair();
+    const incoming = { ...note, id: "saved-note", bookId: "second", note: "Recover this note" };
+    const session = { id: "saved-session", bookId: "second", startedAt: 1, endedAt: 2, startProgress: 0, endProgress: 0.11 };
+    const review = await reviewLibraryBackup(archive(false, [
+      states[0], { ...states[1], book: { ...states[1].book, manuallyFinished: true }, annotations: [incoming], sessions: [session] },
+    ]));
+    await db.books.put({ ...(await db.books.get("first"))!, progress: 0.81, manuallyFinished: true });
+    await db.annotations.update(note.id, { note: "Still editing" });
+    const localCopy = () => Promise.all([
+      db.books.get("first"), db.preferences.get("first"),
+      db.annotations.where("bookId").equals("first").toArray(),
+      db.sessions.where("bookId").equals("first").toArray(),
+      db.resources.where("bookId").equals("first").toArray(),
+    ]);
+    const before = await localCopy();
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    expect(await review.confirm("missing")).toBe(1);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(await localCopy()).toEqual(before);
+    expect(await db.books.get("second")).toMatchObject({
+      title: "Second Book", progress: 0.11, manuallyFinished: true, restoreRevision: expect.any(String),
+    });
+    expect(await db.annotations.get(incoming.id)).toMatchObject(incoming);
+    expect(await db.sessions.get(session.id)).toEqual(session);
+    expect(await db.preferences.get("second")).toMatchObject({ theme: "paper" });
+    expect(await db.resources.get(["second", "__source__.epub"])).toBeDefined();
+  });
+
+  it("never adds a book that was present during review, even if removed before confirming", async () => {
+    const { archive } = await pair();
+    const review = await reviewLibraryBackup(archive());
+    await storage.removeBook((await db.books.get("first"))!);
+    expect(await review.confirm("missing")).toBe(1);
+    expect(await db.books.toCollection().primaryKeys()).toEqual(["second"]);
+    expect(await db.resources.where("bookId").equals("first").count()).toBe(0);
+    expect(await db.preferences.get("first")).toBeUndefined();
+  });
+
+  it("aborts if a missing book was added by another tab", async () => {
+    const { archive, states } = await pair();
+    const review = await reviewLibraryBackup(archive());
+    const concurrent = { ...states[1].book, progress: 0.95 };
+    await db.books.add(concurrent);
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    await expect(review.confirm("missing")).rejects.toThrow(/library changed/i);
+    expect(changed).not.toHaveBeenCalled();
+    expect(await db.books.get("second")).toEqual(concurrent);
+    expect(await db.preferences.get("second")).toBeUndefined();
+  });
+
+  it("rechecks global note ownership and protects orphaned resources before adding books", async () => {
+    const { archive, states, note, expectLocalIntact } = await pair();
+    const incoming = { ...note, id: "taken", bookId: "second" };
+    const review = await reviewLibraryBackup(archive(false, [states[0], { ...states[1], annotations: [incoming] }]));
+    await db.annotations.put({ ...note, id: incoming.id });
+    await expect(review.confirm("missing")).rejects.toThrow(/another local book/);
+    expect(await db.annotations.get(incoming.id)).toMatchObject({ bookId: "first" });
+    await db.annotations.delete(incoming.id);
+    const orphan = { ...(await db.resources.get(["first", "local-only"]))!, bookId: "second" };
+    await db.resources.add(orphan);
+    await expect(review.confirm("missing")).rejects.toThrow(/resources have no matching book/);
+    expect(await db.resources.get(["second", orphan.path])).toEqual(orphan);
+    await expectLocalIntact();
+  });
+
+  it("validates the whole backup and rolls back an addition if a later, kept EPUB is invalid", async () => {
+    const { archive, states, expectLocalIntact } = await pair();
+    states[0].book.title = "Wrong title";
+    const review = await reviewLibraryBackup(archive(false, [states[1], states[0]]));
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    await expect(review.confirm("missing")).rejects.toThrow(/title does not match/);
+    expect(changed).not.toHaveBeenCalled();
+    await expectLocalIntact();
+    expect(await db.resources.where("bookId").equals("second").count()).toBe(0);
+    expect(await db.preferences.get("second")).toBeUndefined();
+  });
+
   it("rejects ambiguous book, ZIP, annotation and session identities", async () => {
     const { archive, states, note, expectLocalIntact } = await pair();
     await expect(reviewLibraryBackup(archive(false, [states[0], states[0]]))).rejects.toThrow(/duplicate book/);

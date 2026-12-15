@@ -375,6 +375,7 @@ button.storage-badge { cursor: pointer; }
 .restore-details { line-height: 1.5; overflow: auto; overflow-wrap: anywhere; overscroll-behavior: contain; padding: clamp(16px, 4vw, 26px); }
 .restore-details:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; }
 .restore-details h2 { font: bold 1.8rem/1.15 Charter, Georgia, serif; margin-bottom: 12px; }
+.restore-details .toggle-control { cursor: pointer; margin-top: 10px; }
 .restore-details p:not(.eyebrow) { margin: 6px 0 16px; }
 .restore-details ul { list-style: none; margin: 0; padding: 0; }
 .restore-details li { border-top: 1px solid var(--border); padding: 12px 0; }
@@ -430,6 +431,7 @@ button.storage-badge { cursor: pointer; }
 }
 
 @media (max-width: 480px) {
+  .restore-dialog footer button { padding-inline: 8px; }
   .library-header { padding: 16px; }
   .library-header .primary-button { padding: 8px; }
   .library-header .primary-button svg { display: none; }

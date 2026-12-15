@@ -32,7 +32,7 @@ import {
   importAnnotations,
   type AnnotationExportFormat,
 } from "./lib/annotations";
-import { createLibraryBackup, reviewLibraryBackup, type RestoreReview } from "./lib/backup";
+import { createLibraryBackup, reviewLibraryBackup, type RestoreMode, type RestoreReview } from "./lib/backup";
 import { extractFootnote, footnoteTarget, type FootnoteTarget } from "./lib/footnotes";
 import { legacyPageProgress, pageTurnForKey, pageTurnForSwipe, readingProgress, readingStatus, type PageTurn } from "./lib/navigation";
 import { adjacentResourceLocator, loadSpeechSegments, type SpeechSegment } from "./lib/read-aloud";
@@ -249,15 +249,17 @@ export default function App() {
     }
   }, []);
 
-  const confirmRestore = async () => {
+  const confirmRestore = async (mode: RestoreMode) => {
     if (!restoreReview || managingLibrary) return;
     setManagingLibrary(true);
     try {
-      const count = await restoreReview.confirm();
+      const count = await restoreReview.confirm(mode);
       // The restore has committed. Report later display problems separately.
       void protectLibrary();
       const warning = await refresh().then(() => "", () => " Reload to see the latest library.");
-      setMessage(`${count} ${count === 1 ? "book" : "books"} restored with reading progress, history, preferences, and notes.${warning}`);
+      const action = mode === "missing" ? "added" : "restored";
+      const kept = mode === "missing" ? " Existing books were left unchanged." : "";
+      setMessage(`${count} ${count === 1 ? "book" : "books"} ${action} with reading progress, history, preferences, and notes.${kept}${warning}`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "The library backup could not be restored.");
     } finally {
@@ -369,12 +371,14 @@ function CopyDetails({ copy }: { copy: RestoreReview["books"][number]["incoming"
 function RestoreDialog({ review, busy, onConfirm, onCancel }: {
   review: RestoreReview;
   busy: boolean;
-  onConfirm: () => void;
+  onConfirm: (mode: RestoreMode) => void;
   onCancel: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  const replacements = review.books.filter(book => book.local).length;
+  const [keepExisting, setKeepExisting] = useState(false);
+  const matches = review.books.filter(book => book.local).length;
+  const additions = review.books.length - matches;
   useLayoutEffect(() => {
     const node = dialog.current!;
     node.showModal();
@@ -391,17 +395,28 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
       <div className="restore-details" tabIndex={0} role="region" aria-label="Books in this backup">
         <p className="eyebrow">LIBRARY BACKUP</p>
         <h2 id="restore-title">Review restore</h2>
-        <strong>{review.books.length - replacements} to add · {replacements} to replace</strong>
+        <strong aria-live="polite" aria-atomic="true">
+          {additions} to add · {matches} to {keepExisting ? "keep" : "replace"}
+        </strong>
+        {additions > 0 && matches > 0 && (
+          <label className="toggle-control">
+            <strong>Keep existing books</strong>
+            <input type="checkbox" checked={keepExisting} disabled={busy} aria-describedby="restore-effects"
+              onChange={event => setKeepExisting(event.target.checked)} />
+          </label>
+        )}
         <p id="restore-effects">
-          {replacements
+          {keepExisting
+            ? "Only missing books will be added with their saved reading data. Existing books and their notes, progress and finish status stay unchanged."
+            : matches
             ? "For matching books, the backup will replace your local progress, finish status, reading history, preferences, notes, highlights and bookmarks."
             : "New books will include their saved progress, reading history, preferences and annotations."}
-          {" "}Other books stay unchanged.
+          {!keepExisting && " Other books stay unchanged."}
         </p>
         <ul>
           {review.books.map(({ id, local, incoming }) => (
             <li key={id}>
-              <strong>{local ? "Replace" : "Add"} “<bdi>{local?.title ?? incoming.title}</bdi>”</strong>
+              <strong>{local ? keepExisting ? "Keep" : "Replace" : "Add"} “<bdi>{local?.title ?? incoming.title}</bdi>”</strong>
               {local && <div>On this device · <CopyDetails copy={local} /></div>}
               <div>Backup{local && local.title !== incoming.title && <> “<bdi>{incoming.title}</bdi>”</>} · <CopyDetails copy={incoming} /></div>
             </li>
@@ -410,8 +425,8 @@ function RestoreDialog({ review, busy, onConfirm, onCancel }: {
       </div>
       <footer>
         <button ref={cancel} type="button" className="secondary-button" disabled={busy} onClick={onCancel}>Cancel</button>
-        <button type="button" className="primary-button" disabled={busy} onClick={onConfirm}>
-          {busy ? "Restoring…" : "Restore library"}
+        <button type="button" className="primary-button" disabled={busy} onClick={() => onConfirm(keepExisting ? "missing" : "all")}>
+          {busy ? "Restoring…" : keepExisting ? "Add missing books" : "Restore library"}
         </button>
       </footer>
     </dialog>
@@ -455,7 +470,7 @@ function LibraryView({
   onRestore: (file: File) => void;
   restoreReview: RestoreReview | null;
   onCancelRestore: () => void;
-  onConfirmRestore: () => void;
+  onConfirmRestore: (mode: RestoreMode) => void;
 }) {
   const restoreButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {

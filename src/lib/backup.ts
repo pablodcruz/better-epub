@@ -204,6 +204,13 @@ async function inspectBook(state: BackupBookState) {
 }
 
 export type RestoreReview = Awaited<ReturnType<typeof reviewLibraryBackup>>;
+export type RestoreMode = "all" | "missing";
+
+interface ReviewedBackup {
+  text: string;
+  fingerprints: string[];
+  missingIds?: ReadonlySet<string>;
+}
 
 export async function reviewLibraryBackup(file: File) {
   // Only inflate the bounded manifest while waiting for a decision. The File
@@ -215,37 +222,56 @@ export async function reviewLibraryBackup(file: File) {
     return result;
   });
   const fingerprints = copies.map(copy => copy.fingerprint);
+  // Freeze the selection at review. Removing a local book while the dialog
+  // is open must never turn a Keep into an Add.
+  const missingIds = new Set(copies.filter(copy => !copy.summary.local).map(copy => copy.summary.id));
   return {
     books: copies.map(copy => copy.summary),
-    confirm: () => restoreLibraryBackup(file, { text, fingerprints }),
+    confirm: (mode: RestoreMode = "all") => restoreLibraryBackup(file, {
+      text, fingerprints, missingIds: mode === "missing" ? missingIds : undefined,
+    }),
   };
 }
 
-export async function restoreLibraryBackup(file: File, review?: { text: string; fingerprints: string[] }) {
+export async function restoreLibraryBackup(file: File, review?: ReviewedBackup) {
   const { manifest, archive, text } = await readBackup(file, false);
   if (review && review.text !== text) throw new Error("The backup changed. Select it again to review.");
-  if (!manifest.books.length) return 0;
+  const missingIds = review?.missingIds;
+  const count = missingIds?.size ?? manifest.books.length;
+  if (!count) return 0;
+  const plan = manifest.books.map(state => ({
+    state,
+    action: !missingIds ? "restore" : missingIds.has(state.book.id) ? "add" : "keep",
+  } as const));
 
   // One transaction across all books and stores. Prepare each book in turn
   // rather than keeping an entire library of expanded EPUBs in memory.
   const restoreRevision = crypto.randomUUID();
   await db.transaction("rw", [db.books, db.resources, db.annotations, db.preferences, db.sessions], async (tx) => {
-    // Check *all* ownership and freshness under the write lock, before
-    // deleting any rows. Other tabs cannot slip edits between check and write.
-    for (const [index, state] of manifest.books.entries()) {
+    // Recheck every target under the write lock before writing any rows.
+    // Edits to books we are keeping do not invalidate the selection.
+    for (const [index, { state, action }] of plan.entries()) {
+      if (action === "keep") continue;
       const { fingerprint } = await inspectBook(state);
       if (review && fingerprint !== review.fingerprints[index]) {
         throw new Error("Your library changed during review. Nothing was restored. Select the backup again to review.");
       }
+      if (action === "add" && await db.resources.where("bookId").equals(state.book.id).count()) {
+        throw new Error("Local resources have no matching book. Restore stopped to protect them.");
+      }
     }
-    for (const state of manifest.books) await restoreBook(state, archive[state.source], restoreRevision);
+    for (const { state, action } of plan) {
+      await restoreBook(state, archive[state.source], restoreRevision, action);
+    }
     // The native transaction also covers an enclosing Dexie transaction, if any.
     tx.idbtrans.addEventListener("complete", () => notifyLibraryChange(), { once: true });
   });
-  return manifest.books.length;
+  return count;
 }
 
-async function restoreBook(state: BackupBookState, source: Uint8Array | undefined, restoreRevision: string) {
+async function restoreBook(
+  state: BackupBookState, source: Uint8Array | undefined, restoreRevision: string, action: "restore" | "add" | "keep",
+) {
   if (!source) throw new Error(`The EPUB for “${state.book.title}” is missing from the backup.`);
   // EPUB import reads a File and uses Web Crypto. Both await non-IDB work;
   // keep this transaction active so a later parse or write failure aborts it.
@@ -275,6 +301,8 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
     ...(state.book.manuallyFinished && { manuallyFinished: true }),
     lastLocator,
   };
+  // Validate even the EPUBs we are skipping, without touching their local copies.
+  if (action === "keep") return;
   if (imported.generatedIdentifier) {
     // Old exports used randomUUID() when the EPUB lacked an identifier.
     // Preserve only that notebook alias. Later backups carry it alongside
@@ -289,15 +317,21 @@ async function restoreBook(state: BackupBookState, source: Uint8Array | undefine
   const preferences = normalizePreferences(state.preferences, bookId);
   const sessions = state.sessions ?? [];
 
-  await Promise.all([
-    db.resources.where("bookId").equals(bookId).delete(),
-    db.annotations.where("bookId").equals(bookId).delete(),
-    db.sessions.where("bookId").equals(bookId).delete(),
-  ]);
-  await db.books.put(restoredBook);
-  await db.resources.bulkPut(resources);
+  if (action === "add") {
+    await db.books.add(restoredBook);
+    await db.resources.bulkAdd(resources);
+    await db.preferences.add(preferences);
+  } else {
+    await Promise.all([
+      db.resources.where("bookId").equals(bookId).delete(),
+      db.annotations.where("bookId").equals(bookId).delete(),
+      db.sessions.where("bookId").equals(bookId).delete(),
+    ]);
+    await db.books.put(restoredBook);
+    await db.resources.bulkPut(resources);
+    await db.preferences.put(preferences);
+  }
   if (annotations.length) await db.annotations.bulkAdd(annotations);
-  await db.preferences.put(preferences);
   if (sessions.length) await db.sessions.bulkAdd(sessions);
 }
 

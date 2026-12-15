@@ -134,28 +134,86 @@ it("reports a declined or unavailable manual request and ignores late status aft
   expect(storageBadge()).toHaveClass("is-safe");
 });
 
-async function confirmBackup(confirm: () => Promise<number>) {
-  const incoming = { title: replacement.title, progress: 0.75, annotations: 1, notes: 1, sessions: 0 };
-  vi.spyOn(backup, "reviewLibraryBackup").mockResolvedValue({
-    books: [{ id: book.id, incoming, local: undefined }], confirm,
-  });
+const incoming = { title: replacement.title, progress: 0.75, annotations: 1, notes: 1, sessions: 0 };
+const missingBook = { id: "missing", incoming, local: undefined };
+const matchingBook = { id: book.id, incoming, local: { ...incoming, title: book.title, progress: book.progress } };
+
+async function withBackup(review: backup.RestoreReview, decide: (dialog: HTMLDialogElement) => Promise<void>) {
+  vi.spyOn(backup, "reviewLibraryBackup").mockResolvedValue(review);
   // jsdom does not provide native modal behavior.
   const prototype = HTMLDialogElement.prototype;
   const missing = (["showModal", "close"] as const).filter(method => !(method in prototype));
-  for (const method of missing) prototype[method] = () => {};
+  for (const method of missing) prototype[method] = function () { this.open = method === "showModal"; };
   try {
     const file = document.querySelector<HTMLInputElement>('input[accept^=".betterepub-backup"]')!;
     Object.defineProperty(file, "files", { value: [new File([], "copy.betterepub-backup")] });
     await act(async () => { file.dispatchEvent(new Event("change", { bubbles: true })); });
-    await act(async () => {
-      document.querySelector<HTMLButtonElement>(".restore-dialog .primary-button")!.click();
-      await storage.db.books.count();
-    });
+    const dialog = document.querySelector<HTMLDialogElement>(".restore-dialog")!;
+    expect(dialog.querySelector(".secondary-button")).toHaveFocus();
+    await decide(dialog);
     await vi.waitFor(() => expect(document.querySelector(".restore-dialog")).toBeNull());
   } finally {
     for (const method of missing) Reflect.deleteProperty(prototype, method);
   }
 }
+
+async function clickConfirm(dialog: HTMLDialogElement) {
+  await act(async () => {
+    dialog.querySelector<HTMLButtonElement>(".primary-button")!.click();
+    await storage.db.books.count();
+  });
+}
+
+async function confirmBackup(confirm: () => Promise<number>) {
+  await withBackup({ books: [missingBook], confirm }, clickConfirm);
+}
+
+it("offers a reversible keep choice on mixed backups and reports only the books added", async () => {
+  const confirm = vi.fn(async () => 1);
+  await withBackup({ books: [matchingBook, missingBook], confirm }, async dialog => {
+    const keep = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const action = dialog.querySelector(".primary-button");
+    expect(keep).toHaveAccessibleName("Keep existing books");
+    expect(keep).not.toBeChecked();
+    expect(dialog).toHaveTextContent("1 to add · 1 to replace");
+    expect(dialog).toHaveTextContent("Replace “First”");
+    expect(action).toHaveAccessibleName("Restore library");
+    await act(async () => keep.click());
+    expect(dialog).toHaveTextContent("1 to add · 1 to keep");
+    expect(dialog).toHaveTextContent("Keep “First”");
+    expect(dialog).toHaveTextContent("Add “Replacement”");
+    expect(dialog).not.toHaveTextContent("will replace");
+    expect(action).toHaveAccessibleName("Add missing books");
+    await act(async () => keep.click());
+    expect(dialog).toHaveTextContent("will replace");
+    expect(action).toHaveAccessibleName("Restore library");
+    await act(async () => keep.click());
+    expect(confirm).not.toHaveBeenCalled();
+    await clickConfirm(dialog);
+  });
+  expect(confirm).toHaveBeenCalledExactlyOnceWith("missing");
+  expect(shelf()).toHaveTextContent(/1 book added.*Existing books were left unchanged/);
+});
+
+it.each([missingBook, matchingBook])("keeps the single restore action for an unmixed backup ($id)", async copy => {
+  const confirm = vi.fn(async () => 1);
+  await withBackup({ books: [copy], confirm }, async dialog => {
+    expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(dialog.querySelector(".primary-button")).toHaveAccessibleName("Restore library");
+    await clickConfirm(dialog);
+  });
+  expect(confirm).toHaveBeenCalledExactlyOnceWith("all");
+});
+
+it("cancels a mixed review without adding any books and returns focus to Restore", async () => {
+  const confirm = vi.fn(async () => 1);
+  await withBackup({ books: [matchingBook, missingBook], confirm }, async dialog => {
+    await act(async () => dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await act(async () => { dialog.dispatchEvent(new Event("cancel", { cancelable: true })); });
+  });
+  expect(confirm).not.toHaveBeenCalled();
+  expect(document.querySelector('button[aria-haspopup="dialog"]')).toHaveFocus();
+});
 
 it("reports the committed restore without waiting for browser protection", async () => {
   let reject!: (error: Error) => void;
