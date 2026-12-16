@@ -119,6 +119,23 @@ def check_passive_resize(ctx, base, shelf, reader, previous):
     assert shelf.evaluate(READ_JS)['progress'] < first['progress']
     print('PASS older window resize preserved the newer page and backup, deliberate backward turn saved')
 
+def check_unnumbered_page(shelf, reader):
+    # The chapter and precise page are present, but Readium needs a chapter number too.
+    locator = dict(href='OPS/two.xhtml', type='application/xhtml+xml', locations=dict(progression=0.5))
+    restore(shelf, 'Unnumbered Copy', 0.75, locator)
+    reader.get_by_role('button', name='Open Unnumbered Copy').click()
+    nxt = reader.get_by_role('button', name='Next page')
+    expect(nxt).to_be_visible(timeout=15000)
+    expect(reader.locator('.footer-progress output')).to_have_text('75%')
+    saved = shelf.evaluate(READ_JS)
+    assert saved['lastLocator'] == locator and saved['progress'] == 0.75
+    check_saved_position(shelf, saved)
+    nxt.click()
+    moved = wait_move(reader, 0.5)
+    assert moved['lastLocator']['locations']['position'] == 2 and moved['progress'] > 0.75
+    check_saved_position(shelf, moved)
+    print('PASS unnumbered restored page opened at 75%, original backup preserved until the first turn')
+
 def locator_flow(browser, base):
     ctx=browser.new_context(viewport={'width':1040,'height':760})
     ctx.route('**/*', lambda r:r.continue_() if urlsplit(r.request.url).hostname=='127.0.0.1' else r.abort())
@@ -188,6 +205,7 @@ def locator_flow(browser, base):
     print('AFTER NEXT + REOPEN', json.dumps({k:final[k] for k in ('lastLocator','progress','lastOpenedAt')},sort_keys=True))
     assert_progress(final)
     check_passive_resize(ctx, base, sender, reader, final)
+    check_unnumbered_page(sender, reader)
     ctx.close()
     assert passive['lastLocator']==reopened['lastLocator']==exact, 'Exact in-chapter locator changed on remount/reopen'
     assert passive['progress'] == reopened['progress'] == moved['progress']
