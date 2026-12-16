@@ -327,6 +327,16 @@ export default function App() {
     try {
       const backup = await createLibraryBackup(book);
       downloadBlob(backup.blob, backup.name);
+      const affected = backup.missingChapterTitles;
+      if (affected.length) {
+        const titles = affected.slice(0, 3).map(name => `“${name.length > 100 ? name.slice(0, 100) + "…" : name}”`);
+        const more = affected.length > titles.length ? ` and ${affected.length - titles.length} more` : "";
+        const separate = affected.length < backup.bookCount
+          ? " Choose “Back up book” on each unaffected title to save it separately."
+          : "";
+        report(`Backup download requested. Better ePub cannot restore this backup because ${titles.join(", ")}${more} ${affected.length === 1 ? "is" : "are"} missing a required chapter. Keep your originals and the reading data on this device.${separate}`);
+        return;
+      }
       const subject = book ? `“${title}”` : `${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"}`;
       report(`Backup download requested for ${subject} with reading progress, history, preferences, and notes. Check that the file was saved before removing any original copies.`);
     } catch (error) {

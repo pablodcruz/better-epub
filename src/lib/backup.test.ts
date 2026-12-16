@@ -81,6 +81,35 @@ describe("library backup", () => {
     expect(await db.books.get(healthy.book.id)).toMatchObject({ title: "Backup Book" });
   });
 
+  it.each(["file", "idref"])("keeps all data when warning about a missing chapter %s in an older import", async missing => {
+    const { states, archive, expectLocalIntact, note } = await pair();
+    const files = unzipSync(new Uint8Array(await archive().arrayBuffer()));
+    const chapters = unzipSync(files[states[0].source]);
+    // Legacy readers only recorded the opening chapter in the saved reading order.
+    const packagePath = "OPS/package.opf";
+    const manifest = missing === "file" ? '<item id="last" href="absent.xhtml"/>' : "";
+    const xml = strFromU8(chapters[packagePath])
+      .replace("</manifest>", manifest + "</manifest>")
+      .replace("</spine>", '<itemref idref="last"/></spine>');
+    chapters[packagePath] = new Uint8Array(strToU8(xml));
+    const original = zipSync(chapters);
+    await db.resources.update(["first", "__source__.epub"], {
+      blob: new NodeBlob([original]) as unknown as Blob,
+    });
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    const backup = await createLibraryBackup();
+    expect(backup.missingChapterTitles).toEqual(["Backup Book"]);
+    const exported = unzipSync(new Uint8Array(backup.bytes));
+    expect(exported[states[0].source]).toEqual(original);
+    expect(JSON.parse(strFromU8(exported["backup.json"])).books).toMatchObject([{
+      book: { id: "first", progress: 0.73 }, annotations: [note], preferences: { theme: "night" },
+      sessions: [{ id: "local-session", endProgress: 0.73 }],
+    }]);
+    await expect(restoreLibraryBackup(new File([backup.bytes], backup.name))).rejects.toThrow(/missing required chapter 2/);
+    await expectLocalIntact();
+    expect(changed).not.toHaveBeenCalled();
+  });
+
   it("round-trips source books, reading state, notes, and preferences", async () => {
     const sourceFile = makeEpub();
     const sourceBytes = await sourceFile.arrayBuffer();

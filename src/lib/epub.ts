@@ -13,6 +13,8 @@ const MAX_ARCHIVE_BYTES = 250 * 1024 * 1024;
 const MAX_EXPANDED_BYTES = 500 * 1024 * 1024;
 const MAX_RESOURCE_BYTES = 100 * 1024 * 1024;
 const MAX_RESOURCE_COUNT = 10_000;
+const CONTAINER_PATH = "META-INF/container.xml";
+const MAX_BACKUP_XML_BYTES = 4 * 1024 * 1024;
 
 interface PackageItem {
   href: string;
@@ -26,20 +28,11 @@ export function bookTitleOrFallback(title: string) {
   return title.trim() ? title : "Untitled book";
 }
 
-export async function importEpub(file: File): Promise<ImportedBook> {
-  if (!isEpubCandidate(file)) {
-    throw new Error("Choose a DRM-free EPUB file.");
-  }
-  assertSecureImportSupport(globalThis.crypto);
-  if (file.size > MAX_ARCHIVE_BYTES) {
-    throw new Error("This EPUB is larger than the 250 MB import limit.");
-  }
-
+function unzipEpub(source: Uint8Array, onlyPath?: string) {
   let preflightCount = 0;
   let preflightExpandedBytes = 0;
   const preflightPaths = new Set<string>();
-  const source = await file.arrayBuffer();
-  const archive = unzipSync(new Uint8Array(source), {
+  const archive = unzipSync(source, {
     filter: (entry) => {
       preflightCount += 1;
       if (preflightCount > MAX_RESOURCE_COUNT) {
@@ -58,6 +51,11 @@ export async function importEpub(file: File): Promise<ImportedBook> {
         throw new Error(`The EPUB contains duplicate resource path “${path}”.`);
       }
       preflightPaths.add(path);
+      if (onlyPath === undefined) return true;
+      if (path !== onlyPath) return false;
+      if (entry.size > MAX_BACKUP_XML_BYTES || entry.originalSize > MAX_BACKUP_XML_BYTES) {
+        throw new Error("The EPUB metadata is too large to check during backup.");
+      }
       return true;
     },
   });
@@ -80,29 +78,18 @@ export async function importEpub(file: File): Promise<ImportedBook> {
     }
     files.set(path, data);
   }
+  return { files, paths: preflightPaths };
+}
 
-  const containerXml = readXml(files, "META-INF/container.xml");
+function readPackagePath(files: Map<string, Uint8Array>) {
+  const containerXml = readXml(files, CONTAINER_PATH);
   const rootfile = firstByLocalName(containerXml, "rootfile")?.getAttribute("full-path");
   if (!rootfile) throw new Error("The EPUB package document could not be located.");
-  const packagePath = normalizeArchivePath(rootfile);
-  const packageDocument = readXml(files, packagePath);
+  return normalizeArchivePath(rootfile);
+}
 
-  const metadataElement = firstByLocalName(packageDocument, "metadata");
-  const title = textOf(metadataElement, "title") || bookTitleOrFallback(file.name.replace(/\.epub$/i, ""));
-  const author = textOf(metadataElement, "creator") || "Unknown author";
-  const embeddedIdentifier = textOf(metadataElement, "identifier");
-  // Notebooks travel with the publication even when the file is renamed.
-  const identifier = embeddedIdentifier || `urn:sha256:${await sha256(source)}`;
-  const language = textOf(metadataElement, "language") || "en";
-  const description = textOf(metadataElement, "description") || undefined;
-
-  const renditionLayout = metaProperty(metadataElement, "rendition:layout") === "pre-paginated"
-    ? "fixed"
-    : "reflowable";
+function readSpine(packageDocument: XMLDocument, packagePath: string, files: { has(path: string): boolean }) {
   const spine = firstByLocalName(packageDocument, "spine");
-  const direction = spine?.getAttribute("page-progression-direction");
-  const readingProgression = direction === "rtl" ? "rtl" : direction === "ltr" ? "ltr" : "auto";
-
   const manifestItems = new Map<string, PackageItem>();
   for (const item of allByLocalName(firstByLocalName(packageDocument, "manifest"), "item")) {
     const id = item.getAttribute("id");
@@ -123,11 +110,7 @@ export async function importEpub(file: File): Promise<ImportedBook> {
     const idref = itemref.getAttribute("idref") || "";
     const item = manifestItems.get(idref);
     if (!item || !files.has(item.path)) {
-      const reference = item?.path || idref;
-      const detail = reference ? ` (“${reference}”)` : "";
-      throw new Error(
-        `“${title}” is missing required chapter ${readingOrder.length + 1}${detail}. Try again with a complete EPUB or backup.`,
-      );
+      return { missing: { chapter: readingOrder.length + 1, reference: item?.path || idref } };
     }
     readingOrder.push({
       href: item.href,
@@ -138,6 +121,60 @@ export async function importEpub(file: File): Promise<ImportedBook> {
     });
   }
   if (readingOrder.length === 0) throw new Error("The EPUB does not contain a readable spine.");
+  return { spine, manifestItems, readingOrder };
+}
+
+// Earlier imports silently skipped missing chapters, so the saved reading
+// order alone cannot tell us whether restore will reject the original EPUB.
+export function hasMissingChapter(source: Uint8Array) {
+  try {
+    // The package can precede the container and need not use an .opf suffix.
+    // Inflate only the two XML documents and check chapter paths by directory.
+    const { files, paths } = unzipEpub(source, CONTAINER_PATH);
+    const path = readPackagePath(files);
+    const { files: packageFiles } = unzipEpub(source, path);
+    return !!readSpine(readXml(packageFiles, path), path, paths).missing;
+  } catch {
+    // An inconclusive check must never prevent saving the original bytes.
+    return false;
+  }
+}
+
+export async function importEpub(file: File): Promise<ImportedBook> {
+  if (!isEpubCandidate(file)) {
+    throw new Error("Choose a DRM-free EPUB file.");
+  }
+  assertSecureImportSupport(globalThis.crypto);
+  if (file.size > MAX_ARCHIVE_BYTES) {
+    throw new Error("This EPUB is larger than the 250 MB import limit.");
+  }
+
+  const source = await file.arrayBuffer();
+  const { files } = unzipEpub(new Uint8Array(source));
+  const packagePath = readPackagePath(files);
+  const packageDocument = readXml(files, packagePath);
+
+  const metadataElement = firstByLocalName(packageDocument, "metadata");
+  const title = textOf(metadataElement, "title") || bookTitleOrFallback(file.name.replace(/\.epub$/i, ""));
+  const author = textOf(metadataElement, "creator") || "Unknown author";
+  const embeddedIdentifier = textOf(metadataElement, "identifier");
+  // Notebooks travel with the publication even when the file is renamed.
+  const identifier = embeddedIdentifier || `urn:sha256:${await sha256(source)}`;
+  const language = textOf(metadataElement, "language") || "en";
+  const description = textOf(metadataElement, "description") || undefined;
+
+  const renditionLayout = metaProperty(metadataElement, "rendition:layout") === "pre-paginated"
+    ? "fixed"
+    : "reflowable";
+  const { spine, manifestItems, readingOrder, missing } = readSpine(packageDocument, packagePath, files);
+  if (missing) {
+    const detail = missing.reference ? ` (“${missing.reference}”)` : "";
+    throw new Error(
+      `“${title}” is missing required chapter ${missing.chapter}${detail}. Try again with a complete EPUB or backup.`,
+    );
+  }
+  const direction = spine?.getAttribute("page-progression-direction");
+  const readingProgression = direction === "rtl" ? "rtl" : direction === "ltr" ? "ltr" : "auto";
 
   const navItem = [...manifestItems.values()].find((item) => item.properties.has("nav"));
   const ncxId = spine?.getAttribute("toc");
