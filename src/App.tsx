@@ -2741,23 +2741,27 @@ function openingLocator(book: BookRecord, publication: Publication) {
   const saved = Locator.deserialize(book.lastLocator);
   if (!book.restoreRevision) return saved;
 
-  // Readium loads frames by position. Only infer a missing number when
-  // the saved href identifies one chapter in the rebuilt EPUB.
+  const fallback = () => book.progress > 0 ? locatorAtProgress(book, book.progress) : undefined;
+  if (!saved) return fallback();
+
+  // Readium loads frames by position. A valid number can identify a later
+  // occurrence of a repeated href, but a stale or missing one cannot.
   const order = publication.readingOrder;
-  const index = saved ? order.findIndexWithHref(saved.href) : -1;
-  const ambiguous = saved && saved.locations.position === undefined
-    && order.items.some((link, i) => i > index && link.href === saved.href);
-  if (!saved || index < 0 || ambiguous) return book.progress > 0 ? locatorAtProgress(book, book.progress) : undefined;
-  const chapter = saved.locations.position === undefined ? saved.copyWithLocations({ position: index + 1 }) : saved;
+  const index = order.findIndexWithHref(saved.href);
+  if (index < 0) return fallback();
+  const { position } = saved.locations;
+  const matches = position !== undefined && Number.isInteger(position) && order.items[position - 1]?.href === saved.href;
+  if (!matches && order.items.some((link, i) => i > index && link.href === saved.href)) return fallback();
+  const chapter = matches ? saved : saved.copyWithLocations({ position: index + 1 });
 
   // A chapter number alone cannot position Readium within a chapter.
-  // Only fill that gap when both totals and the rebuilt chapter agree.
-  const { position, progression, totalProgression, fragments, otherLocations } = chapter.locations;
+  // Check the original number before estimating, even after a repair.
+  const { progression, totalProgression, fragments, otherLocations } = chapter.locations;
   if (progression !== undefined || chapter.text?.highlight || fragments.length || otherLocations?.size
-    || totalProgression !== book.progress || position !== index + 1) return chapter;
+    || totalProgression !== book.progress || (position !== undefined && position !== index + 1)) return chapter;
 
   const estimate = locatorAtProgress(book, book.progress);
-  if (estimate?.locations.position !== position) return chapter;
+  if (estimate?.locations.position !== index + 1) return chapter;
   // Keep the estimate out of storage until a deliberate page turn.
   return chapter.copyWithLocations({ progression: estimate.locations.progression });
 }
