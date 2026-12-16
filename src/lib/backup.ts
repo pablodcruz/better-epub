@@ -3,10 +3,11 @@ import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
 import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, sameSource, TYPEFACES, withScreenReaderLayout } from "./db";
-import { importEpub } from "./epub";
+import { bookTitleOrFallback, checkBackupChapters, importEpub } from "./epub";
 import { decodeUtf8 } from "./import-text";
 import { legacyPageProgress } from "./navigation";
-import type { AnnotationRecord, BookRecord, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
+import { archiveHref } from "./paths";
+import type { AnnotationRecord, BookRecord, ManifestLinkJson, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
 import { unzipChecked } from "./zip-integrity";
 
 const BACKUP_FORMAT = "better-epub-backup";
@@ -15,6 +16,7 @@ const MAX_BACKUP_BYTES = 1024 * 1024 * 1024;
 const MAX_BOOKS = 1_000;
 const MAX_MANIFEST_BYTES = 10 * 1024 * 1024;
 const MAX_EPUB_BYTES = 250 * 1024 * 1024;
+const LEGACY_UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 interface BackupBookState {
   source: string;
@@ -79,6 +81,8 @@ export async function createLibraryBackup(selected?: BookRecord) {
     const entries: { state: BackupBookState; blob: Blob }[] = [];
 
     for (const { importRevision: _import, restoreRevision, lastTurnAt: _turn, ...book } of books) {
+      // Fix pre-existing blank titles only in the portable copy.
+      book.title = bookTitleOrFallback(book.title);
       const [source, annotations, storedPreferences, sessions] = await Promise.all([
         db.resources.get([book.id, "__source__.epub"]),
         db.annotations.where("bookId").equals(book.id).toArray(),
@@ -116,8 +120,14 @@ export async function createLibraryBackup(selected?: BookRecord) {
   })));
 
   const files: Record<string, Uint8Array> = {};
+  const missingChapterTitles: string[] = [];
+  const uncheckedChapterTitles: string[] = [];
   for (const { state, blob } of snapshot) {
-    files[state.source] = new Uint8Array(await readBlob(blob));
+    const source = new Uint8Array(await readBlob(blob));
+    files[state.source] = source;
+    const chapters = checkBackupChapters(source);
+    if (chapters === "missing") missingChapterTitles.push(state.book.title);
+    if (chapters === "unchecked") uncheckedChapterTitles.push(state.book.title);
   }
   files["backup.json"] = new Uint8Array(encodedManifest.buffer, encodedManifest.byteOffset, encodedManifest.byteLength);
   const archive = zipSync(files, { level: 0 });
@@ -131,6 +141,8 @@ export async function createLibraryBackup(selected?: BookRecord) {
     bytes,
     name: `better-epub-${scope}-${date}.betterepub-backup`,
     bookCount: snapshot.length,
+    missingChapterTitles,
+    uncheckedChapterTitles,
   };
 }
 
@@ -164,25 +176,48 @@ async function readBackup(file: File, metadataOnly: boolean) {
   return { archive, manifest, text, stored };
 }
 
-function copyProgress({ book, reviewedProgress }: Pick<BackupBookState, "book" | "reviewedProgress">, imported?: BookRecord) {
+function copyProgress({ book, reviewedProgress }: Pick<BackupBookState, "book" | "reviewedProgress">) {
   const corrected = legacyPageProgress(book);
   if (corrected === undefined) return clamp(finiteNumber(book.progress, 0), 0, 1);
-
-  // Review does not parse EPUBs. Confirm the reviewed reading order against
-  // the embedded EPUB before replacing any local progress.
-  const order = book.manifest.readingOrder;
-  const actual = imported?.manifest.readingOrder;
-  if (actual && (actual.length !== order.length || order.some((link, i) =>
-    link.href !== actual[i].href || link.type !== actual[i].type))) {
-    throw new Error("The EPUB reading order does not match the backup, so the saved position is uncertain. Nothing was restored.");
-  }
   return reviewedProgress === true ? book.progress : corrected;
+}
+
+function readingOrderMismatch() {
+  return new Error("The EPUB reading order does not match the backup, so the saved position is uncertain. Nothing was restored.");
+}
+
+function chapterAliases(book: BookRecord, imported: BookRecord) {
+  const aliases = new Map<string, ManifestLinkJson>();
+  const order = book.manifest?.readingOrder;
+  const actual = imported.manifest.readingOrder;
+  // Review does not parse EPUBs. Verify the entire order before accepting
+  // a progress correction or translating any old ZIP paths to reader links.
+  if (!Array.isArray(order)) return aliases;
+  const needsTranslation = order.some((link, i) =>
+    typeof link?.href === "string" && link.href.includes("%") && link.href !== actual[i]?.href);
+  if (!needsTranslation && legacyPageProgress(book) === undefined) return aliases;
+  if (order.length !== actual.length) throw readingOrderMismatch();
+  const currentHrefs = new Set([...actual, ...imported.manifest.resources].map(link => link.href));
+  const savedHrefs = new Set(order.map(link => link?.href));
+  for (const [i, link] of order.entries()) {
+    const chapter = actual[i];
+    if (typeof link?.href !== "string" || link.type !== chapter.type) throw readingOrderMismatch();
+    if (link.href === chapter.href) continue;
+    // Escape the literal percent once. Never decode an arbitrary URL, treat
+    // a query/fragment as a filename or redirect an existing exact match.
+    if (/[?#]/.test(link.href) || archiveHref(link.href) !== chapter.href
+      || currentHrefs.has(link.href) || savedHrefs.has(chapter.href) || aliases.has(link.href)) {
+      throw readingOrderMismatch();
+    }
+    aliases.set(link.href, chapter);
+  }
+  return aliases;
 }
 
 function describeCopy(state: Pick<BackupBookState, "book" | "reviewedProgress" | "annotations" | "sessions">) {
   const { book, annotations, sessions = [] } = state;
   return {
-    title: book.title,
+    title: bookTitleOrFallback(book.title),
     progress: copyProgress(state),
     ...(book.manuallyFinished && { manuallyFinished: true }),
     annotations: annotations.length,
@@ -459,16 +494,30 @@ async function restoreBook(
   if (typeof saved === "string" && /^urn:sha256:[a-f0-9]{64}$/.test(saved) && saved !== identifier) {
     throw new Error("The EPUB content does not match its backup entry. Nothing was restored.");
   }
+  if (!imported.generatedIdentifier && typeof saved === "string" && saved.trim() && saved !== identifier) {
+    // A UUID can be a publication ID. Discard it only when explicitly marked as a legacy notebook alias.
+    if (saved !== state.book.legacyAnnotationIdentifier || !LEGACY_UUID.test(saved)) {
+      throw new Error("The EPUB identifier does not match its backup entry. Nothing was restored.");
+    }
+  }
   const bookId = state.book.id;
+  const aliases = chapterAliases(state.book, imported.book);
+  function restoreLocator(locator: AnnotationRecord["locator"]) {
+    const path = locator.href.split(/[?#]/, 1)[0];
+    const chapter = aliases.get(path);
+    if (!chapter) return locator;
+    if (chapter.type !== locator.type) throw readingOrderMismatch();
+    return { ...locator, href: chapter.href + locator.href.slice(path.length) };
+  }
   const locator = state.book.lastLocator;
-  const lastLocator = savedLocator(locator) ? locator : undefined;
+  const lastLocator = savedLocator(locator) ? restoreLocator(locator) : undefined;
   const restoredBook: BookRecord = {
     ...imported.book,
     id: bookId,
     restoreRevision,
     importedAt: finiteNumber(state.book.importedAt, imported.book.importedAt),
     lastOpenedAt: finiteNumber(state.book.lastOpenedAt, imported.book.lastOpenedAt),
-    progress: copyProgress(state, imported.book),
+    progress: copyProgress(state),
     ...(state.book.manuallyFinished && { manuallyFinished: true }),
     lastLocator,
   };
@@ -479,12 +528,14 @@ async function restoreBook(
     // Preserve only that notebook alias. Later backups carry it alongside
     // the digest, which must still match the embedded EPUB.
     const alias = saved === identifier ? state.book.legacyAnnotationIdentifier : saved;
-    if (typeof alias === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(alias)) {
+    if (typeof alias === "string" && LEGACY_UUID.test(alias)) {
       restoredBook.legacyAnnotationIdentifier = alias;
     }
   }
   const resources = imported.resources.map((resource) => ({ ...resource, bookId }));
-  const annotations = state.annotations;
+  const annotations = aliases.size
+    ? state.annotations.map(row => ({ ...row, locator: restoreLocator(row.locator) }))
+    : state.annotations;
   const preferences = normalizePreferences(state.preferences, bookId);
   const sessions = state.sessions ?? [];
 
@@ -569,7 +620,10 @@ function parseManifest(source: string): BackupManifest {
     const id = state.book.id;
     if (bookIds.has(id)) throw new Error("The backup contains a duplicate book.");
     bookIds.add(id);
-    if (typeof state.book.title !== "string" || !state.book.title.trim()) throw new Error("A backup book has no title.");
+    if (typeof state.book.title !== "string") throw new Error("A backup book has no title.");
+    // Older imports could save an empty filename stem. Review and confirmation
+    // must agree on the fallback, including the title check against the EPUB.
+    state.book.title = bookTitleOrFallback(state.book.title);
     if (state.book.manuallyFinished !== undefined && typeof state.book.manuallyFinished !== "boolean") {
       throw new Error(`The finish status for “${state.book.title}” is invalid. Nothing was restored.`);
     }

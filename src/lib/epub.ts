@@ -6,35 +6,33 @@ import type {
   ResourceRecord,
   StoredManifest,
 } from "./types";
-import { normalizeArchivePath, resolveArchivePath } from "./paths";
+import { archiveHref, normalizeArchivePath, resolveArchivePath } from "./paths";
 import { isPublicationDocument, sanitizePublicationMarkup } from "./security";
 
 const MAX_ARCHIVE_BYTES = 250 * 1024 * 1024;
 const MAX_EXPANDED_BYTES = 500 * 1024 * 1024;
 const MAX_RESOURCE_BYTES = 100 * 1024 * 1024;
 const MAX_RESOURCE_COUNT = 10_000;
+const CONTAINER_PATH = "META-INF/container.xml";
+const MAX_BACKUP_XML_BYTES = 4 * 1024 * 1024;
 
 interface PackageItem {
-  id: string;
+  href: string;
   path: string;
   mediaType: string;
   properties: Set<string>;
 }
 
-export async function importEpub(file: File): Promise<ImportedBook> {
-  if (!isEpubCandidate(file)) {
-    throw new Error("Choose a DRM-free EPUB file.");
-  }
-  assertSecureImportSupport(globalThis.crypto);
-  if (file.size > MAX_ARCHIVE_BYTES) {
-    throw new Error("This EPUB is larger than the 250 MB import limit.");
-  }
+// Filename-derived titles are compared verbatim when restoring a backup.
+export function bookTitleOrFallback(title: string) {
+  return title.trim() ? title : "Untitled book";
+}
 
+function unzipEpub(source: Uint8Array, onlyPath?: string) {
   let preflightCount = 0;
   let preflightExpandedBytes = 0;
   const preflightPaths = new Set<string>();
-  const source = await file.arrayBuffer();
-  const archive = unzipSync(new Uint8Array(source), {
+  const archive = unzipSync(source, {
     filter: (entry) => {
       preflightCount += 1;
       if (preflightCount > MAX_RESOURCE_COUNT) {
@@ -53,6 +51,11 @@ export async function importEpub(file: File): Promise<ImportedBook> {
         throw new Error(`The EPUB contains duplicate resource path “${path}”.`);
       }
       preflightPaths.add(path);
+      if (onlyPath === undefined) return true;
+      if (path !== onlyPath) return false;
+      if (entry.size > MAX_BACKUP_XML_BYTES || entry.originalSize > MAX_BACKUP_XML_BYTES) {
+        throw new Error("The EPUB metadata is too large to check during backup.");
+      }
       return true;
     },
   });
@@ -75,15 +78,84 @@ export async function importEpub(file: File): Promise<ImportedBook> {
     }
     files.set(path, data);
   }
+  return { files, paths: preflightPaths };
+}
 
-  const containerXml = readXml(files, "META-INF/container.xml");
+function readPackagePath(files: Map<string, Uint8Array>) {
+  const containerXml = readXml(files, CONTAINER_PATH);
   const rootfile = firstByLocalName(containerXml, "rootfile")?.getAttribute("full-path");
   if (!rootfile) throw new Error("The EPUB package document could not be located.");
-  const packagePath = normalizeArchivePath(rootfile);
+  return normalizeArchivePath(rootfile);
+}
+
+function readSpine(packageDocument: XMLDocument, packagePath: string, files: { has(path: string): boolean }) {
+  const spine = firstByLocalName(packageDocument, "spine");
+  const manifestItems = new Map<string, PackageItem>();
+  for (const item of allByLocalName(firstByLocalName(packageDocument, "manifest"), "item")) {
+    const id = item.getAttribute("id");
+    const href = item.getAttribute("href");
+    if (!id || !href) continue;
+    const path = resolveArchivePath(packagePath, href);
+    manifestItems.set(id, {
+      href: archiveHref(path),
+      path,
+      mediaType: item.getAttribute("media-type") || inferMediaType(href),
+      properties: new Set((item.getAttribute("properties") || "").split(/\s+/).filter(Boolean)),
+    });
+  }
+
+  const readingOrder: ManifestLinkJson[] = [];
+  for (const itemref of allByLocalName(spine, "itemref")) {
+    if (itemref.getAttribute("linear") === "no") continue;
+    const idref = itemref.getAttribute("idref") || "";
+    const item = manifestItems.get(idref);
+    if (!item || !files.has(item.path)) {
+      return { missing: { chapter: readingOrder.length + 1, reference: item?.path || idref } };
+    }
+    readingOrder.push({
+      href: item.href,
+      type: item.mediaType,
+      properties: itemref.getAttribute("properties")?.includes("rendition:layout-pre-paginated")
+        ? { layout: "fixed" }
+        : undefined,
+    });
+  }
+  if (readingOrder.length === 0) throw new Error("The EPUB does not contain a readable spine.");
+  return { spine, manifestItems, readingOrder };
+}
+
+// Earlier imports silently skipped missing chapters, so the saved reading
+// order alone cannot tell us whether restore will reject the original EPUB.
+export function checkBackupChapters(source: Uint8Array): "complete" | "missing" | "unchecked" {
+  try {
+    // The package can precede the container and need not use an .opf suffix.
+    // Inflate only the two XML documents and check chapter paths by directory.
+    const { files, paths } = unzipEpub(source, CONTAINER_PATH);
+    const path = readPackagePath(files);
+    const { files: packageFiles } = unzipEpub(source, path);
+    return readSpine(readXml(packageFiles, path), path, paths).missing ? "missing" : "complete";
+  } catch {
+    // An inconclusive check must never prevent saving the original bytes.
+    return "unchecked";
+  }
+}
+
+export async function importEpub(file: File): Promise<ImportedBook> {
+  if (!isEpubCandidate(file)) {
+    throw new Error("Choose a DRM-free EPUB file.");
+  }
+  assertSecureImportSupport(globalThis.crypto);
+  if (file.size > MAX_ARCHIVE_BYTES) {
+    throw new Error("This EPUB is larger than the 250 MB import limit.");
+  }
+
+  const source = await file.arrayBuffer();
+  const { files } = unzipEpub(new Uint8Array(source));
+  const packagePath = readPackagePath(files);
   const packageDocument = readXml(files, packagePath);
 
   const metadataElement = firstByLocalName(packageDocument, "metadata");
-  const title = textOf(metadataElement, "title") || file.name.replace(/\.epub$/i, "");
+  const title = textOf(metadataElement, "title") || bookTitleOrFallback(file.name.replace(/\.epub$/i, ""));
   const author = textOf(metadataElement, "creator") || "Unknown author";
   const embeddedIdentifier = textOf(metadataElement, "identifier");
   // Notebooks travel with the publication even when the file is renamed.
@@ -94,37 +166,15 @@ export async function importEpub(file: File): Promise<ImportedBook> {
   const renditionLayout = metaProperty(metadataElement, "rendition:layout") === "pre-paginated"
     ? "fixed"
     : "reflowable";
-  const spine = firstByLocalName(packageDocument, "spine");
+  const { spine, manifestItems, readingOrder, missing } = readSpine(packageDocument, packagePath, files);
+  if (missing) {
+    const detail = missing.reference ? ` (“${missing.reference}”)` : "";
+    throw new Error(
+      `“${title}” is missing required chapter ${missing.chapter}${detail}. Try again with a complete EPUB or backup.`,
+    );
+  }
   const direction = spine?.getAttribute("page-progression-direction");
   const readingProgression = direction === "rtl" ? "rtl" : direction === "ltr" ? "ltr" : "auto";
-
-  const manifestItems = new Map<string, PackageItem>();
-  for (const item of allByLocalName(firstByLocalName(packageDocument, "manifest"), "item")) {
-    const id = item.getAttribute("id");
-    const href = item.getAttribute("href");
-    if (!id || !href) continue;
-    manifestItems.set(id, {
-      id,
-      path: resolveArchivePath(packagePath, href),
-      mediaType: item.getAttribute("media-type") || inferMediaType(href),
-      properties: new Set((item.getAttribute("properties") || "").split(/\s+/).filter(Boolean)),
-    });
-  }
-
-  const readingOrder: ManifestLinkJson[] = [];
-  for (const itemref of allByLocalName(spine, "itemref")) {
-    if (itemref.getAttribute("linear") === "no") continue;
-    const item = manifestItems.get(itemref.getAttribute("idref") || "");
-    if (!item) continue;
-    readingOrder.push({
-      href: item.path,
-      type: item.mediaType,
-      properties: itemref.getAttribute("properties")?.includes("rendition:layout-pre-paginated")
-        ? { layout: "fixed" }
-        : undefined,
-    });
-  }
-  if (readingOrder.length === 0) throw new Error("The EPUB does not contain a readable spine.");
 
   const navItem = [...manifestItems.values()].find((item) => item.properties.has("nav"));
   const ncxId = spine?.getAttribute("toc");
@@ -143,9 +193,9 @@ export async function importEpub(file: File): Promise<ImportedBook> {
     ?? (legacyCoverId ? manifestItems.get(legacyCoverId) : undefined);
 
   const resources: ManifestLinkJson[] = [...manifestItems.values()]
-    .filter((item) => !readingOrder.some((link) => link.href === item.path))
+    .filter((item) => !readingOrder.some((link) => link.href === item.href))
     .map((item) => ({
-      href: item.path,
+      href: item.href,
       type: item.mediaType,
       rel: coverItem?.path === item.path ? "cover" : undefined,
     }));
@@ -259,6 +309,12 @@ function parseNavigation(document: XMLDocument, navPath: string): ManifestLinkJs
   return list ? parseNavigationList(list, navPath) : [];
 }
 
+function resolveTocHref(base: string, href: string) {
+  const [resourceHref, fragment] = href.split("#", 2);
+  const resolved = archiveHref(resourceHref ? resolveArchivePath(base, resourceHref) : base);
+  return fragment ? `${resolved}#${fragment}` : resolved;
+}
+
 function parseNavigationList(list: Element, navPath: string): ManifestLinkJson[] {
   const links: ManifestLinkJson[] = [];
   for (const child of [...list.children]) {
@@ -266,11 +322,8 @@ function parseNavigationList(list: Element, navPath: string): ManifestLinkJson[]
     const anchor = [...child.children].find((element) => element.localName === "a");
     const nested = [...child.children].find((element) => element.localName === "ol");
     if (!anchor) continue;
-    const href = anchor.getAttribute("href") || "";
-    const [resourceHref, fragment] = href.split("#", 2);
-    const resolved = resourceHref ? resolveArchivePath(navPath, resourceHref) : navPath;
     links.push({
-      href: fragment ? `${resolved}#${fragment}` : resolved,
+      href: resolveTocHref(navPath, anchor.getAttribute("href") || ""),
       title: anchor.textContent?.trim() || "Untitled section",
       children: nested ? parseNavigationList(nested, navPath) : undefined,
     });
@@ -290,14 +343,12 @@ function parseNcx(document: XMLDocument, ncxPath: string): ManifestLinkJson[] {
 function parseNcxPoint(point: Element, ncxPath: string): ManifestLinkJson | undefined {
   const source = firstByLocalName(point, "content")?.getAttribute("src");
   if (!source) return undefined;
-  const [resourceHref, fragment] = source.split("#", 2);
-  const resolved = resourceHref ? resolveArchivePath(ncxPath, resourceHref) : ncxPath;
   const children = [...point.children]
     .filter((element) => element.localName === "navPoint")
     .map((element) => parseNcxPoint(element, ncxPath))
     .filter((link): link is ManifestLinkJson => link !== undefined);
   return {
-    href: fragment ? `${resolved}#${fragment}` : resolved,
+    href: resolveTocHref(ncxPath, source),
     title: textOf(firstByLocalName(point, "navLabel"), "text") || "Untitled section",
     children: children.length > 0 ? children : undefined,
   };

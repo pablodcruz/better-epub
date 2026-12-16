@@ -1,12 +1,12 @@
 import { Blob as NodeBlob } from "node:buffer";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { Locator } from "@readium/shared";
+import { Link, Locator } from "@readium/shared";
 import { strFromU8, unzipSync, zipSync } from "fflate";
 import { createLibraryBackup, reviewLibraryBackup } from "./backup";
 import { createAnnotationArchive, createAnnotationDownloads, importAnnotations } from "./annotations";
 import { db, getAnnotationExportSnapshot, removeBook, saveImportedAnnotations, saveImportedBook, saveReaderChange, updateBook } from "./db";
 import { assertSecureImportSupport, importEpub } from "./epub";
-import { resolveArchivePath } from "./paths";
+import { resolveArchivePath, virtualBookBase, virtualResourceUrl } from "./paths";
 import { startReadingSession } from "./reading-session";
 
 function makeEpub(overrides: Record<string, string> = {}, identifier = "book-123") {
@@ -73,6 +73,81 @@ describe("EPUB import", () => {
       href: "OPS/text/chapter.xhtml#start",
       title: "Opening",
     });
+  });
+
+  it.each([
+    ['<itemref idref="second" />', /A Small Book.*missing.*chapter 2.*OPS\/text\/Chapter 2\.xhtml.*try/i],
+    ['<itemref idref="unknown" linear="yes" />', /A Small Book.*missing.*chapter 2.*unknown.*try/i],
+    ["<itemref />", /A Small Book.*missing.*chapter 2.*try/i],
+  ] as const)("rejects a missing required chapter after a valid opening (%s)", async (ref, message) => {
+    const file = makeEpub({
+      "OPS/package.opf": `<package>
+        <metadata><title>A Small Book</title></metadata>
+        <manifest>
+          <item id="opening" href="text/chapter.xhtml" />
+          <item id="second" href="text/Chapter%202.xhtml" />
+        </manifest>
+        <spine><itemref idref="opening" />${ref}</spine>
+      </package>`,
+    });
+    await expect(importEpub(file)).rejects.toThrow(message);
+  });
+
+  it("resolves escaped chapter paths and ignores missing optional resources and non-linear chapters", async () => {
+    const file = makeEpub({
+      "OPS/package.opf": `<package>
+        <manifest>
+          <item id="chapter" href="text/Chapter%201.xhtml" />
+          <item id="extra" href="extra.xhtml" />
+          <item id="image" href="image.png" />
+        </manifest>
+        <spine>
+          <itemref idref="chapter" />
+          <itemref idref="extra" linear="no" />
+          <itemref idref="unknown" linear="no" />
+        </spine>
+      </package>`,
+      "OPS/text/Chapter 1.xhtml": "<html><body>Opening</body></html>",
+    });
+    const { book } = await importEpub(file);
+    expect(book.manifest.readingOrder.map(item => item.href)).toEqual(["OPS/text/Chapter 1.xhtml"]);
+  });
+
+  it("keeps escaped filename delimiters distinct from real queries and fragments through restore", async () => {
+    const file = makeEpub({
+      "OPS/package.opf": `<package>
+        <metadata><title>Special Chapters</title></metadata>
+        <manifest>
+          <item id="nav" href="nav.xhtml" properties="nav" />
+          <item id="one" href="Chapter%232.xhtml?edition=1" media-type="application/xhtml+xml" />
+          <item id="two" href="Chapter%3F2.xhtml" media-type="application/xhtml+xml" />
+        </manifest>
+        <spine><itemref idref="one" /><itemref idref="two" /></spine>
+      </package>`,
+      "OPS/nav.xhtml": `<nav><ol>
+        <li><a href="Chapter%232.xhtml#start">First</a></li>
+        <li><a href="Chapter%3f2.xhtml?edition=1#start">Second</a></li>
+      </ol></nav>`,
+      "OPS/Chapter#2.xhtml": "<html><body>First</body></html>",
+      "OPS/Chapter?2.xhtml": "<html><body>Second</body></html>",
+    });
+    const { book, resources } = await importForStorage(file);
+    const hrefs = ["OPS/Chapter%232.xhtml", "OPS/Chapter%3F2.xhtml"];
+    expect(book.manifest.readingOrder.map(link => link.href)).toEqual(hrefs);
+    expect(book.manifest.toc.map(link => link.href)).toEqual(hrefs.map(href => `${href}#start`));
+    expect(book.manifest.resources.map(link => link.href)).toEqual(["OPS/nav.xhtml"]);
+    await saveImportedBook(book, resources);
+    const backup = await createLibraryBackup();
+    await removeBook(book);
+    const review = await reviewLibraryBackup(new File([backup.bytes], backup.name));
+    expect(await review.confirm()).toBe(1);
+    const restored = (await db.books.get(book.id))!;
+    expect(restored.manifest.readingOrder).toEqual(book.manifest.readingOrder);
+    for (const [index, path] of ["OPS/Chapter#2.xhtml", "OPS/Chapter?2.xhtml"].entries()) {
+      const link = Link.deserialize(restored.manifest.readingOrder[index])!;
+      expect(link.toURL(virtualBookBase(book.id))).toBe(virtualResourceUrl(book.id, path));
+      expect(await db.resources.get([book.id, path])).toBeDefined();
+    }
   });
 
   it("keeps a readable backup source when a launched file is replaced on disk", async () => {
@@ -398,7 +473,7 @@ describe("EPUB import", () => {
     expect(await db.books.count()).toBe(1);
   });
 
-  it("parses an EPUB 2 NCX table of contents", async () => {
+  it.each(["chapter.xhtml", "Chapter%232.xhtml"])("parses an EPUB 2 NCX table of contents for %s", async name => {
     const epub2 = makeEpub({
       "OPS/package.opf": `<?xml version="1.0"?>
         <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
@@ -407,19 +482,20 @@ describe("EPUB import", () => {
           </metadata>
           <manifest>
             <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml" />
-            <item id="chapter" href="text/chapter.xhtml" media-type="application/xhtml+xml" />
+            <item id="chapter" href="text/${name}" media-type="application/xhtml+xml" />
           </manifest>
           <spine toc="ncx"><itemref idref="chapter" /></spine>
         </package>`,
       "OPS/toc.ncx": `<?xml version="1.0"?>
         <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/">
           <navMap><navPoint id="one"><navLabel><text>Legacy opening</text></navLabel>
-          <content src="text/chapter.xhtml#start" /></navPoint></navMap>
+          <content src="text/${name}#start" /></navPoint></navMap>
         </ncx>`,
+      "OPS/text/Chapter#2.xhtml": "<html><body>Opening</body></html>",
     });
     const imported = await importEpub(epub2);
     expect(imported.book.manifest.toc[0]).toMatchObject({
-      href: "OPS/text/chapter.xhtml#start",
+      href: `OPS/text/${name}#start`,
       title: "Legacy opening",
     });
   });
@@ -443,6 +519,12 @@ describe("EPUB import", () => {
       .toThrow("Remote EPUB resources are disabled");
     expect(() => resolveArchivePath("OPS/package.opf", "/chapter.xhtml"))
       .toThrow("Absolute EPUB resource paths are disabled");
+    expect(() => resolveArchivePath("OPS/package.opf", "https%3A//example.com/one.xhtml?x#y"))
+      .toThrow("Remote EPUB resources are disabled");
+    expect(() => resolveArchivePath("OPS/package.opf", "%2Fchapter.xhtml"))
+      .toThrow("Absolute EPUB resource paths are disabled");
+    expect(() => resolveArchivePath("OPS/package.opf", "%2E%2E/%2E%2E/chapter.xhtml"))
+      .toThrow("unsafe path");
   });
 
   it("rejects colliding normalized archive paths before parsing", async () => {

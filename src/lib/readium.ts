@@ -6,6 +6,7 @@ import {
   Manifest,
   Publication,
 } from "@readium/shared";
+import { bookTitleOrFallback } from "./epub";
 import { readingProgress } from "./navigation";
 import type { BookRecord, ManifestLinkJson, StoredManifest } from "./types";
 import { virtualBookBase } from "./paths";
@@ -18,6 +19,11 @@ export function createPublication(book: BookRecord) {
       ? undefined
       : book.manifest.metadata.readingProgression,
   };
+  // Early imports could store a blank filename stem as the manifest title.
+  // Repair only that case in this copy and let Readium validate the rest.
+  if (typeof metadata.title === "string" && !metadata.title.trim()) {
+    metadata.title = bookTitleOrFallback(book.title);
+  }
   const manifest = Manifest.deserialize({
     "@context": ["https://readium.org/webpub-manifest/context.jsonld"],
     metadata,

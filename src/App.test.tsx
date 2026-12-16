@@ -279,18 +279,31 @@ it("reports a declined or unavailable manual request and ignores late status aft
 const libraryBackup = () => Array.from(document.querySelectorAll<HTMLButtonElement>(".library-actions button"))
   .find(item => item.textContent?.trim() === "Backup")!;
 
-async function addBackupSources() {
-  for (const { id } of [book, other]) {
+function backupSource(title: string, linear = "no") {
+  const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
+  const bytes = (text: string) => new ByteArray(Buffer.from(text));
+  return zipSync({
+    "OPS/book.xml": bytes(`<package><metadata><title>${title}</title></metadata>
+      <manifest><item id="first" href="Opening%20%231.xhtml"/><item id="extra" href="missing.xhtml"/></manifest>
+      <spine><itemref idref="first"/><itemref idref="extra" linear="${linear}"/></spine></package>`),
+    "META-INF/container.xml": bytes('<container><rootfile full-path="OPS/book.xml"/></container>'),
+    "OPS/Opening #1.xhtml": bytes("<html><body>Opening</body></html>"),
+  });
+}
+
+async function addBackupSources(first = backupSource(book.title), second = backupSource(other.title)) {
+  for (const [bookId, data] of [[book.id, first], [other.id, second]] as const) {
     await storage.db.resources.add({
-      bookId: id, path: "__source__.epub", mediaType: "application/epub+zip",
-      blob: new NodeBlob([id]) as unknown as Blob,
+      bookId, path: "__source__.epub", mediaType: "application/epub+zip",
+      blob: new NodeBlob([data]) as unknown as Blob,
     });
   }
 }
 
 it("backs up a finished book from its card and keeps the full backup and original EPUB available", async () => {
   const downloads = captureDownloads();
-  await addBackupSources();
+  const original = backupSource(book.title);
+  await addBackupSources(original);
   await storage.db.books.put({ ...book, importRevision: "new", progress: 1 });
   await act(refresh);
   await act(async () => { await storage.db.resources.count(); });
@@ -308,7 +321,7 @@ it("backs up a finished book from its card and keeps the full backup and origina
   expect(downloads[0].name).toMatch(/^better-epub-book-First-.*\.betterepub-backup$/);
   const single = unzipSync(new Uint8Array(await downloads[0].arrayBuffer()));
   expect(Object.keys(single)).toEqual(["books/selected.epub", "backup.json"]);
-  expect(strFromU8(single["books/selected.epub"])).toBe(book.id);
+  expect(single["books/selected.epub"]).toEqual(original);
 
   await act(async () => {
     libraryBackup().click();
@@ -319,6 +332,57 @@ it("backs up a finished book from its card and keeps the full backup and origina
   expect(shelf()?.querySelectorAll(".status-message")).toHaveLength(1);
   expect(action.closest("article")).not.toHaveTextContent("Backup download requested");
   expect(action).not.toHaveAttribute("aria-describedby");
+});
+
+it.each(["missing", "unchecked"])("warns on the shelf and card without withholding a download for a %s chapter", async kind => {
+  const downloads = captureDownloads();
+  const original = kind === "missing" ? backupSource(book.title, "yes") : zipSync({});
+  const healthy = backupSource(other.title);
+  await addBackupSources(original, healthy);
+  const download = async (trigger: HTMLButtonElement) => {
+    const count = downloads.length;
+    await act(async () => {
+      trigger.click();
+      await vi.waitFor(() => expect(downloads).toHaveLength(count + 1));
+    });
+    return unzipSync(new Uint8Array(await downloads[count].arrayBuffer()));
+  };
+  const status = shelf()?.querySelector("[role=status]");
+  const warning = kind === "missing"
+    ? /download requested.*cannot restore.*First.*missing a required chapter.*keep your originals/i
+    : /download requested.*could not check required chapters.*First.*may not restore.*keep your originals/i;
+  const all = await download(libraryBackup());
+  expect(status).toHaveTextContent(warning);
+  expect(status).toHaveTextContent(/Back up book.*separately/);
+  expect(status).not.toHaveTextContent(/Other|before removing/);
+  if (kind === "unchecked") expect(status).not.toHaveTextContent(/cannot restore|missing/);
+  expect(all["books/selected.epub"]).toEqual(original);
+  expect(all["books/other.epub"]).toEqual(healthy);
+
+  const action = button("Back up book — First")!;
+  const single = await download(action);
+  expect(single["books/selected.epub"]).toEqual(original);
+  expect(status).toHaveTextContent(warning);
+  expect(status).not.toHaveTextContent(/Back up book|before removing/);
+  expect(action).toHaveAccessibleDescription(warning);
+  if (kind === "unchecked") expect(status).not.toHaveTextContent(/cannot restore|missing/);
+  await download(button("Back up book — Other")!);
+  expect(status).toHaveTextContent(/Backup download requested for “Other”.*Check that the file was saved/);
+  expect(status).not.toHaveTextContent(/cannot restore|could not check/);
+});
+
+it("distinguishes missing chapters from unchecked titles in one backup", async () => {
+  const downloads = captureDownloads();
+  await storage.db.books.put({ ...other, title: "   " });
+  await addBackupSources(backupSource(book.title, "yes"), zipSync({}));
+  await act(async () => {
+    libraryBackup().click();
+    await vi.waitFor(() => expect(downloads).toHaveLength(1));
+  });
+  const status = shelf()?.querySelector("[role=status]");
+  expect(status).toHaveTextContent(/cannot restore.*“First” is missing a required chapter.*could not check required chapters in “Untitled book”/);
+  expect(status).not.toHaveTextContent(/may not restore|Back up book|before removing/);
+  expect((await storage.db.books.get(other.id))?.title).toBe("   ");
 });
 
 it.each([
@@ -1341,6 +1405,34 @@ function mockReaderNavigator() {
   });
 }
 
+it("opens an existing untitled book without replacing the stored title or losing its page", async () => {
+  const navigator = mockReaderNavigator();
+  const chapter = { href: "one.xhtml", type: "application/xhtml+xml" };
+  const page = Locator.deserialize({ ...chapter, locations: { position: 1, progression: 0.5 } })!;
+  const legacy = {
+    ...book, title: "", lastOpenedAt: 10, lastLocator: page.serialize(),
+    manifest: { ...book.manifest, metadata: { ...book.manifest.metadata, title: "" }, readingOrder: [chapter] },
+  };
+  await storage.db.books.put(legacy);
+  await act(refresh);
+  expect(button("Open Untitled book")).toHaveTextContent("Untitled book");
+  expect(button("Resume reading — Untitled book")).toBeVisible();
+  expect(await storage.db.books.get(legacy.id)).toEqual(legacy);
+
+  await act(async () => {
+    button("Open Untitled book")!.click();
+    await settleReader();
+  });
+  await vi.waitFor(() => expect(navigator).toHaveBeenCalledOnce());
+  const [, publication, , , initial] = navigator.mock.calls[0];
+  expect(publication.metadata.title.getTranslation()).toBe("Untitled book");
+  expect(initial).toEqual(page);
+  expect(reader()).toHaveTextContent("Untitled book");
+  const stored = await storage.db.books.get(legacy.id);
+  expect(stored).toEqual({ ...legacy, lastOpenedAt: expect.any(Number) });
+  expect(stored!.lastOpenedAt).toBeGreaterThan(legacy.lastOpenedAt);
+});
+
 it("opens a stale card at the page saved in another window and starts history there", async () => {
   const navigator = mockReaderNavigator();
   const readingOrder = ["one.xhtml", "two.xhtml"].map(href => ({ href, type: "application/xhtml+xml" }));
@@ -1423,6 +1515,76 @@ async function openRestoredReader(progress: number, lastLocator?: BookRecord["la
   const [, publication, listeners, , initial] = navigator.mock.calls[0];
   return { publication, listeners, initial, readingOrder, navigator: navigator.mock.results[0].value };
 }
+
+it("opens a narrow reader unobstructed and returns focus to Contents after choosing a chapter", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(max-width: 720px)" }));
+  const { initial, navigator } = await openRestoredReader(0);
+  const contents = button("Contents")!;
+  expect(contents).toHaveAttribute("aria-pressed", "false");
+  expect(document.querySelector(".reader-panel")).toBeNull();
+
+  await act(async () => contents.click());
+  expect(contents).toHaveAttribute("aria-pressed", "true");
+  const chapter = document.querySelectorAll<HTMLButtonElement>(".toc-list button")[1];
+  expect(chapter).toHaveAccessibleName("Chapter 2");
+  chapter.focus();
+  // jsdom leaves the browser's default Enter activation to the test.
+  expect(keyDown(chapter, "Enter")).toBe(false);
+  await act(async () => chapter.click());
+  expect(navigator.go).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ href: "two.xhtml" }), expect.any(Boolean), expect.any(Function));
+  expect(document.querySelector(".reader-panel")).toBeNull();
+  expect(contents).toHaveAttribute("aria-pressed", "false");
+  expect(contents).toHaveFocus();
+
+  const back = document.querySelector<HTMLButtonElement>(".reader-footer-actions button")!;
+  expect(back).toHaveAccessibleName("Return");
+  await act(async () => back.click());
+  expect(navigator.go).toHaveBeenLastCalledWith(initial, expect.any(Boolean), expect.any(Function));
+});
+
+it("keeps narrow Contents available for a missing chapter and dismisses it for a nested fragment", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(max-width: 720px)" }));
+  const navigator = mockReaderNavigator();
+  const readingOrder = ["one.xhtml", "two.xhtml"].map(href => ({ href, type: "application/xhtml+xml" }));
+  const toc = [{ href: "missing.xhtml", title: "Part I", children: [{ href: "two.xhtml#river", title: "The river" }] }];
+  const lastLocator = { ...readingOrder[1], locations: { position: 2, progression: 0, totalProgression: 0.5 } };
+  await storage.db.books.put({ ...book, lastLocator, manifest: { ...book.manifest, readingOrder, toc } });
+  await act(refresh);
+  await openFirst();
+  await act(settleReader);
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent("50%");
+  expect(document.querySelector(".reader-panel")).toBeNull();
+  await act(async () => button("Contents")!.click());
+  const [missing, section] = document.querySelectorAll<HTMLButtonElement>(".toc-list button");
+  await act(async () => missing.click());
+  expect(section).toBeVisible();
+  await act(async () => section.click());
+  expect(navigator.mock.results[0].value.go).toHaveBeenLastCalledWith(
+    expect.objectContaining({ href: "two.xhtml", locations: expect.objectContaining({ fragments: ["river"] }) }),
+    expect.any(Boolean), expect.any(Function),
+  );
+  expect(document.querySelector(".reader-panel")).toBeNull();
+  expect(button("Contents")).toHaveFocus();
+});
+
+it("keeps the wide Contents sidebar until a chapter is chosen in the overlay layout", async () => {
+  let narrow = false;
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: narrow && query === "(max-width: 720px)" }));
+  const { navigator } = await openRestoredReader(0.5);
+  expect(button("Contents")).toHaveAttribute("aria-pressed", "true");
+  const [first, second] = document.querySelectorAll<HTMLButtonElement>(".toc-list button");
+  first.focus();
+  await act(async () => first.click());
+  expect(navigator.go).toHaveBeenCalledOnce();
+  expect(first).toHaveFocus();
+  expect(button("Contents")).toHaveAttribute("aria-pressed", "true");
+
+  narrow = true;
+  await act(async () => second.click());
+  expect(navigator.go).toHaveBeenCalledTimes(2);
+  expect(document.querySelector(".toc-list")).toBeNull();
+  expect(button("Contents")).toHaveFocus();
+});
 
 it("distinguishes same-day bookmarks by destination and page progress and opens the saved locator", async () => {
   const bookmark = { ...note, type: "bookmark" as const, note: undefined, tags: undefined };
@@ -1607,11 +1769,11 @@ it.each(["frame", "stage"])("keeps paging and book search available outside cont
   }
 });
 
-async function openBookSearch(first: string, second: string) {
-  const { navigator } = await openRestoredReader(0);
+async function openBookSearch(first: string, second: string, chapters = ["one.xhtml", "two.xhtml"]) {
+  const { navigator } = await openRestoredReader(0, undefined, chapters);
   const decorations = vi.spyOn(navigator, "applyDecorations");
   await storage.db.resources.bulkPut([first, second].map((text, i) => ({
-    bookId: book.id, path: i ? "two.xhtml" : "one.xhtml", mediaType: "text/html",
+    bookId: book.id, path: decodeURIComponent(chapters[i]), mediaType: "text/html",
     blob: new NodeBlob([`<body><nav>River</nav>${text}</body>`]) as unknown as Blob,
   })));
   await act(async () => button("Search")!.click());
@@ -1634,6 +1796,15 @@ async function openBookSearch(first: string, second: string) {
   const status = document.querySelector(".result-count");
   return { navigator, decorations, submit, click, status };
 }
+
+it("searches decoded chapter keys and navigates with escaped filenames", async () => {
+  const chapters = ["Chapter%232.xhtml", "Chapter%3F2.xhtml"];
+  const { navigator, submit, click, status } = await openBookSearch("River", "River", chapters);
+  await submit("river");
+  expect(status).toHaveTextContent("2 occurrences");
+  await click(".search-results button:last-child");
+  expect(navigator.go).toHaveBeenLastCalledWith(expect.objectContaining({ href: chapters[1] }), expect.any(Boolean), expect.any(Function));
+});
 
 it("finds phrases across line and paragraph breaks and navigates with the original chapter text", async () => {
   const { navigator, submit, click, status } = await openBookSearch(
@@ -2340,6 +2511,52 @@ it("reports a stale copy instead of a retryable bookmark failure", async () => {
   expect(document.querySelector(".bookmark-errors")).toBeNull();
   expect(button("Back to library")).toBeEnabled();
   expect(await storage.db.annotations.count()).toBe(0);
+});
+
+it("owns a backward frame swipe once and saves the start of the chapter", async () => {
+  const { target, navigator, listeners, initial } = await openReaderSurface("frame");
+  const frame = target.ownerDocument;
+  expect(frame.documentElement.style.touchAction).toBe("pan-y pinch-zoom");
+  // The window snapper would retain the starting offset even after returning to zero.
+  const snap = vi.fn();
+  frame.defaultView!.addEventListener("touchstart", snap);
+  const pointer = { bubbles: true, pointerType: "touch", pointerId: 1, isPrimary: true };
+  target.dispatchEvent(new PointerEvent("pointerdown", { ...pointer, clientX: 65 }));
+  const touch = new Event("touchstart", { bubbles: true, cancelable: true });
+  target.dispatchEvent(touch);
+  expect(touch.defaultPrevented).toBe(false);
+  expect(snap).not.toHaveBeenCalled();
+  target.dispatchEvent(new PointerEvent("pointerup", { ...pointer, clientX: 320 }));
+  expect(navigator.goBackward).toHaveBeenCalledOnce();
+  expect(navigator.goForward).not.toHaveBeenCalled();
+
+  const start = initial!.copyWithLocations({ progression: 0 });
+  await act(async () => listeners.positionChanged(start));
+  expect(document.querySelector(".footer-progress output")).toHaveTextContent("50%");
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.5, lastLocator: start.serialize() });
+});
+
+it("lets the same frame receive native scrolling after switching to Continuous", async () => {
+  const { target, navigator, listeners, initial } = await openReaderSurface("frame");
+  navigator.submitPreferences = vi.fn();
+  const touchStart = vi.fn();
+  target.ownerDocument.defaultView!.addEventListener("touchstart", touchStart);
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>(".reader-footer .flow-toggle")!.click();
+    await settleReader();
+  });
+  target.dispatchEvent(new Event("touchstart", { bubbles: true }));
+  expect(touchStart).toHaveBeenCalledOnce();
+  const move = Object.assign(new Event("touchmove", { bubbles: true, cancelable: true }), { touches: [{}] });
+  target.dispatchEvent(move);
+  expect(move.defaultPrevented).toBe(false);
+  const next = initial!.copyWithLocations({ progression: 0.6 });
+  await act(async () => listeners.positionChanged(next));
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect(await storage.db.books.get(book.id)).toMatchObject({ progress: 0.8, lastLocator: next.serialize() });
 });
 
 it.each(["frame", "stage"])("only turns pages for a single uninterrupted swipe in the %s", async surface => {
@@ -3291,6 +3508,85 @@ it("keeps the most recent unfinished read in the banner regardless of shelf filt
     await settleReader();
   });
   expect(reader()).toHaveTextContent("First");
+});
+
+async function startDiscoveryImport(from: string) {
+  mockDialogs();
+  await storage.db.books.clear();
+  await act(refresh);
+  const header = document.querySelector<HTMLButtonElement>(".library-actions button")!;
+  const opener = from === "Discover" ? header : from === "Browse all"
+    ? document.querySelector<HTMLButtonElement>('[aria-label="Starter shelf"] .text-button')!
+    : button("Discover Dracula")!;
+  opener.focus();
+  await act(async () => opener.click());
+  const dialog = document.querySelector<HTMLDialogElement>(".discovery-dialog")!;
+  const action = button("Import free EPUB — Dracula")!;
+  if (from === "Discover Dracula") expect(action).toHaveFocus();
+  else action.focus();
+
+  let finish!: (ok: boolean) => void;
+  vi.stubGlobal("fetch", () => new Promise(resolve => {
+    finish = ok => resolve({ ok, blob: async () => new NodeBlob(["PK\x03\x04"]) });
+  }));
+  await act(async () => {
+    action.click();
+    action.blur(); // jsdom does not blur a button when it becomes disabled.
+  });
+  expect(action).toBeDisabled();
+  expect(document.body).toHaveFocus();
+  return { dialog, opener, header, finish, close: button("Close discovery")! };
+}
+
+it.each(["Discover Dracula", "Browse all"])("recovers focus after importing from %s removes the starter shelf", async from => {
+  const { dialog, opener, header, finish, close } = await startDiscoveryImport(from);
+  vi.spyOn(epub, "importEpub").mockResolvedValue({
+    book: { ...book, title: "Dracula" }, resources: [], generatedIdentifier: false,
+  });
+  const history = vi.spyOn(reading, "getWeeklyReadingMinutes");
+  await act(async () => {
+    finish(true);
+    await vi.waitFor(() => expect(history).toHaveBeenCalled());
+    await history.mock.results[0].value;
+  });
+  expect(dialog).toHaveTextContent("imported locally");
+  expect(opener).not.toBeInTheDocument();
+  expect(close).toHaveFocus();
+
+  // Simulate Escape's default action or a backdrop click, then the browser's queued close event.
+  if (from === "Discover Dracula") {
+    expect(dialog.dispatchEvent(new Event("cancel", { cancelable: true }))).toBe(true);
+    dialog.close();
+  } else dialog.click();
+  expect(dialog.open).toBe(false);
+  close.blur();
+  dialog.dispatchEvent(new Event("close"));
+  expect(header).toHaveFocus();
+});
+
+it.each(["Discover Dracula", "Discover"])("keeps a usable focus target after a failed download from %s", async from => {
+  const { dialog, opener, finish, close } = await startDiscoveryImport(from);
+  const details = dialog.querySelector<HTMLAnchorElement>('a[aria-label="Details for Dracula"]')!;
+  if (from === "Discover") details.focus();
+  await act(async () => finish(false));
+  expect(dialog.querySelector(".catalog-warning")).toBeVisible();
+  expect(from === "Discover" ? details : close).toHaveFocus();
+  close.click();
+  expect(dialog.open).toBe(false);
+  dialog.dispatchEvent(new Event("close"));
+  expect(opener).toHaveFocus();
+});
+
+it("ignores a queued close event after reopening Discover", async () => {
+  mockDialogs();
+  await storage.db.books.clear();
+  await act(refresh);
+  const dialog = document.querySelector<HTMLDialogElement>(".discovery-dialog")!;
+  await act(async () => button("Discover Dracula")!.click());
+  button("Close discovery")!.click();
+  await act(async () => button("Discover Frankenstein")!.click());
+  dialog.dispatchEvent(new Event("close"));
+  expect(button("Import free EPUB — Frankenstein")).toHaveFocus();
 });
 
 it("keeps a web response out of the EPUB importer and offers the correct book page", async () => {

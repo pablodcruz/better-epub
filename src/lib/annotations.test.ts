@@ -495,6 +495,20 @@ describe("notebook publication checks", () => {
     });
   }
 
+  it.each(["json", "archive"] as const)("matches %s notebooks across a blank title and its restored copy", async format => {
+    const legacy = { ...book, title: "  " };
+    const restored = { ...book, title: "Untitled book" };
+    const [before] = createAnnotationDownloads(legacy, annotations, format);
+    const [after] = createAnnotationDownloads(restored, annotations, format);
+
+    // The unrelated book has the same author and publication identifier.
+    await expect(importAnnotations(before, book)).rejects.toThrow(/different EPUB/);
+    await expect(importAnnotations(before, restored)).resolves.toMatchObject([{ note: annotations[0].note }]);
+    await expect(importAnnotations(after, legacy)).resolves.toMatchObject([{ note: annotations[0].note }]);
+    await expect(importAnnotations(after, { ...legacy, author: "Other" })).rejects.toThrow(/different EPUB/);
+    expect(legacy.title).toBe("  ");
+  });
+
   it("keeps title and author checks for older JSON without an identifier", async () => {
     for (const metadata of [undefined, { title: book.title, author: "Unknown author" }]) {
       const file = new File([JSON.stringify({ book: metadata, annotations })], "old.json");

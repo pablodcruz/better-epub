@@ -1,4 +1,5 @@
 import { downloadCatalogEpub } from "./lib/catalog-download";
+import { repairChapterImages } from "./lib/chapter-images";
 import { repairMissingCover } from "./lib/cover-fallback";
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -29,11 +30,11 @@ import {
   updateBook,
   withScreenReaderLayout,
 } from "./lib/db";
-import { importEpub } from "./lib/epub";
+import { bookTitleOrFallback, importEpub } from "./lib/epub";
 import { isEpubCandidate } from "./lib/epub-file";
 import { getWeeklyReadingMinutes, startReadingSession } from "./lib/reading-session";
 import { bookmarkLocation, createPositions, createPublication, flattenToc, selectionWithContext } from "./lib/readium";
-import { virtualBookBase, virtualResourceUrl } from "./lib/paths";
+import { archiveHref, archivePathFromHref, virtualBookBase } from "./lib/paths";
 import {
   createAnnotationDownloads,
   importAnnotations,
@@ -144,7 +145,7 @@ export default function App() {
         // removal notification was missed, never auto-open a fresh import.
         if (previous && bookCopyKey(next) !== bookCopyKey(previous)
           && (!next.restoreRevision || next.restoreRevision === previous.restoreRevision)) {
-          return { books: nextBooks, message: `“${previous.title}” was replaced in another tab. Choose a book to open.` };
+          return { books: nextBooks, message: `“${bookTitleOrFallback(previous.title)}” was replaced in another tab. Choose a book to open.` };
         }
       }
       return { ...state, books: nextBooks };
@@ -319,17 +320,35 @@ export default function App() {
   }, [handleImport]);
 
   const handleBackup = useCallback(async (book?: BookRecord) => {
+    const title = book && bookTitleOrFallback(book.title);
     const report = (text: string) => setMessage(book ? { bookKey: bookCopyKey(book), text } : text);
     setManagingLibrary(true);
     setMessage("");
     try {
       const backup = await createLibraryBackup(book);
       downloadBlob(backup.blob, backup.name);
-      const subject = book ? `“${book.title}”` : `${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"}`;
+      const { missingChapterTitles: missing, uncheckedChapterTitles: unchecked, bookCount } = backup;
+      if (missing.length || unchecked.length) {
+        const notice = ["Backup download requested."];
+        if (missing.length) {
+          notice.push(`Better ePub cannot restore this backup because ${backupTitles(missing)} ${missing.length === 1 ? "is" : "are"} missing a required chapter.`);
+        }
+        if (unchecked.length) {
+          notice.push(`Better ePub could not check required chapters in ${backupTitles(unchecked)}.`);
+          if (!missing.length) notice.push("This backup may not restore.");
+        }
+        notice.push("Keep your originals and the reading data on this device.");
+        if (missing.length + unchecked.length < bookCount) {
+          notice.push("Choose “Back up book” on each unaffected title to save it separately.");
+        }
+        report(notice.join(" "));
+        return;
+      }
+      const subject = book ? `“${title}”` : `${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"}`;
       report(`Backup download requested for ${subject} with reading progress, history, preferences, and notes. Check that the file was saved before removing any original copies.`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : "The backup could not be created.";
-      if (book && !reason.includes(`“${book.title}”`)) report(`Could not back up “${book.title}”. ${reason}`);
+      if (book && !reason.includes(`“${title}”`)) report(`Could not back up “${title}”. ${reason}`);
       else if (!book && books.length > 1) report(`${reason} To save individual titles with their reading data, choose “Back up book” on each card.`);
       else report(reason);
     } finally {
@@ -401,14 +420,15 @@ export default function App() {
   }, [refresh]);
 
   const handleToggleFinish = async (book: BookRecord) => {
+    const title = bookTitleOrFallback(book.title);
     let message: string;
     try {
       const saved = await toggleManualFinish(book);
-      if (!saved) message = `“${book.title}” changed or was removed in another tab. Finish status was not updated.`;
-      else if (book.manuallyFinished) message = `Removed the finish mark from “${book.title}”.`;
-      else message = `“${book.title}” marked as finished.`;
+      if (!saved) message = `“${title}” changed or was removed in another tab. Finish status was not updated.`;
+      else if (book.manuallyFinished) message = `Removed the finish mark from “${title}”.`;
+      else message = `“${title}” marked as finished.`;
     } catch {
-      setMessage(`Could not save the finish status for “${book.title}”. Try again.`);
+      setMessage(`Could not save the finish status for “${title}”. Try again.`);
       return;
     }
     await refresh().catch(() => { message += " Reload to see the latest library."; });
@@ -416,10 +436,11 @@ export default function App() {
   };
 
   const handleDelete = useCallback(async (book: BookRecord) => {
-    if (!window.confirm(`Remove “${book.title}” and its local notes?`)) return;
+    const title = bookTitleOrFallback(book.title);
+    if (!window.confirm(`Remove “${title}” and its local notes?`)) return;
     const result = await removeBook(book);
     if (result === "missing") setMessage(REMOVED_BOOK);
-    else if (result === "replaced") setMessage(`“${book.title}” was replaced in another tab. Nothing was deleted.`);
+    else if (result === "replaced") setMessage(`“${title}” was replaced in another tab. Nothing was deleted.`);
     else setMessage("");
     await refresh();
   }, [refresh, setMessage]);
@@ -438,7 +459,7 @@ export default function App() {
         book={book}
         draftReview={draftReview}
         onInterrupted={changes => {
-          const copies = changes.map(draft => ({ id: crypto.randomUUID(), title: book.title, selection, draft }));
+          const copies = changes.map(draft => ({ id: crypto.randomUUID(), title: bookTitleOrFallback(book.title), selection, draft }));
           setInterrupted(rows => [...copies, ...rows]);
         }}
         onBack={(message) => {
@@ -647,6 +668,9 @@ function LibraryView({
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [librarySort, setLibrarySort] = useState<LibrarySort>("recent");
   const discovery = useRef<HTMLDialogElement>(null);
+  const discoverButton = useRef<HTMLButtonElement>(null);
+  const discoveryOpener = useRef<HTMLButtonElement>(null);
+  const closeDiscoveryButton = useRef<HTMLButtonElement>(null);
   const [failedDownload, setFailedDownload] = useState<CatalogBook>();
   const [catalogImporting, setCatalogImporting] = useState("");
   const [catalogMessage, setCatalogMessage] = useState("");
@@ -655,14 +679,16 @@ function LibraryView({
     const progress = legacyPageProgress(book);
     return progress === undefined ? book : { ...book, progress };
   }), [storedBooks]);
+  // The stored title is part of bookCopyKey. Use a label for legacy blanks
+  // without changing the records passed back to storage.
   const visibleBooks = useMemo(() => {
     const needle = libraryQuery.trim().toLocaleLowerCase();
     const filtered = books.filter((book) => {
-      if (needle && !`${book.title} ${book.author}`.toLocaleLowerCase().includes(needle)) return false;
+      if (needle && !`${bookTitleOrFallback(book.title)} ${book.author}`.toLocaleLowerCase().includes(needle)) return false;
       return libraryFilter === "all" || readingStatus(book) === libraryFilter;
     });
     return [...filtered].sort((left, right) => {
-      if (librarySort === "title") return left.title.localeCompare(right.title);
+      if (librarySort === "title") return bookTitleOrFallback(left.title).localeCompare(bookTitleOrFallback(right.title));
       if (librarySort === "author") return left.author.localeCompare(right.author);
       if (librarySort === "progress") return right.progress - left.progress;
       return right.lastOpenedAt - left.lastOpenedAt;
@@ -684,8 +710,20 @@ function LibraryView({
     undefined,
   );
   const featured = latest("reading") ?? latest("unread") ?? latest("finished");
+  const featuredTitle = featured && bookTitleOrFallback(featured.title);
   const readingAction = inProgress ? "Resume reading" : finished === books.length ? "Reopen book" : "Start reading";
-  const showDiscover = (id?: string) => {
+
+  useLayoutEffect(() => {
+    const dialog = discovery.current;
+    if (!dialog?.open || catalogImporting || !catalogMessage) return;
+    // Disabling the import button can drop focus. Leave a reader who moved to Details there.
+    if (document.activeElement === document.body || document.activeElement === dialog) {
+      closeDiscoveryButton.current?.focus();
+    }
+  }, [catalogImporting, catalogMessage]);
+
+  const showDiscover = (opener: HTMLButtonElement, id?: string) => {
+    discoveryOpener.current = opener;
     setCatalogMessage("");
     setFailedDownload(undefined);
     const dialog = discovery.current!;
@@ -725,7 +763,7 @@ function LibraryView({
       <header className="library-header">
         <Brand />
         <div className="library-actions">
-          <button className="secondary-button" type="button" onClick={() => showDiscover()}>
+          <button ref={discoverButton} className="secondary-button" type="button" onClick={event => showDiscover(event.currentTarget)}>
             <Icon name="compass" /> Discover
           </button>
           {canInstall && (
@@ -777,13 +815,13 @@ function LibraryView({
           <section className="reading-banner" aria-label="Featured book">
             <div className="banner-copy">
               <p className="eyebrow"><Icon name="open" />{inProgress ? "Currently reading" : finished === books.length ? "Read again" : "Up next"}</p>
-              <h1 title={featured.title}>{featured.title}</h1>
+              <h1 title={featuredTitle}>{featuredTitle}</h1>
               <p className="byline">{featured.author}</p>
               {inProgress > 0 && <div className="banner-progress">
                 <div className="progress-track"><span style={{ width: `${featured.progress * 100}%` }} /></div>
                 <span>{Math.round(featured.progress * 100)}% read</span>
               </div>}
-              <button className="primary-button" type="button" aria-label={`${readingAction} — ${featured.title}`} onClick={() => onOpen(featured)}>
+              <button className="primary-button" type="button" aria-label={`${readingAction} — ${featuredTitle}`} onClick={() => onOpen(featured)}>
                 {readingAction} <Icon name="arrow" />
               </button>
             </div>
@@ -817,11 +855,11 @@ function LibraryView({
           <section aria-label="Starter shelf">
             <div className="shelf-heading">
               <h2>Discover a classic</h2>
-              <button className="text-button" type="button" onClick={() => showDiscover()}>Browse all <Icon name="arrow" /></button>
+              <button className="text-button" type="button" onClick={event => showDiscover(event.currentTarget)}>Browse all <Icon name="arrow" /></button>
             </div>
             <div className="classic-shelf">
               {FREE_BOOKS.map((item, index) => (
-                <button type="button" key={item.id} onClick={() => showDiscover(item.id)} aria-label={`Discover ${item.title}`}>
+                <button type="button" key={item.id} onClick={event => showDiscover(event.currentTarget, item.id)} aria-label={`Discover ${item.title}`}>
                   <ClassicArt index={index} />
                   <strong title={item.title}>{item.title}</strong><span>{item.author}</span>
                 </button>
@@ -868,6 +906,13 @@ function LibraryView({
       </main>
       <dialog className="discovery-dialog" ref={discovery} aria-labelledby="discovery-title"
         onCancel={event => { if (catalogImporting) event.preventDefault(); }}
+        onClose={event => {
+          // Native focus restoration runs before this queued event. The first import removes the starter shelf.
+          const dialog = event.currentTarget;
+          if (dialog.open || (document.activeElement !== document.body && !dialog.contains(document.activeElement))) return;
+          const opener = discoveryOpener.current;
+          (opener?.isConnected ? opener : discoverButton.current)?.focus();
+        }}
         onClick={event => {
           if (event.target === event.currentTarget && !catalogImporting) discovery.current?.close();
         }}>
@@ -877,7 +922,7 @@ function LibraryView({
               <p className="eyebrow"><Icon name="compass" />Public domain</p>
               <h2 id="discovery-title">Discover a classic</h2>
             </div>
-            <button className="icon-button" type="button" disabled={!!catalogImporting} onClick={() => discovery.current?.close()} aria-label="Close discovery"><Icon name="close" /></button>
+            <button ref={closeDiscoveryButton} className="icon-button" type="button" disabled={!!catalogImporting} onClick={() => discovery.current?.close()} aria-label="Close discovery"><Icon name="close" /></button>
           </div>
           <div className="discovery-grid">
             {FREE_BOOKS.map((item, index) => (
@@ -919,11 +964,12 @@ function ShelfCover({ book }: { book: BookRecord }) {
   const coverUrl = useCoverUrl(book);
   const [failedUrl, setFailedUrl] = useState<string>();
   if (coverUrl && coverUrl !== failedUrl) return <img src={coverUrl} alt="" onError={() => setFailedUrl(coverUrl)} />;
-  const classic = FREE_BOOKS.findIndex(item => item.title === book.title && item.author === book.author);
+  const title = bookTitleOrFallback(book.title);
+  const classic = FREE_BOOKS.findIndex(item => item.title === title && item.author === book.author);
   if (classic !== -1) return <ClassicArt index={classic} />;
   return (
-    <div aria-hidden="true" className={`generated-cover cloth-${book.title.length % 4}`}>
-      <Icon name="ornament" /><span>{book.title}</span><small>{book.author}</small>
+    <div aria-hidden="true" className={`generated-cover cloth-${title.length % 4}`}>
+      <Icon name="ornament" /><span>{title}</span><small>{book.author}</small>
     </div>
   );
 }
@@ -937,6 +983,7 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
   onToggleFinish: (book: BookRecord) => Promise<void>;
   onDelete: () => void;
 }) {
+  const title = bookTitleOrFallback(book.title);
   const sourceUrl = useSourceUrl(book);
   const statusId = useId();
   const backupId = useId();
@@ -947,12 +994,12 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
   const position = book.manuallyFinished ? `Saved at ${percent}%` : book.progress ? `${percent}% complete` : "Ready to read";
   return (
     <article className="book-card">
-      <button className="book-open" type="button" onClick={onOpen} aria-label={`Open ${book.title}`} aria-describedby={statusId}>
+      <button className="book-open" type="button" onClick={onOpen} aria-label={`Open ${title}`} aria-describedby={statusId}>
         <div className="book-cover">
           <ShelfCover book={book} />
         </div>
         <div className="book-copy">
-          <strong title={book.title}>{book.title}</strong>
+          <strong title={title}>{title}</strong>
           <span title={book.author}>{book.author}</span>
           <div className="progress-track" aria-hidden="true">
             <span style={{ width: `${percent}%` }} />
@@ -962,7 +1009,7 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
       </button>
       <div className="book-buttons">
         {(!finished || book.manuallyFinished) && (
-          <button className="secondary-button book-finish" type="button" title={action} aria-label={`${action} — ${book.title}`}
+          <button className="secondary-button book-finish" type="button" title={action} aria-label={`${action} — ${title}`}
             aria-disabled={saving} onClick={async () => {
               if (saving) return;
               setSaving(true);
@@ -972,7 +1019,7 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
             <Icon name={book.manuallyFinished ? "return" : "check"} /><span>{action}</span>
           </button>
         )}
-        <button className="secondary-button" type="button" title="Back up book" aria-label={`Back up book — ${book.title}`}
+        <button className="secondary-button" type="button" title="Back up book" aria-label={`Back up book — ${title}`}
           aria-describedby={backupNotice ? backupId : undefined}
           aria-disabled={backupDisabled} onClick={() => { if (!backupDisabled) onBackup(); }}>
           <Icon name="backup" /><span className="visually-hidden">Back up book</span>
@@ -981,11 +1028,11 @@ function BookCard({ book, onOpen, onBackup, backupDisabled, backupNotice, onTogg
       {backupNotice && <div id={backupId}>{backupNotice}</div>}
       <div className="card-actions">
         {sourceUrl && (
-          <a className="icon-button" href={sourceUrl} download={`${safeFileName(book.title)}.epub`} aria-label={`Download original ${book.title}`}>
+          <a className="icon-button" href={sourceUrl} download={`${safeFileName(title)}.epub`} aria-label={`Download original ${title}`}>
             <Icon name="download" />
           </a>
         )}
-        <button className="icon-button" type="button" onClick={onDelete} aria-label={`Remove ${book.title}`}><Icon name="trash" /></button>
+        <button className="icon-button" type="button" onClick={onDelete} aria-label={`Remove ${title}`}><Icon name="trash" /></button>
       </div>
     </article>
   );
@@ -1018,8 +1065,11 @@ type ReaderViewProps = {
   draftReview: React.ReactNode;
 };
 
+// Match the .reader-panel overlay breakpoint in styles.css.
+const panelOverlaysPage = () => window.matchMedia?.("(max-width: 720px)").matches ?? false;
+
 function ReaderView(props: ReaderViewProps) {
-  const [panel, setPanel] = useState<ReaderPanel>("toc");
+  const [panel, setPanel] = useState<ReaderPanel>(() => panelOverlaysPage() ? null : "toc");
   return <ReaderSession key={bookCopyKey(props.book)} {...props} panel={panel} setPanel={setPanel} />;
 }
 
@@ -1042,6 +1092,8 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   // The session starts before Readium loads preferences. Use the same page for
   // both even if another window turns a page in between. Restores remount us.
   const [book] = useState(opened);
+  const bookTitle = bookTitleOrFallback(book.title);
+  const contentsButton = useRef<HTMLButtonElement>(null);
   const navigatorContainer = useRef<HTMLDivElement>(null);
   const navigatorRef = useRef<EpubNavigator | null>(null);
   const publicationRef = useRef<Publication | null>(null);
@@ -1063,10 +1115,12 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
   const pointerStart = useRef<{ id: number; x: number; y: number } | null>(null);
   const cancelSwipe = () => { pointerStart.current = null; };
   const readerInputHandlers = useRef<{
+    paginated: boolean;
     keyDown: (event: KeyboardEvent) => void;
     pointerDown: (event: SwipePointer) => void;
     pointerUp: (event: SwipePointer) => void;
   }>({
+    paginated: false,
     keyDown: () => undefined,
     pointerDown: () => undefined,
     pointerUp: () => undefined,
@@ -1252,7 +1306,8 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
         const initialPosition = openingLocator(book, publication) ?? positions[0];
         const wiredDocuments = new WeakSet<Document>();
         const bookBase = virtualBookBase(book.id);
-        const resources = new Set([...book.manifest.readingOrder, ...book.manifest.resources].map(item => item.href));
+        const chapterPaths = book.manifest.readingOrder.map(item => archivePathFromHref(item.href));
+        const resources = new Set([...chapterPaths, ...book.manifest.resources.map(item => archivePathFromHref(item.href))]);
         const openFootnote = async (anchor: HTMLAnchorElement, target: FootnoteTarget) => {
           let note;
           try {
@@ -1264,24 +1319,34 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
           }
           if (disposed || !anchor.isConnected || !anchor.ownerDocument.defaultView?.frameElement) return;
           if (note) setFootnote({ ...note, anchor });
-          else if (book.manifest.readingOrder.some(item => item.href === target.path)) {
-            goToHref(`${target.path}#${target.fragment}`);
+          else if (chapterPaths.includes(target.path)) {
+            goToHref(`${archiveHref(target.path)}#${target.fragment}`);
           }
         };
         const labelFrames = () => {
           navigatorContainer.current?.querySelectorAll("iframe").forEach((frame, index) => {
-            frame.title = `${book.title} — reading frame ${index + 1}`;
+            frame.title = `${bookTitle} — reading frame ${index + 1}`;
             const document = frame.contentDocument;
             if (!document || wiredDocuments.has(document)) return;
             wiredDocuments.add(document);
-            if (framePublicationPath(document.baseURI, bookBase) === book.manifest.readingOrder[0]?.href) {
-              repairMissingCover(document, book);
+            const chapter = framePublicationPath(document.baseURI, bookBase);
+            if (chapter && chapterPaths.includes(chapter)) {
+              const first = chapter === chapterPaths[0];
+              if (first) repairMissingCover(document, book);
+              repairChapterImages(document, book.id, chapter, first,
+                () => !disposed && frame.isConnected && frame.contentDocument === document);
             }
-            // Readium handles native scrolling, touch swipes and links inside the
-            // frame without going through our page or chapter controls.
+            // Touch action doesn't cross an iframe boundary. Let our pointer
+            // handlers turn pages once, while keeping vertical scroll and zoom.
+            document.documentElement.style.touchAction = "pan-y pinch-zoom";
+            document.addEventListener("touchstart", (event) => {
+              // Readium's window snapper saves the starting offset and reuses
+              // it when scrollLeft reaches zero, reopening a page too far in.
+              if (readerInputHandlers.current.paginated) event.stopPropagation();
+            }, { passive: true });
             document.addEventListener("wheel", () => markNavigation("frame"), { passive: true });
             document.addEventListener("touchmove", (event) => {
-              if (event.touches.length === 1) markNavigation("frame");
+              if (!readerInputHandlers.current.paginated && event.touches.length === 1) markNavigation("frame");
             }, { passive: true });
             document.addEventListener("keydown", (event) => readerInputHandlers.current.keyDown(event), true);
             document.addEventListener("pointerdown", (event) => readerInputHandlers.current.pointerDown(event), true);
@@ -1690,7 +1755,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     const base = virtualBookBase(book.id);
     for (const frame of navigatorRef.current?.pool?.currentFrames ?? []) {
       const page = frame?.iframe.contentDocument;
-      if (page?.body && framePublicationPath(page.baseURI, base) === locator.href) return page;
+      if (page?.body && framePublicationPath(page.baseURI, base) === archivePathFromHref(locator.href)) return page;
     }
   };
 
@@ -1836,6 +1901,15 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     if (link) navigateToLocator(link.locator);
   };
 
+  const selectChapter = (href: string, title?: string) => {
+    goToHref(href, title);
+    if (!panelOverlaysPage() || !navigatorRef.current) return;
+    // Readium resolves fragments within a reading-order resource.
+    if (!publicationRef.current?.readingOrder.findWithHref(href.split("#", 1)[0])) return;
+    setPanel(null);
+    contentsButton.current?.focus({ preventScroll: true });
+  };
+
   const progress = readingProgress(currentLocator?.locations, book.manifest.readingOrder.length);
   const rightToLeft = book.manifest.metadata.readingProgression === "rtl";
   const remainingMinutes = wordCount > 0 ? Math.max(1, Math.ceil((wordCount * (1 - progress)) / 225)) : 0;
@@ -1862,6 +1936,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     const turn = pageTurnForSwipe(event.clientX - start.x, event.clientY - start.y, rightToLeft);
     if (turn) turnPage(turn);
   };
+  readerInputHandlers.current.paginated = preferences?.flow === "paginated";
   readerInputHandlers.current.pointerDown = handlePointerDown;
   readerInputHandlers.current.pointerUp = handlePointerUp;
 
@@ -1870,12 +1945,12 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
       <header className="reader-header">
         <button className="icon-button" type="button" {...libraryButton} aria-label="Back to library"><Icon name="back" /></button>
         <div className="reader-title">
-          <strong>{book.title}</strong>
+          <strong>{bookTitle}</strong>
           <span hidden={writingNotebook}>{book.author}</span>
           <span id={notebookStatus} role="status">{writingNotebook && "Saving notebook changes…"}</span>
         </div>
         <div className="reader-tools" role="toolbar" aria-label="Reading tools">
-          <ToolButton icon="list" label="Contents" active={panel === "toc"} onClick={() => setPanel(panel === "toc" ? null : "toc")} />
+          <ToolButton ref={contentsButton} icon="list" label="Contents" active={panel === "toc"} onClick={() => setPanel(panel === "toc" ? null : "toc")} />
           <ToolButton icon="search" label="Search" active={panel === "search"} onClick={() => setPanel(panel === "search" ? null : "search")} />
           <ToolButton icon="note" label="Notes" active={panel === "notes"} onClick={() => setPanel(panel === "notes" ? null : "notes")} />
           <ToolButton icon="speaker" label="Listen" active={readAloudStatus !== "idle"} onClick={startReadAloud} />
@@ -1907,7 +1982,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
         {panel && (
           <aside className="reader-panel" aria-label={panelLabel(panel)}>
             <div className="panel-heading"><h2>{panelLabel(panel)}</h2><button className="icon-button" type="button" onClick={() => setPanel(null)} aria-label="Close panel"><Icon name="close" /></button></div>
-            {panel === "toc" && <TocPanel current={currentLocator?.href} items={book.manifest.toc} readingOrder={book.manifest.readingOrder} onNavigate={goToHref} />}
+            {panel === "toc" && <TocPanel current={currentLocator?.href} items={book.manifest.toc} readingOrder={book.manifest.readingOrder} onNavigate={selectChapter} />}
             {panel === "notes" && <NotesPanel annotations={annotations} stale={stale} notice={[deleteError, notice].filter(Boolean).join(" ")} onNavigate={(annotation) => {
               const locator = Locator.deserialize(annotation.locator);
               if (locator) navigateToLocator(locator);
@@ -1929,7 +2004,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
         >
           {loading && <LoadingScreen label="Preparing your book…" compact />}
           {error && <div className="reader-error" role="alert"><h2>This book could not be opened</h2><p>{error}</p><button className="secondary-button" type="button" {...libraryButton}>Return to library</button></div>}
-          <div ref={navigatorContainer} className="readium-container" role="region" aria-label={`Reading ${book.title}`} />
+          <div ref={navigatorContainer} className="readium-container" role="region" aria-label={`Reading ${bookTitle}`} />
           {preferences?.readingRuler && rulerY > 0 && <div className="reading-ruler" style={{ top: rulerY }} aria-hidden="true" />}
           {!loading && !error && (
             <>
@@ -2262,7 +2337,7 @@ function AnnotationCard({ book, annotation, onNavigate, edit, onDraftChange, onC
   const startEdit = () => setDraft(annotationDraft(annotation));
   const locator = Locator.deserialize(annotation.locator);
   const location = annotation.type === "bookmark" && locator && bookmarkLocation(book.manifest, locator);
-  const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${book.title}`, book.author, typeof locator?.title === "string" && locator.title].filter(Boolean).join(", ");
+  const citation = [annotation.quote ? `“${annotation.quote}”` : annotation.type === "bookmark" ? "Bookmark" : "Annotation", `— ${bookTitleOrFallback(book.title)}`, book.author, typeof locator?.title === "string" && locator.title].filter(Boolean).join(", ");
   if (draft) return <article className="annotation-card is-editing">
     <span className="annotation-type">Edit {annotation.type}</span>
     <textarea disabled={pending} value={draft.note} onChange={(event) => setDraft({ ...draft, note: event.target.value })} placeholder="Add a note" aria-label="Annotation note" />
@@ -2507,8 +2582,8 @@ function StorageBadge({ status, onPersist }: { status: StorageStatus; onPersist:
   return <button className="storage-badge" type="button" onClick={onPersist}><Icon name="shield" /><span><strong>Protect local library</strong><small aria-live="polite">{usage} · {status.notice ?? "request persistent storage"}</small></span></button>;
 }
 
-function ToolButton({ icon, label, active, onClick }: { icon: string; label: string; active: boolean; onClick: () => void }) {
-  return <button className="tool-button" type="button" aria-label={label} aria-pressed={active} onClick={onClick}><Icon name={icon} /><span>{label}</span></button>;
+function ToolButton({ ref, icon, label, active, onClick }: { ref?: React.Ref<HTMLButtonElement>; icon: string; label: string; active: boolean; onClick: () => void }) {
+  return <button ref={ref} className="tool-button" type="button" aria-label={label} aria-pressed={active} onClick={onClick}><Icon name={icon} /><span>{label}</span></button>;
 }
 
 function Brand() {
@@ -2728,8 +2803,8 @@ function relativeTime(timestamp: number) {
   return `${years} ${years === 1 ? "year" : "years"} ago`;
 }
 
-async function chapterBody(bookId: string, path: string) {
-  const record = await db.resources.get([bookId, path]);
+async function chapterBody(bookId: string, href: string) {
+  const record = await db.resources.get([bookId, archivePathFromHref(href)]);
   if (!record || !record.mediaType.includes("html")) return;
   const document = new DOMParser().parseFromString(await record.blob.text(), record.mediaType as DOMParserSupportedType);
   document.querySelectorAll("script, style, nav").forEach((element) => element.remove());
@@ -2760,6 +2835,12 @@ async function consumeSharedEpubs() {
     await cache.delete(request);
   }
   return files;
+}
+
+function backupTitles(names: string[]) {
+  const titles = names.slice(0, 3).map(name => `“${name.length > 100 ? name.slice(0, 100) + "…" : name}”`);
+  const more = names.length > titles.length ? ` and ${names.length - titles.length} more` : "";
+  return titles.join(", ") + more;
 }
 
 function downloadBlob(blob: Blob, name: string) {

@@ -1,3 +1,4 @@
+import { db } from "./db";
 import { virtualBookBase, virtualResourceUrl } from "./paths";
 import type { BookRecord } from "./types";
 
@@ -9,6 +10,13 @@ function markedAsCover(element: Element) {
     if (type?.split(/\s+/).includes("cover") || node.getAttribute("role") === "doc-cover") return true;
   }
   return false;
+}
+
+export function isCoverImage(image: Element, imageUrl: string | null) {
+  return markedAsCover(image)
+    || /\bcover\b/i.test(image.getAttribute("alt") || "")
+    || /(?:^|[/_.-])cover(?:[_.-]|$)/i.test(image.ownerDocument.baseURI)
+    || /(?:^|[/_.-])cover(?:[_.-]|$)/i.test(imageUrl || "");
 }
 
 // Only called for the first spine item. Keep changes in the rendered frame,
@@ -28,11 +36,10 @@ export function repairMissingCover(page: Document, book: CoverBook) {
   // referenced image failed. Never replace it with the book title.
   if (svg && (image.parentNode !== svg || svg.querySelector(":scope > :not(image, title, desc)"))) return;
   const target = svg ?? image;
-  const isCover = markedAsCover(image)
-    || /\bcover\b/i.test(image.getAttribute("alt") || "")
-    || /(?:^|[/_.-])cover(?:[_.-]|$)/i.test(page.baseURI)
-    || /(?:^|[/_.-])cover(?:[_.-]|$)/i.test(image.getAttribute("src") || "");
-  if (!isCover) return;
+  const imageUrl = svg
+    ? image.getAttribute("href") ?? image.getAttributeNS("http://www.w3.org/1999/xlink", "href")
+    : image.getAttribute("src");
+  if (!isCoverImage(image, imageUrl)) return;
 
   const showTitle = () => {
     if (!target.isConnected) return;
@@ -54,24 +61,53 @@ export function repairMissingCover(page: Document, book: CoverBook) {
     target.replaceWith(card);
   };
 
-  const recover = () => {
+  // A Readium blob frame can miss the service worker even when the original
+  // image is intact. Retry with the imported bytes, keeping the frame's markup.
+  const loadStored = async (path: string, element: Element) => {
+    const resource = await db.resources.get([book.id, path]).catch(() => undefined);
+    if (!target.isConnected || !resource?.mediaType.startsWith("image/")) return false;
+    // Bind the URL to this frame so closing it also releases pending loads.
+    const urls = page.defaultView?.URL ?? URL;
+    const url = urls.createObjectURL(resource.blob);
+    return new Promise<boolean>(resolve => {
+      const finish = (event: Event) => {
+        element.removeEventListener("load", finish);
+        element.removeEventListener("error", finish);
+        urls.revokeObjectURL(url);
+        resolve(event.type === "load");
+      };
+      element.addEventListener("load", finish);
+      element.addEventListener("error", finish);
+      element.removeAttribute("srcset");
+      element.setAttribute(element.localName === "image" ? "href" : "src", url);
+    });
+  };
+
+  const recover = async () => {
     if (!target.isConnected) return;
     // Ignore metadata inside the illustration, but preserve prose and captions.
     const copy = body.cloneNode(true) as HTMLElement;
     copy.querySelectorAll("svg, style").forEach(node => node.remove());
     if (copy.textContent.trim() || body.querySelectorAll("img, svg").length !== 1) return;
-    const path = book.coverPath;
-    const source = path && virtualResourceUrl(book.id, path);
-    if (!source || !source.startsWith(virtualBookBase(book.id)) || source === original) {
-      showTitle();
-      return;
+    const base = virtualBookBase(book.id);
+    let originalPath: string | undefined;
+    if (original?.startsWith(base)) {
+      try {
+        originalPath = decodeURIComponent(original.slice(base.length).split(/[?#]/, 1)[0]);
+      } catch { /* Invalid escapes cannot identify an imported image. */ }
+      if (originalPath && await loadStored(originalPath, image)) return;
     }
-    const cover = page.createElement("img");
-    cover.alt = book.title;
-    cover.style.cssText = "display:block; margin:auto; width:auto; height:auto; max-width:100%; max-height:90vh";
-    cover.addEventListener("load", () => target.replaceWith(cover), { once: true });
-    cover.addEventListener("error", showTitle, { once: true });
-    cover.src = source;
+    const path = book.coverPath;
+    if (path && path !== originalPath && virtualResourceUrl(book.id, path).startsWith(base)) {
+      const cover = page.createElement("img");
+      cover.alt = book.title;
+      cover.style.cssText = "display:block; margin:auto; width:auto; height:auto; max-width:100%; max-height:90vh";
+      if (await loadStored(path, cover)) {
+        target.replaceWith(cover);
+        return;
+      }
+    }
+    showTitle();
   };
 
   // A frame can finish loading (including any errors) before Readium hands
@@ -79,9 +115,8 @@ export function repairMissingCover(page: Document, book: CoverBook) {
   // resources from this book with a detached image in the same frame.
   let original: string | undefined;
   if (svg) {
-    const href = image.getAttribute("href") || image.getAttributeNS("http://www.w3.org/1999/xlink", "href");
-    if (!href || !URL.canParse(href, page.baseURI)) return;
-    original = new URL(href, page.baseURI).href;
+    if (!imageUrl || !URL.canParse(imageUrl, page.baseURI)) return;
+    original = new URL(imageUrl, page.baseURI).href;
     if (!original.startsWith(virtualBookBase(book.id))) return;
     const probe = page.createElement("img");
     probe.addEventListener("error", recover, { once: true });
