@@ -3,7 +3,7 @@ import Dexie from "dexie";
 import { Locator } from "@readium/shared";
 import { isAnnotationType, isReadableLocator } from "./annotation-validation";
 import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, sameSource, TYPEFACES, withScreenReaderLayout } from "./db";
-import { bookTitleOrFallback, hasMissingChapter, importEpub } from "./epub";
+import { bookTitleOrFallback, checkBackupChapters, importEpub } from "./epub";
 import { decodeUtf8 } from "./import-text";
 import { legacyPageProgress } from "./navigation";
 import { archiveHref } from "./paths";
@@ -121,10 +121,13 @@ export async function createLibraryBackup(selected?: BookRecord) {
 
   const files: Record<string, Uint8Array> = {};
   const missingChapterTitles: string[] = [];
+  const uncheckedChapterTitles: string[] = [];
   for (const { state, blob } of snapshot) {
     const source = new Uint8Array(await readBlob(blob));
     files[state.source] = source;
-    if (hasMissingChapter(source)) missingChapterTitles.push(state.book.title);
+    const chapters = checkBackupChapters(source);
+    if (chapters === "missing") missingChapterTitles.push(state.book.title);
+    if (chapters === "unchecked") uncheckedChapterTitles.push(state.book.title);
   }
   files["backup.json"] = new Uint8Array(encodedManifest.buffer, encodedManifest.byteOffset, encodedManifest.byteLength);
   const archive = zipSync(files, { level: 0 });
@@ -139,6 +142,7 @@ export async function createLibraryBackup(selected?: BookRecord) {
     name: `better-epub-${scope}-${date}.betterepub-backup`,
     bookCount: snapshot.length,
     missingChapterTitles,
+    uncheckedChapterTitles,
   };
 }
 

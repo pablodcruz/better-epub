@@ -327,14 +327,21 @@ export default function App() {
     try {
       const backup = await createLibraryBackup(book);
       downloadBlob(backup.blob, backup.name);
-      const affected = backup.missingChapterTitles;
-      if (affected.length) {
-        const titles = affected.slice(0, 3).map(name => `“${name.length > 100 ? name.slice(0, 100) + "…" : name}”`);
-        const more = affected.length > titles.length ? ` and ${affected.length - titles.length} more` : "";
-        const separate = affected.length < backup.bookCount
-          ? " Choose “Back up book” on each unaffected title to save it separately."
-          : "";
-        report(`Backup download requested. Better ePub cannot restore this backup because ${titles.join(", ")}${more} ${affected.length === 1 ? "is" : "are"} missing a required chapter. Keep your originals and the reading data on this device.${separate}`);
+      const { missingChapterTitles: missing, uncheckedChapterTitles: unchecked, bookCount } = backup;
+      if (missing.length || unchecked.length) {
+        const notice = ["Backup download requested."];
+        if (missing.length) {
+          notice.push(`Better ePub cannot restore this backup because ${backupTitles(missing)} ${missing.length === 1 ? "is" : "are"} missing a required chapter.`);
+        }
+        if (unchecked.length) {
+          notice.push(`Better ePub could not check required chapters in ${backupTitles(unchecked)}.`);
+          if (!missing.length) notice.push("This backup may not restore.");
+        }
+        notice.push("Keep your originals and the reading data on this device.");
+        if (missing.length + unchecked.length < bookCount) {
+          notice.push("Choose “Back up book” on each unaffected title to save it separately.");
+        }
+        report(notice.join(" "));
         return;
       }
       const subject = book ? `“${title}”` : `${backup.bookCount} ${backup.bookCount === 1 ? "book" : "books"}`;
@@ -2828,6 +2835,12 @@ async function consumeSharedEpubs() {
     await cache.delete(request);
   }
   return files;
+}
+
+function backupTitles(names: string[]) {
+  const titles = names.slice(0, 3).map(name => `“${name.length > 100 ? name.slice(0, 100) + "…" : name}”`);
+  const more = names.length > titles.length ? ` and ${names.length - titles.length} more` : "";
+  return titles.join(", ") + more;
 }
 
 function downloadBlob(blob: Blob, name: string) {

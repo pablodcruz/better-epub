@@ -279,18 +279,31 @@ it("reports a declined or unavailable manual request and ignores late status aft
 const libraryBackup = () => Array.from(document.querySelectorAll<HTMLButtonElement>(".library-actions button"))
   .find(item => item.textContent?.trim() === "Backup")!;
 
-async function addBackupSources() {
-  for (const { id } of [book, other]) {
+function backupSource(title: string, linear = "no") {
+  const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
+  const bytes = (text: string) => new ByteArray(Buffer.from(text));
+  return zipSync({
+    "OPS/book.xml": bytes(`<package><metadata><title>${title}</title></metadata>
+      <manifest><item id="first" href="Opening%20%231.xhtml"/><item id="extra" href="missing.xhtml"/></manifest>
+      <spine><itemref idref="first"/><itemref idref="extra" linear="${linear}"/></spine></package>`),
+    "META-INF/container.xml": bytes('<container><rootfile full-path="OPS/book.xml"/></container>'),
+    "OPS/Opening #1.xhtml": bytes("<html><body>Opening</body></html>"),
+  });
+}
+
+async function addBackupSources(first = backupSource(book.title), second = backupSource(other.title)) {
+  for (const [bookId, data] of [[book.id, first], [other.id, second]] as const) {
     await storage.db.resources.add({
-      bookId: id, path: "__source__.epub", mediaType: "application/epub+zip",
-      blob: new NodeBlob([id]) as unknown as Blob,
+      bookId, path: "__source__.epub", mediaType: "application/epub+zip",
+      blob: new NodeBlob([data]) as unknown as Blob,
     });
   }
 }
 
 it("backs up a finished book from its card and keeps the full backup and original EPUB available", async () => {
   const downloads = captureDownloads();
-  await addBackupSources();
+  const original = backupSource(book.title);
+  await addBackupSources(original);
   await storage.db.books.put({ ...book, importRevision: "new", progress: 1 });
   await act(refresh);
   await act(async () => { await storage.db.resources.count(); });
@@ -308,7 +321,7 @@ it("backs up a finished book from its card and keeps the full backup and origina
   expect(downloads[0].name).toMatch(/^better-epub-book-First-.*\.betterepub-backup$/);
   const single = unzipSync(new Uint8Array(await downloads[0].arrayBuffer()));
   expect(Object.keys(single)).toEqual(["books/selected.epub", "backup.json"]);
-  expect(strFromU8(single["books/selected.epub"])).toBe(book.id);
+  expect(single["books/selected.epub"]).toEqual(original);
 
   await act(async () => {
     libraryBackup().click();
@@ -321,25 +334,11 @@ it("backs up a finished book from its card and keeps the full backup and origina
   expect(action).not.toHaveAttribute("aria-describedby");
 });
 
-it("warns on the shelf and card without withholding a download for a book missing a required chapter", async () => {
+it.each(["missing", "unchecked"])("warns on the shelf and card without withholding a download for a %s chapter", async kind => {
   const downloads = captureDownloads();
-  const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
-  const bytes = (text: string) => new ByteArray(Buffer.from(text));
-  const source = (title: string, linear: string) => zipSync({
-    "OPS/book.xml": bytes(`<package><metadata><title>${title}</title></metadata>
-      <manifest><item id="first" href="Opening%20%231.xhtml"/><item id="extra" href="missing.xhtml"/></manifest>
-      <spine><itemref idref="first"/><itemref idref="extra" linear="${linear}"/></spine></package>`),
-    "META-INF/container.xml": bytes('<container><rootfile full-path="OPS/book.xml"/></container>'),
-    "OPS/Opening #1.xhtml": bytes("<html><body>Opening</body></html>"),
-  });
-  const original = source(book.title, "yes");
-  const healthy = source(other.title, "no");
-  for (const [bookId, data] of [[book.id, original], [other.id, healthy]] as const) {
-    await storage.db.resources.add({
-      bookId, path: "__source__.epub", mediaType: "application/epub+zip",
-      blob: new NodeBlob([data]) as unknown as Blob,
-    });
-  }
+  const original = kind === "missing" ? backupSource(book.title, "yes") : zipSync({});
+  const healthy = backupSource(other.title);
+  await addBackupSources(original, healthy);
   const download = async (trigger: HTMLButtonElement) => {
     const count = downloads.length;
     await act(async () => {
@@ -349,10 +348,14 @@ it("warns on the shelf and card without withholding a download for a book missin
     return unzipSync(new Uint8Array(await downloads[count].arrayBuffer()));
   };
   const status = shelf()?.querySelector("[role=status]");
-  const warning = /download requested.*cannot restore.*First.*missing a required chapter.*keep your originals/i;
+  const warning = kind === "missing"
+    ? /download requested.*cannot restore.*First.*missing a required chapter.*keep your originals/i
+    : /download requested.*could not check required chapters.*First.*may not restore.*keep your originals/i;
   const all = await download(libraryBackup());
   expect(status).toHaveTextContent(warning);
   expect(status).toHaveTextContent(/Back up book.*separately/);
+  expect(status).not.toHaveTextContent(/Other|before removing/);
+  if (kind === "unchecked") expect(status).not.toHaveTextContent(/cannot restore|missing/);
   expect(all["books/selected.epub"]).toEqual(original);
   expect(all["books/other.epub"]).toEqual(healthy);
 
@@ -362,9 +365,24 @@ it("warns on the shelf and card without withholding a download for a book missin
   expect(status).toHaveTextContent(warning);
   expect(status).not.toHaveTextContent(/Back up book|before removing/);
   expect(action).toHaveAccessibleDescription(warning);
+  if (kind === "unchecked") expect(status).not.toHaveTextContent(/cannot restore|missing/);
   await download(button("Back up book — Other")!);
   expect(status).toHaveTextContent(/Backup download requested for “Other”.*Check that the file was saved/);
-  expect(status).not.toHaveTextContent(/cannot restore/);
+  expect(status).not.toHaveTextContent(/cannot restore|could not check/);
+});
+
+it("distinguishes missing chapters from unchecked titles in one backup", async () => {
+  const downloads = captureDownloads();
+  await storage.db.books.put({ ...other, title: "   " });
+  await addBackupSources(backupSource(book.title, "yes"), zipSync({}));
+  await act(async () => {
+    libraryBackup().click();
+    await vi.waitFor(() => expect(downloads).toHaveLength(1));
+  });
+  const status = shelf()?.querySelector("[role=status]");
+  expect(status).toHaveTextContent(/cannot restore.*“First” is missing a required chapter.*could not check required chapters in “Untitled book”/);
+  expect(status).not.toHaveTextContent(/may not restore|Back up book|before removing/);
+  expect((await storage.db.books.get(other.id))?.title).toBe("   ");
 });
 
 it.each([

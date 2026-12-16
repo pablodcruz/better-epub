@@ -110,6 +110,28 @@ describe("library backup", () => {
     expect(changed).not.toHaveBeenCalled();
   });
 
+  it.each(["META-INF/container.xml", "OPS/package.opf"])("reports an unchecked book when %s exceeds 4 MiB", async path => {
+    const { states, archive, expectLocalIntact, note } = await pair();
+    const files = unzipSync(new Uint8Array(await archive().arrayBuffer()));
+    const chapters = unzipSync(files[states[0].source]);
+    const xml = strFromU8(chapters[path]);
+    chapters[path] = new Uint8Array(strToU8(xml.padEnd(4 * 1024 * 1024 + 1)));
+    const original = zipSync(chapters);
+    await db.resources.update(["first", "__source__.epub"], {
+      blob: new NodeBlob([original]) as unknown as Blob,
+    });
+    const backup = await createLibraryBackup();
+    expect(backup.uncheckedChapterTitles).toEqual(["Backup Book"]);
+    expect(backup.missingChapterTitles).toEqual([]);
+    const exported = unzipSync(new Uint8Array(backup.bytes));
+    expect(exported[states[0].source]).toEqual(original);
+    expect(JSON.parse(strFromU8(exported["backup.json"])).books).toMatchObject([{
+      book: { progress: 0.73 }, annotations: [note], preferences: { theme: "night" },
+      sessions: [{ id: "local-session" }],
+    }]);
+    await expectLocalIntact();
+  });
+
   it("round-trips source books, reading state, notes, and preferences", async () => {
     const sourceFile = makeEpub();
     const sourceBytes = await sourceFile.arrayBuffer();

@@ -126,17 +126,17 @@ function readSpine(packageDocument: XMLDocument, packagePath: string, files: { h
 
 // Earlier imports silently skipped missing chapters, so the saved reading
 // order alone cannot tell us whether restore will reject the original EPUB.
-export function hasMissingChapter(source: Uint8Array) {
+export function checkBackupChapters(source: Uint8Array): "complete" | "missing" | "unchecked" {
   try {
     // The package can precede the container and need not use an .opf suffix.
     // Inflate only the two XML documents and check chapter paths by directory.
     const { files, paths } = unzipEpub(source, CONTAINER_PATH);
     const path = readPackagePath(files);
     const { files: packageFiles } = unzipEpub(source, path);
-    return !!readSpine(readXml(packageFiles, path), path, paths).missing;
+    return readSpine(readXml(packageFiles, path), path, paths).missing ? "missing" : "complete";
   } catch {
     // An inconclusive check must never prevent saving the original bytes.
-    return false;
+    return "unchecked";
   }
 }
 
