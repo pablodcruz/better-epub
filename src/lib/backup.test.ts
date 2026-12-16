@@ -11,7 +11,7 @@ import { getWeeklyReadingMinutes } from "./reading-session";
 import { createAnnotationDownloads, importAnnotations } from "./annotations";
 import type { BookRecord } from "./types";
 
-function makeEpub(identifier = "backup-book", title = "Backup Book", preface = false) {
+function makeEpub(identifier = "backup-book", title = "Backup Book", preface = false, chapter = "chapter.xhtml") {
   const ByteArray = zipSync({}).constructor as Uint8ArrayConstructor;
   const toBytes = (value: string) => new ByteArray(Buffer.from(value));
   const firstItem = preface ? '<item id="first" href="first.xhtml" media-type="application/xhtml+xml" />' : "";
@@ -19,9 +19,9 @@ function makeEpub(identifier = "backup-book", title = "Backup Book", preface = f
   const files = {
     mimetype: toBytes("application/epub+zip"),
     "META-INF/container.xml": toBytes(`<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OPS/package.opf" media-type="application/oebps-package+xml" /></rootfiles></container>`),
-    "OPS/package.opf": toBytes(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier>${identifier}</dc:identifier><dc:title>${title}</dc:title><dc:creator>Reader</dc:creator></metadata><manifest>${firstItem}<item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml" /></manifest><spine>${firstRef}<itemref idref="chapter" /></spine></package>`),
+    "OPS/package.opf": toBytes(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier>${identifier}</dc:identifier><dc:title>${title}</dc:title><dc:creator>Reader</dc:creator></metadata><manifest>${firstItem}<item id="chapter" href="${encodeURIComponent(chapter)}" media-type="application/xhtml+xml" /></manifest><spine>${firstRef}<itemref idref="chapter" /></spine></package>`),
     ...(preface && { "OPS/first.xhtml": toBytes('<html xmlns="http://www.w3.org/1999/xhtml"><body>Preface</body></html>') }),
-    "OPS/chapter.xhtml": toBytes(`<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Keep every word.</p></body></html>`),
+    [`OPS/${chapter}`]: toBytes(`<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Keep every word.</p></body></html>`),
   };
   const archive = zipSync(files);
   const bytes = archive.buffer.slice(archive.byteOffset, archive.byteOffset + archive.byteLength) as ArrayBuffer;
@@ -690,6 +690,88 @@ describe("library backup", () => {
     expect(await review.confirm()).toBe(1);
     expect(await db.books.get("first")).toMatchObject({ ...incoming, progress });
     expect(await db.sessions.get("saved")).toEqual(session);
+  });
+
+  it.each([
+    { position: 1, saved: 0, expected: 0.25 },
+    { position: 2, saved: 0.75, expected: 0.75 },
+  ])("restores a legacy percent filename and keeps chapter $position and notes across transfers", async ({ position, saved, expected }) => {
+    const source = makeEpub("second-book", "Second Book", true, "100%_complete.xhtml");
+    const { archive, states, note } = await pair(false, source);
+    const { book } = states[1];
+    const order = book.manifest.readingOrder;
+    const href = "OPS/100%25_complete.xhtml";
+    expect(order[1].href).toBe(href);
+    // Older imports saved the literal ZIP path in the manifest and locators.
+    order[1].href = "OPS/100%_complete.xhtml";
+    book.progress = saved;
+    book.lastLocator = {
+      href: order[position - 1].href, type: order[position - 1].type,
+      locations: { position, progression: 0.5, totalProgression: (position - 1) / 2, fragments: ["place"] },
+    };
+    const locator = {
+      href: order[1].href, type: order[1].type, title: "Ending",
+      locations: { progression: 0.6, fragments: ["passage"] },
+      text: { before: "Keep ", highlight: "every", after: " word." },
+    };
+    const entry = { ...note, id: "saved-note", bookId: book.id, locator, quote: "every" };
+    const legacy = archive(false, [{ ...states[1], annotations: [entry] }]);
+    const restore = async (file: File) => {
+      using writes = vi.spyOn(db.resources, "bulkPut");
+      const review = await reviewLibraryBackup(file);
+      expect(review.books[0].incoming.progress).toBe(expected);
+      expect(await review.confirm()).toBe(1);
+      const restored = (await db.books.get(book.id))!;
+      expect(restored.manifest.readingOrder[1].href).toBe(href);
+      expect(restored.progress).toBe(expected);
+      expect(restored.lastLocator).toEqual({ ...book.lastLocator, href: position === 1 ? "OPS/first.xhtml" : href });
+      expect(await db.annotations.get(entry.id)).toMatchObject({ ...entry, locator: { ...locator, href } });
+      // Fake IndexedDB loses jsdom Blob contents. Check the actual write and
+      // supply those same bytes as a cloneable Node blob for the next export.
+      const original = writes.mock.calls[0][0].find(row => row.path === "__source__.epub")!;
+      const bytes = await original.blob.arrayBuffer();
+      expect(new Uint8Array(bytes)).toEqual(new Uint8Array(await source.arrayBuffer()));
+      await db.resources.update([book.id, original.path], { blob: new NodeBlob([bytes]) as unknown as Blob });
+      return restored;
+    };
+    const backup = await createLibraryBackup(await restore(legacy));
+    await db.delete();
+    await db.open();
+    await restore(new File([backup.bytes], backup.name));
+  });
+
+  it.each(["reordered", "wrong type", "different path"])("rolls back a legacy percent restore with a %s chapter", async mismatch => {
+    const { archive, states, expectLocalIntact } = await pair(false, makeEpub("second-book", "Second Book", true, "100%_complete.xhtml"));
+    const book = states[1].book;
+    const order = book.manifest.readingOrder;
+    order[1].href = "OPS/100%_complete.xhtml";
+    if (mismatch === "reordered") order.reverse();
+    if (mismatch === "wrong type") order[0].type = "text/html";
+    if (mismatch === "different path") order[0].href = "OPS/%66irst.xhtml";
+    book.progress = 0.75;
+    book.lastLocator = { href: "OPS/100%_complete.xhtml", type: "application/xhtml+xml", locations: { progression: 0.5 } };
+    const review = await reviewLibraryBackup(archive());
+    await expect(review.confirm()).rejects.toThrow(/reading order/);
+    await expectLocalIntact();
+  });
+
+  it("rejects a legacy percent path that is also another chapter's exact link", async () => {
+    const source = makeEpub("second-book", "Second Book", true, "100%2525_complete.xhtml");
+    const files = unzipSync(new Uint8Array(await source.arrayBuffer()));
+    const opf = "OPS/package.opf";
+    files[opf] = new Uint8Array(strToU8(strFromU8(files[opf]).replace("first.xhtml", "100%25_complete.xhtml")));
+    files["OPS/100%_complete.xhtml"] = files["OPS/first.xhtml"];
+    delete files["OPS/first.xhtml"];
+    const { archive, states, expectLocalIntact } = await pair(false, new File([new Uint8Array(zipSync(files))], source.name));
+    const order = states[1].book.manifest.readingOrder;
+    expect(order.map(link => link.href)).toEqual(["OPS/100%25_complete.xhtml", "OPS/100%2525_complete.xhtml"]);
+    const exact = archive();
+    order[1].href = order[0].href;
+    order[0].href = "OPS/100%_complete.xhtml";
+    const review = await reviewLibraryBackup(archive());
+    await expect(review.confirm()).rejects.toThrow(/reading order/);
+    await expectLocalIntact();
+    expect(await restoreLibraryBackup(exact)).toBe(2);
   });
 
   it("warns before losing or changing a saved page even when both copies show 50%", async () => {

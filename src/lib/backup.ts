@@ -6,7 +6,8 @@ import { bookCopyKey, db, DEFAULT_PREFERENCES, notifyLibraryChange, sameSource, 
 import { bookTitleOrFallback, hasMissingChapter, importEpub } from "./epub";
 import { decodeUtf8 } from "./import-text";
 import { legacyPageProgress } from "./navigation";
-import type { AnnotationRecord, BookRecord, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
+import { archiveHref } from "./paths";
+import type { AnnotationRecord, BookRecord, ManifestLinkJson, ReaderPreferencesRecord, ReadingSessionRecord } from "./types";
 import { unzipChecked } from "./zip-integrity";
 
 const BACKUP_FORMAT = "better-epub-backup";
@@ -171,19 +172,42 @@ async function readBackup(file: File, metadataOnly: boolean) {
   return { archive, manifest, text, stored };
 }
 
-function copyProgress({ book, reviewedProgress }: Pick<BackupBookState, "book" | "reviewedProgress">, imported?: BookRecord) {
+function copyProgress({ book, reviewedProgress }: Pick<BackupBookState, "book" | "reviewedProgress">) {
   const corrected = legacyPageProgress(book);
   if (corrected === undefined) return clamp(finiteNumber(book.progress, 0), 0, 1);
-
-  // Review does not parse EPUBs. Confirm the reviewed reading order against
-  // the embedded EPUB before replacing any local progress.
-  const order = book.manifest.readingOrder;
-  const actual = imported?.manifest.readingOrder;
-  if (actual && (actual.length !== order.length || order.some((link, i) =>
-    link.href !== actual[i].href || link.type !== actual[i].type))) {
-    throw new Error("The EPUB reading order does not match the backup, so the saved position is uncertain. Nothing was restored.");
-  }
   return reviewedProgress === true ? book.progress : corrected;
+}
+
+function readingOrderMismatch() {
+  return new Error("The EPUB reading order does not match the backup, so the saved position is uncertain. Nothing was restored.");
+}
+
+function chapterAliases(book: BookRecord, imported: BookRecord) {
+  const aliases = new Map<string, ManifestLinkJson>();
+  const order = book.manifest?.readingOrder;
+  const actual = imported.manifest.readingOrder;
+  // Review does not parse EPUBs. Verify the entire order before accepting
+  // a progress correction or translating any old ZIP paths to reader links.
+  if (!Array.isArray(order)) return aliases;
+  const needsTranslation = order.some((link, i) =>
+    typeof link?.href === "string" && link.href.includes("%") && link.href !== actual[i]?.href);
+  if (!needsTranslation && legacyPageProgress(book) === undefined) return aliases;
+  if (order.length !== actual.length) throw readingOrderMismatch();
+  const currentHrefs = new Set([...actual, ...imported.manifest.resources].map(link => link.href));
+  const savedHrefs = new Set(order.map(link => link?.href));
+  for (const [i, link] of order.entries()) {
+    const chapter = actual[i];
+    if (typeof link?.href !== "string" || link.type !== chapter.type) throw readingOrderMismatch();
+    if (link.href === chapter.href) continue;
+    // Escape the literal percent once. Never decode an arbitrary URL, treat
+    // a query/fragment as a filename or redirect an existing exact match.
+    if (/[?#]/.test(link.href) || archiveHref(link.href) !== chapter.href
+      || currentHrefs.has(link.href) || savedHrefs.has(chapter.href) || aliases.has(link.href)) {
+      throw readingOrderMismatch();
+    }
+    aliases.set(link.href, chapter);
+  }
+  return aliases;
 }
 
 function describeCopy(state: Pick<BackupBookState, "book" | "reviewedProgress" | "annotations" | "sessions">) {
@@ -473,15 +497,23 @@ async function restoreBook(
     }
   }
   const bookId = state.book.id;
+  const aliases = chapterAliases(state.book, imported.book);
+  function restoreLocator(locator: AnnotationRecord["locator"]) {
+    const path = locator.href.split(/[?#]/, 1)[0];
+    const chapter = aliases.get(path);
+    if (!chapter) return locator;
+    if (chapter.type !== locator.type) throw readingOrderMismatch();
+    return { ...locator, href: chapter.href + locator.href.slice(path.length) };
+  }
   const locator = state.book.lastLocator;
-  const lastLocator = savedLocator(locator) ? locator : undefined;
+  const lastLocator = savedLocator(locator) ? restoreLocator(locator) : undefined;
   const restoredBook: BookRecord = {
     ...imported.book,
     id: bookId,
     restoreRevision,
     importedAt: finiteNumber(state.book.importedAt, imported.book.importedAt),
     lastOpenedAt: finiteNumber(state.book.lastOpenedAt, imported.book.lastOpenedAt),
-    progress: copyProgress(state, imported.book),
+    progress: copyProgress(state),
     ...(state.book.manuallyFinished && { manuallyFinished: true }),
     lastLocator,
   };
@@ -497,7 +529,9 @@ async function restoreBook(
     }
   }
   const resources = imported.resources.map((resource) => ({ ...resource, bookId }));
-  const annotations = state.annotations;
+  const annotations = aliases.size
+    ? state.annotations.map(row => ({ ...row, locator: restoreLocator(row.locator) }))
+    : state.annotations;
   const preferences = normalizePreferences(state.preferences, bookId);
   const sessions = state.sessions ?? [];
 
