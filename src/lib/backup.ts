@@ -15,6 +15,7 @@ const MAX_BACKUP_BYTES = 1024 * 1024 * 1024;
 const MAX_BOOKS = 1_000;
 const MAX_MANIFEST_BYTES = 10 * 1024 * 1024;
 const MAX_EPUB_BYTES = 250 * 1024 * 1024;
+const LEGACY_UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 interface BackupBookState {
   source: string;
@@ -461,6 +462,12 @@ async function restoreBook(
   if (typeof saved === "string" && /^urn:sha256:[a-f0-9]{64}$/.test(saved) && saved !== identifier) {
     throw new Error("The EPUB content does not match its backup entry. Nothing was restored.");
   }
+  if (!imported.generatedIdentifier && typeof saved === "string" && saved.trim() && saved !== identifier) {
+    // A UUID can be a publication ID. Discard it only when explicitly marked as a legacy notebook alias.
+    if (saved !== state.book.legacyAnnotationIdentifier || !LEGACY_UUID.test(saved)) {
+      throw new Error("The EPUB identifier does not match its backup entry. Nothing was restored.");
+    }
+  }
   const bookId = state.book.id;
   const locator = state.book.lastLocator;
   const lastLocator = savedLocator(locator) ? locator : undefined;
@@ -481,7 +488,7 @@ async function restoreBook(
     // Preserve only that notebook alias. Later backups carry it alongside
     // the digest, which must still match the embedded EPUB.
     const alias = saved === identifier ? state.book.legacyAnnotationIdentifier : saved;
-    if (typeof alias === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(alias)) {
+    if (typeof alias === "string" && LEGACY_UUID.test(alias)) {
       restoredBook.legacyAnnotationIdentifier = alias;
     }
   }

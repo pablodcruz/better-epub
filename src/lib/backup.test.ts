@@ -354,6 +354,7 @@ describe("library backup", () => {
     const source = new ByteArray(await epub.arrayBuffer());
     const otherSource = new ByteArray(await second.arrayBuffer());
     const { book, resources } = await importEpub(epub);
+    const { book: otherBook } = await importEpub(second);
     const local = { ...book, id: "first", progress: 0.73 };
     await saveImportedBook(local, resources.map(row => ({ ...row, bookId: local.id })));
     const note = {
@@ -367,7 +368,7 @@ describe("library backup", () => {
     const extra = { bookId: local.id, path: "local-only", mediaType: "text/plain", blob: new NodeBlob(["local"]) as unknown as Blob };
     await db.resources.put(extra);
     const states = ["first", "second"].map(id => ({
-      source: `books/${id}.epub`, book: { ...book, id, title: id === "first" ? book.title : "Second Book", progress: 0.11 },
+      source: `books/${id}.epub`, book: { ...(id === "first" ? book : otherBook), id, progress: 0.11 },
       annotations: [], preferences: { theme: "paper" }, sessions: [],
     }));
     const archive = (badSecond = false, books: unknown[] = states) => {
@@ -1135,6 +1136,50 @@ describe("library backup", () => {
     states[1].book.manifest = original.book.manifest;
     const review = await reviewLibraryBackup(archive());
     await expect(review.confirm()).rejects.toThrow(/content does not match/);
+    await expectLocalIntact();
+  });
+
+  it("rejects swapped same-title EPUBs even with valid ZIP checksums", async () => {
+    const { archive, states, expectLocalIntact } = await pair(false, makeEpub("second-edition"));
+    const files = unzipSync(new Uint8Array(await archive().arrayBuffer()));
+    const [a, b] = states.map(state => state.source);
+    [files[a], files[b]] = [files[b], files[a]];
+    const swapped = new File([new Uint8Array(zipSync(files))], "swapped.zip");
+    await expect(restoreLibraryBackup(swapped)).rejects.toThrow(/^The EPUB identifier does not match its backup entry\. Nothing was restored\.$/);
+    await expectLocalIntact();
+  });
+
+  it.each(["all", "missing"] as const)("rolls back %s restore on a later edition mismatch and accepts a clean retry", async mode => {
+    const identifier = crypto.randomUUID();
+    const { archive, states, note, expectLocalIntact } = await pair(false, makeEpub(identifier));
+    const incoming = { ...note, id: "edition-note", bookId: "second", note: "Second edition only" };
+    const second = { ...states[1], annotations: [incoming] };
+    // In missing-only mode the mismatched entry is the book we would keep.
+    const books = mode === "all" ? [states[0], second] : [second, states[0]];
+    const clean = archive(false, books);
+    const files = unzipSync(new Uint8Array(await clean.arrayBuffer()));
+    files[books[1].source] = files[books[0].source];
+    const review = await reviewLibraryBackup(new File([new Uint8Array(zipSync(files))], "mismatch.zip"));
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    await expect(review.confirm(mode)).rejects.toThrow(/identifier does not match/);
+    expect(changed).not.toHaveBeenCalled();
+    await expectLocalIntact();
+    expect(await db.annotations.get(incoming.id)).toBeUndefined();
+    expect(await db.resources.where("bookId").equals("second").count()).toBe(0);
+    expect(await db.preferences.get("second")).toBeUndefined();
+
+    const retry = await reviewLibraryBackup(clean);
+    expect(await retry.confirm(mode)).toBe(mode === "all" ? 2 : 1);
+    expect(changed).toHaveBeenCalledOnce();
+    expect(await db.books.get("first")).toMatchObject({ progress: mode === "all" ? 0.11 : 0.73 });
+    expect(await db.books.get("second")).toMatchObject({ progress: 0.11, manifest: { metadata: { identifier } } });
+    expect(await db.annotations.get(incoming.id)).toMatchObject(incoming);
+  });
+
+  it("rejects conflicting publication UUIDs", async () => {
+    const { archive, states, expectLocalIntact } = await pair(false, makeEpub(crypto.randomUUID()));
+    states[1].book.manifest.metadata.identifier = crypto.randomUUID();
+    await expect(restoreLibraryBackup(archive())).rejects.toThrow(/identifier does not match/);
     await expectLocalIntact();
   });
 
