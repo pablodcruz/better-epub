@@ -34,7 +34,7 @@ import { bookTitleOrFallback, importEpub } from "./lib/epub";
 import { isEpubCandidate } from "./lib/epub-file";
 import { getWeeklyReadingMinutes, startReadingSession } from "./lib/reading-session";
 import { bookmarkLocation, createPositions, createPublication, flattenToc, selectionWithContext } from "./lib/readium";
-import { virtualBookBase, virtualResourceUrl } from "./lib/paths";
+import { archiveHref, archivePathFromHref, virtualBookBase } from "./lib/paths";
 import {
   createAnnotationDownloads,
   importAnnotations,
@@ -1289,7 +1289,8 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
         const initialPosition = openingLocator(book, publication) ?? positions[0];
         const wiredDocuments = new WeakSet<Document>();
         const bookBase = virtualBookBase(book.id);
-        const resources = new Set([...book.manifest.readingOrder, ...book.manifest.resources].map(item => item.href));
+        const chapterPaths = book.manifest.readingOrder.map(item => archivePathFromHref(item.href));
+        const resources = new Set([...chapterPaths, ...book.manifest.resources.map(item => archivePathFromHref(item.href))]);
         const openFootnote = async (anchor: HTMLAnchorElement, target: FootnoteTarget) => {
           let note;
           try {
@@ -1301,8 +1302,8 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
           }
           if (disposed || !anchor.isConnected || !anchor.ownerDocument.defaultView?.frameElement) return;
           if (note) setFootnote({ ...note, anchor });
-          else if (book.manifest.readingOrder.some(item => item.href === target.path)) {
-            goToHref(`${target.path}#${target.fragment}`);
+          else if (chapterPaths.includes(target.path)) {
+            goToHref(`${archiveHref(target.path)}#${target.fragment}`);
           }
         };
         const labelFrames = () => {
@@ -1312,8 +1313,8 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
             if (!document || wiredDocuments.has(document)) return;
             wiredDocuments.add(document);
             const chapter = framePublicationPath(document.baseURI, bookBase);
-            if (chapter && book.manifest.readingOrder.some(item => item.href === chapter)) {
-              const first = chapter === book.manifest.readingOrder[0].href;
+            if (chapter && chapterPaths.includes(chapter)) {
+              const first = chapter === chapterPaths[0];
               if (first) repairMissingCover(document, book);
               repairChapterImages(document, book.id, chapter, first,
                 () => !disposed && frame.isConnected && frame.contentDocument === document);
@@ -1737,7 +1738,7 @@ function ReaderSession({ book: opened, onBack, onInterrupted, draftReview, panel
     const base = virtualBookBase(book.id);
     for (const frame of navigatorRef.current?.pool?.currentFrames ?? []) {
       const page = frame?.iframe.contentDocument;
-      if (page?.body && framePublicationPath(page.baseURI, base) === locator.href) return page;
+      if (page?.body && framePublicationPath(page.baseURI, base) === archivePathFromHref(locator.href)) return page;
     }
   };
 
@@ -2785,8 +2786,8 @@ function relativeTime(timestamp: number) {
   return `${years} ${years === 1 ? "year" : "years"} ago`;
 }
 
-async function chapterBody(bookId: string, path: string) {
-  const record = await db.resources.get([bookId, path]);
+async function chapterBody(bookId: string, href: string) {
+  const record = await db.resources.get([bookId, archivePathFromHref(href)]);
   if (!record || !record.mediaType.includes("html")) return;
   const document = new DOMParser().parseFromString(await record.blob.text(), record.mediaType as DOMParserSupportedType);
   document.querySelectorAll("script, style, nav").forEach((element) => element.remove());

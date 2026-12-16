@@ -6,7 +6,7 @@ import type {
   ResourceRecord,
   StoredManifest,
 } from "./types";
-import { normalizeArchivePath, resolveArchivePath } from "./paths";
+import { archiveHref, normalizeArchivePath, resolveArchivePath } from "./paths";
 import { isPublicationDocument, sanitizePublicationMarkup } from "./security";
 
 const MAX_ARCHIVE_BYTES = 250 * 1024 * 1024;
@@ -15,7 +15,7 @@ const MAX_RESOURCE_BYTES = 100 * 1024 * 1024;
 const MAX_RESOURCE_COUNT = 10_000;
 
 interface PackageItem {
-  id: string;
+  href: string;
   path: string;
   mediaType: string;
   properties: Set<string>;
@@ -108,9 +108,10 @@ export async function importEpub(file: File): Promise<ImportedBook> {
     const id = item.getAttribute("id");
     const href = item.getAttribute("href");
     if (!id || !href) continue;
+    const path = resolveArchivePath(packagePath, href);
     manifestItems.set(id, {
-      id,
-      path: resolveArchivePath(packagePath, href),
+      href: archiveHref(path),
+      path,
       mediaType: item.getAttribute("media-type") || inferMediaType(href),
       properties: new Set((item.getAttribute("properties") || "").split(/\s+/).filter(Boolean)),
     });
@@ -119,10 +120,17 @@ export async function importEpub(file: File): Promise<ImportedBook> {
   const readingOrder: ManifestLinkJson[] = [];
   for (const itemref of allByLocalName(spine, "itemref")) {
     if (itemref.getAttribute("linear") === "no") continue;
-    const item = manifestItems.get(itemref.getAttribute("idref") || "");
-    if (!item) continue;
+    const idref = itemref.getAttribute("idref") || "";
+    const item = manifestItems.get(idref);
+    if (!item || !files.has(item.path)) {
+      const reference = item?.path || idref;
+      const detail = reference ? ` (“${reference}”)` : "";
+      throw new Error(
+        `“${title}” is missing required chapter ${readingOrder.length + 1}${detail}. Try again with a complete EPUB or backup.`,
+      );
+    }
     readingOrder.push({
-      href: item.path,
+      href: item.href,
       type: item.mediaType,
       properties: itemref.getAttribute("properties")?.includes("rendition:layout-pre-paginated")
         ? { layout: "fixed" }
@@ -148,9 +156,9 @@ export async function importEpub(file: File): Promise<ImportedBook> {
     ?? (legacyCoverId ? manifestItems.get(legacyCoverId) : undefined);
 
   const resources: ManifestLinkJson[] = [...manifestItems.values()]
-    .filter((item) => !readingOrder.some((link) => link.href === item.path))
+    .filter((item) => !readingOrder.some((link) => link.href === item.href))
     .map((item) => ({
-      href: item.path,
+      href: item.href,
       type: item.mediaType,
       rel: coverItem?.path === item.path ? "cover" : undefined,
     }));
@@ -264,6 +272,12 @@ function parseNavigation(document: XMLDocument, navPath: string): ManifestLinkJs
   return list ? parseNavigationList(list, navPath) : [];
 }
 
+function resolveTocHref(base: string, href: string) {
+  const [resourceHref, fragment] = href.split("#", 2);
+  const resolved = archiveHref(resourceHref ? resolveArchivePath(base, resourceHref) : base);
+  return fragment ? `${resolved}#${fragment}` : resolved;
+}
+
 function parseNavigationList(list: Element, navPath: string): ManifestLinkJson[] {
   const links: ManifestLinkJson[] = [];
   for (const child of [...list.children]) {
@@ -271,11 +285,8 @@ function parseNavigationList(list: Element, navPath: string): ManifestLinkJson[]
     const anchor = [...child.children].find((element) => element.localName === "a");
     const nested = [...child.children].find((element) => element.localName === "ol");
     if (!anchor) continue;
-    const href = anchor.getAttribute("href") || "";
-    const [resourceHref, fragment] = href.split("#", 2);
-    const resolved = resourceHref ? resolveArchivePath(navPath, resourceHref) : navPath;
     links.push({
-      href: fragment ? `${resolved}#${fragment}` : resolved,
+      href: resolveTocHref(navPath, anchor.getAttribute("href") || ""),
       title: anchor.textContent?.trim() || "Untitled section",
       children: nested ? parseNavigationList(nested, navPath) : undefined,
     });
@@ -295,14 +306,12 @@ function parseNcx(document: XMLDocument, ncxPath: string): ManifestLinkJson[] {
 function parseNcxPoint(point: Element, ncxPath: string): ManifestLinkJson | undefined {
   const source = firstByLocalName(point, "content")?.getAttribute("src");
   if (!source) return undefined;
-  const [resourceHref, fragment] = source.split("#", 2);
-  const resolved = resourceHref ? resolveArchivePath(ncxPath, resourceHref) : ncxPath;
   const children = [...point.children]
     .filter((element) => element.localName === "navPoint")
     .map((element) => parseNcxPoint(element, ncxPath))
     .filter((link): link is ManifestLinkJson => link !== undefined);
   return {
-    href: fragment ? `${resolved}#${fragment}` : resolved,
+    href: resolveTocHref(ncxPath, source),
     title: textOf(firstByLocalName(point, "navLabel"), "text") || "Untitled section",
     children: children.length > 0 ? children : undefined,
   };

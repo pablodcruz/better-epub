@@ -29,19 +29,28 @@ export function normalizeArchivePath(path: string) {
   return parts.join("/");
 }
 
+// ZIP keys contain literal delimiters. Readium links must distinguish them
+// from URL syntax while keeping existing chapter names (including spaces).
+export function archiveHref(path: string) {
+  return path.replace(/[%?#]/g, encodeURIComponent);
+}
+
+export function archivePathFromHref(href: string) {
+  return safeDecode(href.split(/[?#]/, 1)[0]);
+}
+
 export function resolveArchivePath(baseFile: string, href: string) {
-  const decodedHref = safeDecode(href.trim());
+  const decodedHref = archivePathFromHref(href.trim());
   if (/^[a-z][a-z\d+.-]*:/i.test(decodedHref) || decodedHref.startsWith("//")) {
     throw new Error("Remote EPUB resources are disabled to protect your privacy.");
   }
   if (decodedHref.startsWith("/")) {
     throw new Error("Absolute EPUB resource paths are disabled to protect your privacy.");
   }
-  const withoutFragment = decodedHref.split("#", 1)[0]?.split("?", 1)[0] ?? "";
   const baseDirectory = baseFile.includes("/")
     ? baseFile.slice(0, baseFile.lastIndexOf("/") + 1)
     : "";
-  return normalizeArchivePath(`${baseDirectory}${withoutFragment}`);
+  return normalizeArchivePath(`${baseDirectory}${decodedHref}`);
 }
 
 function safeDecode(value: string) {

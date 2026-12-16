@@ -1705,11 +1705,11 @@ it.each(["frame", "stage"])("keeps paging and book search available outside cont
   }
 });
 
-async function openBookSearch(first: string, second: string) {
-  const { navigator } = await openRestoredReader(0);
+async function openBookSearch(first: string, second: string, chapters = ["one.xhtml", "two.xhtml"]) {
+  const { navigator } = await openRestoredReader(0, undefined, chapters);
   const decorations = vi.spyOn(navigator, "applyDecorations");
   await storage.db.resources.bulkPut([first, second].map((text, i) => ({
-    bookId: book.id, path: i ? "two.xhtml" : "one.xhtml", mediaType: "text/html",
+    bookId: book.id, path: decodeURIComponent(chapters[i]), mediaType: "text/html",
     blob: new NodeBlob([`<body><nav>River</nav>${text}</body>`]) as unknown as Blob,
   })));
   await act(async () => button("Search")!.click());
@@ -1732,6 +1732,15 @@ async function openBookSearch(first: string, second: string) {
   const status = document.querySelector(".result-count");
   return { navigator, decorations, submit, click, status };
 }
+
+it("searches decoded chapter keys and navigates with escaped filenames", async () => {
+  const chapters = ["Chapter%232.xhtml", "Chapter%3F2.xhtml"];
+  const { navigator, submit, click, status } = await openBookSearch("River", "River", chapters);
+  await submit("river");
+  expect(status).toHaveTextContent("2 occurrences");
+  await click(".search-results button:last-child");
+  expect(navigator.go).toHaveBeenLastCalledWith(expect.objectContaining({ href: chapters[1] }), expect.any(Boolean), expect.any(Function));
+});
 
 it("finds phrases across line and paragraph breaks and navigates with the original chapter text", async () => {
   const { navigator, submit, click, status } = await openBookSearch(

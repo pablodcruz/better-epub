@@ -1146,6 +1146,32 @@ describe("library backup", () => {
     await expectLocalIntact();
   });
 
+  it("rolls back the first book when the second lacks a required chapter despite valid checksums", async () => {
+    const { archive, states, expectLocalIntact } = await pair(false, makeEpub("second-book", "Second Book", true));
+    const healthy = archive();
+    const files = unzipSync(new Uint8Array(await healthy.arrayBuffer()));
+    const source = states[1].source;
+    const second = unzipSync(files[source]);
+    // Keep the opening chapter and recompute both ZIPs' checksums.
+    delete second["OPS/chapter.xhtml"];
+    files[source] = zipSync(second);
+    const broken = new File([new Uint8Array(zipSync(files))], "pair.zip");
+    const message = /Second Book.*missing.*chapter 2.*OPS\/chapter\.xhtml.*try/i;
+    using changed = vi.spyOn(storage, "notifyLibraryChange");
+    const review = await reviewLibraryBackup(broken);
+    await expect(review.confirm()).rejects.toThrow(message);
+    await expectLocalIntact();
+    await expect(restoreLibraryBackup(broken)).rejects.toThrow(message);
+    await expectLocalIntact();
+    expect(changed).not.toHaveBeenCalled();
+
+    const retry = await reviewLibraryBackup(healthy);
+    expect(await retry.confirm()).toBe(2);
+    expect(await db.books.get("first")).toMatchObject({ progress: 0.11 });
+    expect(await db.resources.get(["second", "OPS/chapter.xhtml"])).toBeDefined();
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
   it("rolls back earlier books if an IndexedDB write fails on the second", async () => {
     const { archive, expectLocalIntact } = await pair();
     using changed = vi.spyOn(storage, "notifyLibraryChange");
