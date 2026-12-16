@@ -2642,6 +2642,28 @@ const partialChapter = {
   locations: { position: 2, totalProgression: 0.75 },
 };
 
+const unnumberedPage = { ...partialChapter, locations: { progression: 0.5 } };
+
+it.each([
+  unnumberedPage,
+  { ...partialChapter, locations: { progression: 0, totalProgression: 0.75 } },
+  { ...partialChapter, href: "two.xhtml#river", locations: { totalProgression: 0.75 } },
+  { ...partialChapter, text: { highlight: "The ferry arrived" }, locations: { totalProgression: 0.75 } },
+])("supplies only the missing chapter number to Readium for a precise restored page %j", async locator => {
+  const { initial, listeners } = await openRestoredReader(0.75, locator);
+  expect(initial).toEqual(Locator.deserialize(locator)!.copyWithLocations({ position: 2 }));
+  await act(async () => listeners.positionChanged(initial!.copyWithLocations({ progression: 0.48 })));
+  await act(async () => button("Back to library")!.click());
+  await vi.waitFor(() => expect(shelf()).toBeVisible());
+  expect((await storage.db.books.get(book.id))?.lastLocator).toEqual(locator);
+});
+
+it("falls back to the restored percentage when a repeated chapter has no saved number", async () => {
+  const { initial } = await openRestoredReader(0.25, unnumberedPage, ["one.xhtml", "two.xhtml", "two.xhtml"]);
+  expect(initial).toMatchObject({ href: "one.xhtml", locations: { position: 1, progression: 0.75 } });
+  expect((await storage.db.books.get(book.id))?.lastLocator).toEqual(unnumberedPage);
+});
+
 it("estimates the missing part of a restored chapter without saving the estimate on reflow or close", async () => {
   const { listeners, initial } = await openRestoredReader(0.75, partialChapter);
   expect(initial).toMatchObject({ ...partialChapter, locations: { ...partialChapter.locations, progression: 0.5 } });
@@ -2669,7 +2691,7 @@ it.each([
   expect(initial).toEqual(Locator.deserialize(locator));
 });
 
-it.each([undefined, missingChapter, partialChapter])("saves the first deliberate turn after opening from a restored percentage with locator %j", async lastLocator => {
+it.each([undefined, missingChapter, partialChapter, unnumberedPage])("saves the first deliberate turn after opening from a restored percentage with locator %j", async lastLocator => {
   const { listeners, initial } = await openRestoredReader(0.75, lastLocator);
   const next = initial!.copyWithLocations({ progression: 0.6 });
   await act(async () => {
